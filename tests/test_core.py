@@ -1,0 +1,336 @@
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from cap_eval.cli import main
+from cap_eval.storage import EvalError, run_lock
+
+
+def write(path, text):
+    path.write_text(text, encoding="utf-8")
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def fixture(tmp_path):
+    workspace = tmp_path / "start"
+    workspace.mkdir()
+    write(workspace / "seed.txt", "pristine")
+    write(tmp_path / "prompt.txt", "make result.txt")
+    write(tmp_path / "candidate.py", '''
+import json, os, pathlib, sys, time
+workspace = pathlib.Path(os.environ['CAP_EVAL_WORKSPACE'])
+attempt = pathlib.Path(os.environ['CAP_EVAL_ATTEMPT_DIR'])
+assert workspace == pathlib.Path.cwd()
+assert (workspace / 'seed.txt').read_text() == 'pristine'
+assert pathlib.Path(os.environ['CAP_EVAL_PROMPT_FILE']).read_text() == 'make result.txt'
+(workspace / 'seed.txt').write_text('changed')
+candidate = os.environ['CAP_EVAL_CANDIDATE_ID']
+usage = {'coverage': 'complete', 'source': 'test', 'by_model': {
+    'model': {'input_tokens': 2 if candidate == 'next' else 8, 'output_tokens': 2}}}
+pathlib.Path(os.environ['CAP_EVAL_USAGE_FILE']).write_text(json.dumps(usage))
+if candidate == 'retry' and attempt.name == 'attempt-0001':
+    sys.exit(70)
+if candidate != 'old':
+    (workspace / 'result.txt').write_text('usable')
+pathlib.Path(os.environ['CAP_EVAL_VERDICT_FILE']).write_text('{"verdict":"pass"}')
+if candidate == 'nonzero':
+    sys.exit(9)
+if candidate == 'slow':
+    time.sleep(5)
+''')
+    write(tmp_path / "verify.py", '''
+import json, os, pathlib
+path = pathlib.Path('result.txt')
+verdict = 'pass' if path.is_file() and path.read_text() == 'usable' else 'fail'
+pathlib.Path(os.environ['CAP_EVAL_VERDICT_FILE']).write_text(json.dumps({'verdict': verdict}))
+''')
+    return tmp_path
+
+
+def configure(root, candidates, *, verifier=True, retries=0, timeout=5):
+    config = root / "eval.yaml"
+    lines = [
+        "schema_version: 1", "model: model", f"timeout_seconds: {timeout}",
+        "verifier_timeout_seconds: 5", "repeats: 1", f"infra_retries: {retries}", "candidates:",
+    ]
+    for candidate in candidates:
+        lines += [
+            f"  - id: {candidate}", "    artifact_ref: pinned-v1",
+            '    entry: ["{python}", "{root}/candidate.py"]',
+        ]
+    lines += ["tasks:", "  - id: file", "    prompt: prompt.txt", "    workspace: start"]
+    command = '["{python}", "{root}/verify.py"]' if verifier else "null"
+    lines += [f"    verifier: {command}"]
+    write(config, "\n".join(lines))
+    return config
+
+
+def record_dir(output, candidate, attempt=1):
+    return output / "trials" / "file" / candidate / "1" / f"attempt-{attempt:04}"
+
+
+def test_isolates_inputs_and_pairs_independent_verdicts(fixture):
+    output = fixture / "out"
+    config = configure(fixture, ["old", "next"])
+    assert main(["run", str(config), "-o", str(output)]) == 0
+    assert (fixture / "start/seed.txt").read_text() == "pristine"
+    assert read(record_dir(output, "old") / "record.json")["verdict"] == "fail"
+    assert read(record_dir(output, "next") / "record.json")["verdict"] == "pass"
+    report = read(output / "report.json")
+    assert report["comparisons"][0]["improved"] == 1
+    assert report["comparisons"][0]["token_savings_percent"] == 60
+    assert main(["run", str(config), "-o", str(output)]) == 0
+    assert not record_dir(output, "next", 2).exists()
+    write(fixture / "prompt.txt", "changed task")
+    assert main(["run", str(config), "-o", str(output)]) != 0
+
+
+def test_runner_prices_native_usage_and_recomputes_without_source_catalog(fixture):
+    output = fixture / "out"
+    config = configure(fixture, ["retry"], retries=1)
+    config.write_text(
+        "pricing: rates.json\nusage: {format: claude-code, provider: example, "
+        "model_aliases: {tool-alias: glm-custom}}\n" + config.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    prices = fixture / "rates.json"
+    write(prices, json.dumps({"version": 1, "as_of": "2026-11-30", "providers": {
+        "example": {"currency": "CNY", "source": "evaluation quote", "models": {"glm-custom": [
+            {"input": 2, "cache_read": 1, "output": 5},
+        ]}},
+    }}))
+    write(fixture / "candidate.py", '''
+import json, os, pathlib, sys
+print(json.dumps({"type": "result", "subtype": "success", "total_cost_usd": 5, "modelUsage": {"tool-alias": {
+    "inputTokens": 1000, "cacheReadInputTokens": 1000, "cacheCreationInputTokens": 0, "outputTokens": 200,
+}}}))
+if pathlib.Path(os.environ["CAP_EVAL_ATTEMPT_DIR"]).name == "attempt-0001":
+    sys.exit(70)
+pathlib.Path("result.txt").write_text("usable")
+''')
+    assert main(["run", str(config), "-o", str(output)]) == 0
+    report = read(output / "report.json")
+    assert report["candidates"][0]["pricing"]["estimated"]["total"] == {"CNY": "0.004"}
+    assert report["costs"]["observed_total"]["pricing"]["estimated"]["total"] == {"CNY": "0.008"}
+    assert report["costs"]["infrastructure_attempts"]["pricing"]["reported"][0]["amount"] == "5"
+    assert "CNY 0.004" in (output / "report.md").read_text(encoding="utf-8")
+    prices.rename(fixture / "rates-archived.json")
+    assert main(["report", str(output)]) == 0
+    assert read(output / "report.json") == report
+
+
+def test_import_native_usage_preserves_source_and_can_reprice(fixture):
+    output = fixture / "out"
+    config = configure(fixture, ["next"])
+    assert main(["run", str(config), "-o", str(output), "--prepare-only"]) == 0
+    manifest = read(output / "manifest.json")
+    source = fixture / "glm.json"
+    write(source, json.dumps({"id": "glm-1", "model": "glm-5.3", "usage": {
+        "prompt_tokens": 3000, "prompt_tokens_details": {"cached_tokens": 2000}, "completion_tokens": 100,
+    }}))
+    envelope = fixture / "result.json"
+    write(envelope, json.dumps({"manifest_fingerprint": manifest["fingerprint"], "records": [{
+        "task_id": "file", "candidate_id": "next", "repeat": 1, "verdict": "pass",
+        "native_usage": {"format": "openai-api", "file": "glm.json", "provider": "zhipu"},
+    }]}))
+    assert main(["import", str(output), str(envelope)]) == 0
+    assert main(["import", str(output), str(envelope)]) == 0
+    assert not record_dir(output, "next", 2).exists()
+    assert (record_dir(output, "next") / "imported" / "glm.json").read_bytes() == source.read_bytes()
+    assert main(["report", str(output), "--prices", "official"]) == 0
+    report = read(output / "report.json")
+    assert report["matrix"][0]["results"]["next"]["pricing"]["estimated"]["total"] == {"CNY": "0.0148"}
+    assert read(output / "manifest.json") == manifest
+
+
+def test_runner_can_meter_claude_code_on_a_glm_compatible_endpoint(fixture, monkeypatch):
+    class GLMFixture(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/api/anthropic/v1/messages"
+            assert self.headers["x-api-key"] == "fixture-upstream-credential"
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("request-id", "glm-upstream-id")
+            self.end_headers()
+            self.wfile.write(json.dumps({"id": "msg-1", "model": "sonnet-alias", "usage": {
+                "input_tokens": 1000, "cache_read_input_tokens": 2000, "cache_creation_input_tokens": 0,
+                "output_tokens": 100,
+            }}).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), GLMFixture) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}/api/anthropic")
+            monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-upstream-credential")
+            monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+            config = configure(fixture, ["next"])
+            config.write_text(
+                "pricing: official\nusage: {metering: anthropic-relay, provider: zhipu, "
+                "billing: subscription, model_aliases: {sonnet-alias: glm-5.3}}\n"
+                + config.read_text(encoding="utf-8"), encoding="utf-8",
+            )
+            write(fixture / "candidate.py", '''
+import os, pathlib, urllib.request
+assert "ANTHROPIC_API_KEY" not in os.environ
+request = urllib.request.Request(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages", data=b"{}", headers={
+    "Authorization": "Bearer " + os.environ["ANTHROPIC_AUTH_TOKEN"],
+    "Content-Type": "application/json",
+})
+with urllib.request.urlopen(request, timeout=3) as response:
+    assert response.status == 200
+pathlib.Path("result.txt").write_text("usable")
+''')
+            output = fixture / "out"
+            assert main(["run", str(config), "-o", str(output)]) == 0
+            attempt = record_dir(output, "next")
+            usage = read(attempt / "record.json")["usage"]
+            assert usage["observations"][0]["request_id"] == "glm-upstream-id"
+            assert usage["observations"][0]["billing"] == "subscription"
+            assert read(output / "report.json")["candidates"][0]["pricing"]["estimated"]["total"] == {"CNY": "0.0148"}
+            assert "fixture-upstream-credential" not in (attempt / "model-requests.jsonl").read_text()
+        finally:
+            server.shutdown()
+
+
+def test_verifies_timeout_artifact_and_tracks_infra_cost(fixture):
+    output = fixture / "out"
+    config = configure(fixture, ["retry", "slow"], retries=1, timeout=1)
+    assert main(["run", str(config), "-o", str(output)]) == 0
+    first = read(record_dir(output, "retry") / "record.json")
+    second = read(record_dir(output, "retry", 2) / "record.json")
+    slow = read(record_dir(output, "slow") / "record.json")
+    assert first["verdict"] == "infra_error"
+    assert second["verdict"] == slow["verdict"] == "pass"
+    assert slow["execution"]["status"] == "timeout"
+    report = read(output / "report.json")
+    costs = report["costs"]
+    assert costs["infrastructure_attempts"]["observed_total_tokens"] == 10
+    assert costs["observed_total"]["observed_total_tokens"] == 30
+    assert report["comparisons"][0]["token_status"] == "incomplete_usage"
+    assert report["comparisons"][0]["token_savings_percent"] is None
+    assert report["comparisons"][0]["candidate_usage"]["observed_total_tokens"] == 10
+
+
+def test_manual_judgment_and_import_are_bound_to_run(fixture):
+    output = fixture / "out"
+    config = configure(fixture, ["next"], verifier=False)
+    assert main(["run", str(config), "-o", str(output)]) == 0
+    evidence = fixture / "review.txt"
+    write(evidence, "I checked the file")
+    assert main([
+        "judge", str(output), "--task", "file", "--candidate", "next", "--repeat", "1",
+        "--verdict", "pass", "--evidence", str(evidence),
+    ]) == 0
+    assert read(record_dir(output, "next") / "record.json")["verdict"] == "pending"
+    assert read(output / "report.json")["candidates"][0]["passed_runs"] == 1
+
+    blank = fixture / "blank"
+    assert main(["run", str(config), "-o", str(blank), "--prepare-only"]) == 0
+    envelope = fixture / "external.json"
+    result = {"task_id": "file", "candidate_id": "next", "repeat": 1,
+              "verdict": "pass", "evidence": ["review.txt"]}
+    write(envelope, json.dumps({"manifest_fingerprint": "wrong", "records": [result]}))
+    assert main(["import", str(blank), str(envelope)]) != 0
+    fingerprint = read(blank / "manifest.json")["fingerprint"]
+    write(envelope, json.dumps({"manifest_fingerprint": fingerprint, "records": [result]}))
+    assert main(["import", str(blank), str(envelope)]) == 0
+    assert main(["import", str(blank), str(envelope)]) == 0
+    assert not record_dir(blank, "next", 2).exists()
+    assert read(blank / "report.json")["candidates"][0]["usage"]["total_tokens"] is None
+    assert (record_dir(blank, "next") / "imported/review.txt").exists()
+    result["verdict"] = "fail"
+    write(envelope, json.dumps({"manifest_fingerprint": fingerprint, "records": [result]}))
+    assert main(["import", str(blank), str(envelope)]) != 0
+
+
+def test_repeated_suite_pins_transitive_files_and_reports_offline(fixture):
+    output = fixture / "out"
+    config = configure(fixture, ["old", "nonzero"])
+    suite = fixture / "suite"
+    suite.mkdir()
+    write(suite / "tasks.yaml", '''
+verifier: ["{python}", "{root}/verify.py"]
+tasks:
+  - id: file
+    prompt: ../prompt.txt
+    workspace: ../start
+''')
+    control = suite / "control.txt"
+    write(control, "pinned dependency")
+    setup = config.read_text(encoding="utf-8").split("\ntasks:")[0]
+    write(config, setup.replace("repeats: 1", "repeats: 2") + '\nsuite: suite/tasks.yaml\npinned_files: [suite/control.txt]\n')
+
+    assert main(["run", str(config), "-o", str(output)]) == 0
+    manifest = read(output / "manifest.json")
+    assert manifest["pinned_files"][0]["path"] == "suite/control.txt"
+    assert (output / "inputs" / manifest["pinned_files"][0]["snapshot"]).read_text() == "pinned dependency"
+    report = read(output / "report.json")
+    assert [row["repeat"] for row in report["matrix"]] == [1, 2]
+    assert report["candidates"][1]["passed_runs"] == 2
+    assert report["candidates"][1]["passed_tasks"] == 1
+    nonzero = read(record_dir(output, "nonzero") / "record.json")
+    assert nonzero["execution"]["returncode"] == 9
+    assert nonzero["verdict"] == "pass"
+
+    write(control, "changed dependency")
+    assert main(["run", str(config), "-o", str(output)]) != 0
+    assert main(["report", str(output)]) == 0
+    assert read(output / "report.json") == report
+
+
+def test_interrupted_attempt_is_preserved_when_allowing_another(fixture):
+    output = fixture / "out"
+    config = configure(fixture, ["next"])
+    assert main(["run", str(config), "-o", str(output), "--prepare-only"]) == 0
+    interrupted = record_dir(output, "next")
+    interrupted.mkdir(parents=True)
+    write(interrupted / "candidate.stdout.log", "work begun")
+    assert main(["run", str(config), "-o", str(output)]) == 0
+    first = read(interrupted / "record.json")
+    assert first["source"] == "interrupted"
+    assert first["verdict"] == "infra_error"
+    assert not record_dir(output, "next", 2).exists()
+    assert main(["run", str(config), "-o", str(output), "--retry-infra"]) == 0
+    assert read(interrupted / "record.json") == first
+    assert read(record_dir(output, "next", 2) / "record.json")["verdict"] == "pass"
+
+
+def test_discards_preexisting_verifier_output(fixture):
+    output = fixture / "out"
+    config = configure(fixture, ["next"])
+    write(fixture / "verify.py", "pass\n")
+    script = fixture / "candidate.py"
+    with script.open("a", encoding="utf-8") as handle:
+        handle.write('''\n(attempt / "verdict.json").write_text('{"verdict":"pass"}')\n''')
+    assert main(["run", str(config), "-o", str(output)]) == 0
+    trial = read(record_dir(output, "next") / "record.json")
+    assert trial["verdict"] == "infra_error"
+    assert trial["verifier_execution"]["returncode"] == 0
+
+
+def test_candidate_timeout_stops_descendants_before_they_write(fixture):
+    output = fixture / "out"
+    config = configure(fixture, ["next"], timeout=1)
+    script = fixture / "candidate.py"
+    write(script, '''\nimport subprocess, sys, time
+subprocess.Popen([sys.executable, '-c',
+    'import time; from pathlib import Path; time.sleep(2); Path("late").write_text("leaked")'])
+time.sleep(5)
+''')
+    assert main(["run", str(config), "-o", str(output)]) == 0
+    time.sleep(1.5)
+    assert not (record_dir(output, "next") / "workspace/late").exists()
+
+
+def test_run_lock_is_exclusive(tmp_path):
+    with run_lock(tmp_path):
+        with pytest.raises(EvalError, match="Run is locked"):
+            with run_lock(tmp_path):
+                pass

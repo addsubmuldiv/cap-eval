@@ -1,0 +1,221 @@
+import json
+
+import pytest
+
+from cap_eval.cli import main
+from cap_eval.storage import read_json
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def write_events(path, *events):
+    path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+
+
+def claude_result(model="claude-sonnet-4-6"):
+    return {
+        "type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 9.99,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+        "modelUsage": {model: {
+            "inputTokens": 1000, "cacheReadInputTokens": 2000,
+            "cacheCreationInputTokens": 0, "outputTokens": 100,
+        }},
+    }
+
+
+def test_claude_code_can_price_glm_under_an_alias(tmp_path):
+    source, output = tmp_path / "native.json", tmp_path / "usage.json"
+    write_json(source, claude_result())
+    assert main([
+        "usage", "claude-code", str(source), "--provider", "zhipu", "--model-alias",
+        "claude-sonnet-4-6=glm-5.3", "--prices", "official", "-o", str(output),
+    ]) == 0
+    usage = read_json(output)
+    assert usage["by_model"]["glm-5.3"]["input_tokens"] == 3000
+    assert usage["by_model"]["glm-5.3"]["output_tokens"] == 100
+    assert usage["observations"][0]["reported_model"] == "claude-sonnet-4-6"
+    assert usage["pricing"]["estimated"]["total"] == {"CNY": "0.0148"}
+    assert usage["reported_amounts"][0] == {
+        "amount": "9.99", "unit": "USD", "kind": "client_estimate", "source": "claude-code",
+    }
+
+
+def test_codex_total_input_and_reasoning_do_not_double_count(tmp_path):
+    source, output = tmp_path / "codex.jsonl", tmp_path / "usage.json"
+    write_events(source, {"type": "turn.started"}, {"type": "turn.completed", "usage": {
+        "input_tokens": 1000, "cached_input_tokens": 900, "cache_write_input_tokens": 40,
+        "output_tokens": 30, "reasoning_output_tokens": 20,
+    }})
+    assert main(["usage", "codex", str(source), "--model", "gpt-6.2-sol", "-o", str(output)]) == 0
+    usage = read_json(output)
+    assert usage["observations"][0]["uncached_input_tokens"] == 60
+    assert usage["observations"][0]["reasoning_tokens"] == 20
+    assert usage["by_model"]["gpt-6.2-sol"] == {
+        "input_tokens": 1000, "output_tokens": 30,
+        "cache": {"measured_input_tokens": 1000, "read_input_tokens": 900},
+    }
+
+
+def test_claude_interruption_keeps_input_without_using_placeholder_output(tmp_path):
+    source, output = tmp_path / "claude.jsonl", tmp_path / "usage.json"
+    event = {"type": "assistant", "message": {"id": "once", "model": "glm-5.3", "usage": {
+        "input_tokens": 10, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 0,
+        "output_tokens": 1,
+    }}}
+    write_events(source, event, event)
+    assert main([
+        "usage", "claude-code", str(source), "--provider", "zhipu", "--prices", "official",
+        "-o", str(output),
+    ]) == 0
+    usage = read_json(output)
+    assert usage["coverage"] == "partial"
+    assert len(usage["observations"]) == 1
+    assert usage["by_model"]["glm-5.3"]["input_tokens"] == 100
+    assert usage["observations"][0]["output_tokens"] is None
+    assert usage["pricing"]["estimated"]["observed"] == {"CNY": "0.00026"}
+    assert usage["pricing"]["estimated"]["total"] is None
+
+
+@pytest.mark.parametrize(("time", "amount"), [
+    ("2026-11-30T01:00:00Z", "0.01008"),
+    ("2026-11-30T11:00:00Z", "0.00504"),
+    ("2026-10-01T01:00:00Z", "0.00504"),
+])
+def test_deepseek_prices_each_completed_request_at_beijing_time(tmp_path, time, amount):
+    source, output = tmp_path / "deepseek.json", tmp_path / "usage.json"
+    write_json(source, {"id": "req", "created": time, "model": "deepseek-v4-flash", "usage": {
+        "prompt_tokens": 3000, "prompt_cache_hit_tokens": 2000,
+        "prompt_cache_miss_tokens": 1000, "completion_tokens": 1000,
+    }})
+    assert main([
+        "usage", "openai-api", str(source), "--provider", "deepseek", "--prices", "official",
+        "-o", str(output),
+    ]) == 0
+    assert read_json(output)["pricing"]["estimated"]["total"] == {"CNY": amount}
+
+
+def test_kimi_prices_two_write_lifetimes_without_recounting_input(tmp_path):
+    source, output = tmp_path / "kimi.json", tmp_path / "usage.json"
+    write_json(source, {"id": "req", "model": "kimi-k3", "usage": {
+        "prompt_tokens": 1000, "completion_tokens": 25,
+        "prompt_tokens_details": {"cached_tokens": 400, "cache_write_tokens": 500},
+    }, "headers": {"Msh-Usage-Cache-Write-Tokens-5m": "300", "Msh-Usage-Cache-Write-Tokens-1h": "200"}})
+    assert main([
+        "usage", "openai-api", str(source), "--provider", "kimi", "--prices", "official",
+        "-o", str(output),
+    ]) == 0
+    usage = read_json(output)
+    assert usage["by_model"]["kimi-k3"]["input_tokens"] == 1000
+    assert usage["observations"][0]["uncached_input_tokens"] == 100
+    assert usage["pricing"]["estimated"]["total"] == {"CNY": "0.0193"}
+
+    payload = read_json(source)
+    del payload["headers"]
+    write_json(source, payload)
+    assert main(["usage", "openai-api", str(source), "--provider", "kimi", "--prices", "official",
+                 "-o", str(output)]) == 0
+    estimate = read_json(output)["pricing"]["estimated"]
+    assert estimate["observed"] == {"CNY": "0.0053"}
+    assert estimate["total"] is None
+
+
+def test_glm_prices_request_size_not_session_total(tmp_path):
+    source, output = tmp_path / "glm.jsonl", tmp_path / "usage.json"
+    write_events(source, *[
+        {"id": identifier, "model": "glm-5.1", "usage": {
+            "prompt_tokens": inputs, "completion_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": hits},
+        }}
+        for identifier, inputs, hits in (("short", 25000, 5000), ("long", 40000, 10000))
+    ])
+    assert main(["usage", "openai-api", str(source), "--provider", "zhipu", "--prices", "official",
+                 "-o", str(output)]) == 0
+    assert read_json(output)["pricing"]["estimated"]["total"] == {"CNY": "0.3917"}
+
+    write_json(source, {"type": "result", "subtype": "success", "modelUsage": {"glm-5.1": {
+        "inputTokens": 50000, "cacheReadInputTokens": 15000, "cacheCreationInputTokens": 0, "outputTokens": 200,
+    }}})
+    assert main(["usage", "claude-code", str(source), "--provider", "zhipu", "--prices", "official",
+                 "-o", str(output)]) == 0
+    pricing = read_json(output)["pricing"]["estimated"]
+    assert pricing["total"] is None
+    assert pricing["gaps"] == {"missing_request_size": 1}
+
+
+def test_unrecognized_gateway_does_not_inherit_model_makers_price(tmp_path):
+    source, output = tmp_path / "claude.json", tmp_path / "usage.json"
+    write_json(source, claude_result("glm-5.3"))
+    assert main(["usage", "claude-code", str(source), "--provider", "a-private-gateway", "--prices", "official",
+                 "-o", str(output)]) == 0
+    pricing = read_json(output)["pricing"]
+    assert pricing["estimated"]["total"] is None
+    assert pricing["estimated"]["gaps"] == {"unknown_provider": 1}
+    assert pricing["reported"][0]["kind"] == "client_estimate"
+
+
+def test_codex_does_not_add_cumulative_turn_summaries(tmp_path):
+    source, output = tmp_path / "codex.jsonl", tmp_path / "usage.json"
+    write_events(source, {"type": "turn.started"}, {"type": "turn.completed", "usage": {
+        "input_tokens": 100, "cached_input_tokens": 10, "cache_write_input_tokens": 0, "output_tokens": 10,
+    }}, {"type": "turn.started"}, {"type": "turn.completed", "usage": {
+        "input_tokens": 200, "cached_input_tokens": 70, "cache_write_input_tokens": 0, "output_tokens": 30,
+    }})
+    assert main(["usage", "codex", str(source), "--model", "actual", "-o", str(output)]) == 0
+    assert read_json(output)["by_model"]["actual"]["input_tokens"] == 200
+
+
+def test_codex_request_ledger_can_be_priced_by_request(tmp_path):
+    source, output = tmp_path / "codex-rollout.jsonl", tmp_path / "usage.json"
+    usage = {"input_tokens": 150000, "cached_input_tokens": 100000, "cache_write_input_tokens": 0,
+             "output_tokens": 100, "reasoning_output_tokens": 25}
+    charge = {"type": "token_usage_record", "payload": {"response_id": "one", "usage": usage}}
+    write_events(source,
+                 {"type": "session_meta", "payload": {"id": "actual-run"}},
+                 {"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}},
+                 charge, charge, {"type": "token_usage_record", "payload": {"response_id": "two", "usage": usage}},
+                 {"type": "event_msg", "payload": {"type": "task_complete"}})
+    assert main(["usage", "codex", str(source), "--provider", "openai", "--prices", "official",
+                 "-o", str(output)]) == 0
+    report = read_json(output)
+    assert report["by_model"]["gpt-6.2-sol"]["input_tokens"] == 300000
+    assert report["pricing"]["estimated"]["total"] == {"USD": "0.222"}
+
+
+@pytest.mark.parametrize(("format_name", "events", "input_tokens", "output_tokens", "kind"), [
+    ("cursor-sdk", [{"model": {"id": "actual"}, "usage": {
+        "inputTokens": 10, "outputTokens": 12, "cacheReadTokens": 20, "cacheWriteTokens": 5,
+        "reasoningTokens": 4,
+    }, "cost": {"chargedCents": 2}}], 35, 12, "billed"),
+    ("copilot-sdk", [{"type": "assistant.usage", "data": {
+        "model": "actual", "inputTokens": 35, "outputTokens": 12, "cacheReadTokens": 20, "cacheWriteTokens": 5,
+        "reasoningTokens": 4,
+    }}, {"type": "session.idle"}, {"totalNanoAiu": 1000000000}], 35, 12, "credits"),
+    ("opencode", [{"messages": [{"info": {"role": "assistant", "modelID": "actual", "cost": 0.1, "tokens": {
+        "input": 10, "cache": {"read": 20, "write": 5}, "output": 8, "reasoning": 4,
+    }}}]}], 35, 12, "client_estimate"),
+    ("gemini-cli", [{"stats": {"models": {"actual": {"tokens": {
+        "prompt": 35, "cached": 20, "candidates": 8, "thoughts": 4, "tool": 0, "total": 47,
+    }}}}}], 35, 12, None),
+    ("gemini-cli", [{"type": "result", "status": "success", "stats": {"models": {"actual": {
+        "input_tokens": 35, "cached": 20, "output_tokens": 12, "total_tokens": 47,
+    }}}}], 35, 12, None),
+    ("antigravity-cli", [{"event": "result", "result": {"status": "SUCCESS", "usage": {
+        "input_tokens": 35, "output_tokens": 12, "thinking_tokens": 4, "cache_read_tokens": 20, "total_tokens": 47,
+    }}}], 35, 12, None),
+    ("grok-build", [{"type": "end", "modelUsage": {"actual": {
+        "inputTokens": 10, "cacheReadInputTokens": 20, "cacheCreationInputTokens": 5, "outputTokens": 12,
+    }}, "total_cost_usd_ticks": 250000000}], 35, 12, "provider_reported"),
+    ("pi", [{"type": "message_end", "message": {"role": "assistant", "model": "actual", "usage": {
+        "input": 10, "output": 12, "cacheRead": 20, "cacheWrite": 5, "reasoning": 4, "cost": {"total": 0.1},
+    }}}, {"type": "agent_end"}], 35, 12, "client_estimate"),
+])
+def test_native_usage_formats(tmp_path, format_name, events, input_tokens, output_tokens, kind):
+    source, output = tmp_path / "native.jsonl", tmp_path / "usage.json"
+    write_events(source, *events)
+    assert main(["usage", format_name, str(source), "--model", "actual", "-o", str(output)]) == 0
+    usage = read_json(output)
+    assert usage["by_model"]["actual"]["input_tokens"] == input_tokens
+    assert usage["by_model"]["actual"]["output_tokens"] == output_tokens
+    assert [amount["kind"] for amount in usage.get("reported_amounts", [])] == ([kind] if kind else [])

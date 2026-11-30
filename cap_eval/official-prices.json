@@ -1,0 +1,145 @@
+{
+  "version": 1,
+  "as_of": "2026-11-30",
+  "china_calendar_source": "https://www.beijing.gov.cn/cs/gncs/zcwj/202603/t20260327_4568275.html",
+  "china_calendar": {
+    "2026": [
+      "2026-01-01", "2026-01-02", "2026-01-03",
+      "2026-02-15", "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19",
+      "2026-02-20", "2026-02-21", "2026-02-22", "2026-02-23",
+      "2026-04-04", "2026-04-05", "2026-04-06",
+      "2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04", "2026-05-05",
+      "2026-06-19", "2026-06-20", "2026-06-21",
+      "2026-09-25", "2026-09-26", "2026-09-27",
+      "2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-05", "2026-10-06", "2026-10-07"
+    ]
+  },
+  "providers": {
+    "zhipu": {
+      "source": "https://docs.bigmodel.cn/cn/guide/start/pricing",
+      "currency": "CNY",
+      "models": {
+        "glm-5.3": [{"input": 8, "cache_read": 2, "cache_write": 8, "output": 28}],
+        "glm-5.3-flash": [{"input": 0.8, "cache_read": 0.23, "cache_write": 0.8, "output": 2.8}],
+        "glm-5.3-flashx": [{"input": 2, "cache_read": 0.57, "cache_write": 2, "output": 7}],
+        "glm-5.2": [{"input": 8, "cache_read": 2, "cache_write": 8, "output": 28}],
+        "glm-5.1": [
+          {"min_input_tokens": 32000, "input": 8, "cache_read": 2, "cache_write": 8, "output": 28},
+          {"input": 6, "cache_read": 1.3, "cache_write": 6, "output": 24}
+        ],
+        "glm-5-turbo": [
+          {"min_input_tokens": 32000, "input": 7, "cache_read": 1.8, "cache_write": 7, "output": 26},
+          {"input": 5, "cache_read": 1.2, "cache_write": 5, "output": 22}
+        ],
+        "glm-5": [
+          {"min_input_tokens": 32000, "input": 6, "cache_read": 1.5, "cache_write": 6, "output": 22},
+          {"input": 4, "cache_read": 1, "cache_write": 4, "output": 18}
+        ],
+        "glm-4.7": [
+          {"min_input_tokens": 32000, "max_input_tokens": 200000, "input": 4, "cache_read": 0.8, "cache_write": 4, "output": 16},
+          {"max_input_tokens": 32000, "min_output_tokens": 200, "input": 3, "cache_read": 0.6, "cache_write": 3, "output": 14},
+          {"max_input_tokens": 32000, "max_output_tokens": 200, "input": 2, "cache_read": 0.4, "cache_write": 2, "output": 8}
+        ],
+        "glm-4.7-flashx": [{"input": 0.5, "cache_read": 0.1, "cache_write": 0.5, "output": 3}],
+        "glm-4.7-flash": [{"input": 0, "cache_read": 0, "cache_write": 0, "output": 0}]
+      }
+    },
+    "zai": {
+      "source": "https://docs.z.ai/guides/overview/pricing",
+      "currency": "USD",
+      "models": {
+        "glm-5.3": [{"input": 1.4, "cache_read": 0.26, "cache_write": 1.4, "output": 4.4}],
+        "glm-5.3-flash": [{"input": 0.15, "cache_read": 0.03, "cache_write": 0.15, "output": 0.5}],
+        "glm-5.3-flashx": [{"input": 0.37, "cache_read": 0.075, "cache_write": 0.37, "output": 1.25}],
+        "glm-5.2": [{"input": 1.4, "cache_read": 0.26, "cache_write": 1.4, "output": 4.4}],
+        "glm-5.1": [{"input": 1.4, "cache_read": 0.26, "cache_write": 1.4, "output": 4.4}],
+        "glm-5": [{"input": 1, "cache_read": 0.2, "cache_write": 1, "output": 3.2}],
+        "glm-4.7": [{"input": 0.6, "cache_read": 0.11, "cache_write": 0.6, "output": 2.2}],
+        "glm-4.6": [{"input": 0.6, "cache_read": 0.11, "cache_write": 0.6, "output": 2.2}],
+        "glm-4.7-flash": [{"input": 0, "cache_read": 0, "cache_write": 0, "output": 0}]
+      }
+    },
+    "deepseek": {
+      "source": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",
+      "currency": "CNY",
+      "schedule": "china-peak",
+      "aliases": {
+        "deepseek-v4-flash": "deepseek-flash",
+        "deepseek-v4-flash-vision-exp": "deepseek-flash"
+      },
+      "models": {
+        "deepseek-flash": [
+          {"tier": "peak", "input": 2, "cache_read": 0.04, "output": 8},
+          {"tier": "off-peak", "input": 1, "cache_read": 0.02, "output": 4}
+        ],
+        "deepseek-v4-pro": [
+          {"tier": "peak", "input": 9, "cache_read": 0.3, "output": 27},
+          {"tier": "off-peak", "input": 4.5, "cache_read": 0.15, "output": 13.5}
+        ]
+      }
+    },
+    "deepseek-usd": {
+      "source": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "currency": "USD",
+      "schedule": "china-peak",
+      "aliases": {
+        "deepseek-v4-flash": "deepseek-flash",
+        "deepseek-v4-flash-vision-exp": "deepseek-flash"
+      },
+      "models": {
+        "deepseek-flash": [
+          {"tier": "peak", "input": 0.3, "cache_read": 0.006, "output": 1.2},
+          {"tier": "off-peak", "input": 0.15, "cache_read": 0.003, "output": 0.6}
+        ],
+        "deepseek-v4-pro": [
+          {"tier": "peak", "input": 1.32, "cache_read": 0.044, "output": 3.96},
+          {"tier": "off-peak", "input": 0.66, "cache_read": 0.022, "output": 1.98}
+        ]
+      }
+    },
+    "kimi": {
+      "source": "https://www.kimi.com/resources/model-api",
+      "currency": "CNY",
+      "models": {
+        "kimi-k3.1-pro": [
+          {"input": 13, "cache_read": 1.3, "cache_write": {"5m": 13, "1h": 26}, "output": 68},
+          {"tier": "batch", "input": 7.8, "cache_read": 0.78, "cache_write": {"5m": 7.8, "1h": 15.6}, "output": 40.8}
+        ],
+        "kimi-k3.1-pro-highspeed": [{"input": 26, "cache_read": 1.3, "cache_write": {"5m": 26, "1h": 52}, "output": 136}],
+        "kimi-k3": [
+          {"input": 20, "cache_read": 2, "cache_write": {"5m": 20, "1h": 40}, "output": 100},
+          {"tier": "batch", "input": 12, "cache_read": 1.2, "cache_write": {"5m": 12, "1h": 24}, "output": 60}
+        ]
+      }
+    },
+    "openai": {
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "currency": "USD",
+      "models": {
+        "gpt-6.2-sol": [
+          {"min_input_tokens": 272001, "input": 4, "cache_read": 0.2, "cache_write": {"30m": 5, "12h": 10}, "output": 15},
+          {"input": 2, "cache_read": 0.1, "cache_write": {"30m": 2.5, "12h": 5}, "output": 10}
+        ],
+        "gpt-6.2-astra": [
+          {"min_input_tokens": 272001, "input": 16, "cache_read": 0.8, "cache_write": {"30m": 20, "12h": 40}, "output": 60},
+          {"input": 8, "cache_read": 0.4, "cache_write": {"30m": 10, "12h": 20}, "output": 40}
+        ],
+        "gpt-6.1-sol": [
+          {"min_input_tokens": 272001, "input": 4, "cache_read": 0.2, "cache_write": {"30m": 5, "12h": 10}, "output": 15},
+          {"input": 2, "cache_read": 0.1, "cache_write": {"30m": 2.5, "12h": 5}, "output": 10}
+        ]
+      }
+    },
+    "anthropic": {
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "currency": "USD",
+      "models": {
+        "claude-opus-5-5": [{"input": 4, "cache_read": 0.2, "cache_write": {"5m": 5, "1h": 8}, "output": 20}],
+        "claude-sonnet-5-5": [{"input": 2, "cache_read": 0.1, "cache_write": {"5m": 2.5, "1h": 4}, "output": 10}],
+        "claude-opus-4-8": [{"input": 5, "cache_read": 0.5, "cache_write": {"5m": 6.25, "1h": 10}, "output": 25}],
+        "claude-opus-4-7": [{"input": 5, "cache_read": 0.5, "cache_write": {"5m": 6.25, "1h": 10}, "output": 25}],
+        "claude-sonnet-4-6": [{"input": 3, "cache_read": 0.3, "cache_write": {"5m": 3.75, "1h": 6}, "output": 15}]
+      }
+    }
+  }
+}

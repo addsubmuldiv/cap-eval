@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cap-eval"
+version = "0.1.0"
+description = "Paired task evaluation for agent capabilities"
+requires-python = ">=3.11"
+dependencies = ["PyYAML>=6,<7"]
+
+[project.scripts]
+cap-eval = "cap_eval.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cap_eval*"]
+
+[tool.setuptools.package-data]
+cap_eval = ["official-prices.json"]

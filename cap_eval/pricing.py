@@ -1,0 +1,227 @@
+"""Versioned, offline per-token pricing for measured model usage."""
+
+from __future__ import annotations
+
+import re
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+from .storage import EvalError, read_json
+from .usage import decimal_amount, decimal_text
+
+
+PER_MILLION = 1_000_000
+RATE_KEYS = ("input", "cache_read", "cache_write", "output")
+BOUNDS = ("min_input_tokens", "max_input_tokens", "min_output_tokens", "max_output_tokens")
+
+
+def load_prices(value: str, base: Path = Path()) -> dict:
+    path = Path(__file__).with_name("official-prices.json") if value == "official" else base / value
+    return validate_prices(read_json(path))
+
+
+def validate_prices(book) -> dict:
+    if not isinstance(book, dict) or type(book.get("version")) is not int or book["version"] != 1:
+        raise EvalError("Price snapshot version must be 1")
+    try:
+        date.fromisoformat(book.get("as_of"))
+    except (TypeError, ValueError) as exc:
+        raise EvalError("Price snapshot must have an ISO as_of date") from exc
+    providers = book.get("providers")
+    if not isinstance(providers, dict) or not providers:
+        raise EvalError("Price snapshot must have providers")
+    for name, provider in providers.items():
+        if not isinstance(name, str) or not name or not isinstance(provider, dict):
+            raise EvalError("Invalid pricing provider")
+        currency = provider.get("currency")
+        if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
+            raise EvalError(f"Invalid three-letter pricing currency for {name}")
+        if not isinstance(provider.get("source"), str) or not provider["source"].strip():
+            raise EvalError(f"Pricing provider {name} needs a source")
+        models = provider.get("models")
+        if not isinstance(models, dict) or not models:
+            raise EvalError(f"Missing models for pricing provider {name}")
+        aliases = provider.get("aliases", {})
+        if not isinstance(aliases, dict) or any(
+            not isinstance(alias, str) or not isinstance(model, str) or model not in models
+            for alias, model in aliases.items()
+        ):
+            raise EvalError(f"Invalid price model aliases for {name}")
+        if provider.get("schedule") not in (None, "china-peak"):
+            raise EvalError(f"Unknown pricing schedule for {name}")
+        for model, rules in models.items():
+            if not isinstance(model, str) or not isinstance(rules, list) or not rules:
+                raise EvalError(f"Expected ordered price rules for {name}/{model}")
+            for rule in rules:
+                validate_rule(rule)
+    calendar = book.get("china_calendar", {})
+    if not isinstance(calendar, dict):
+        raise EvalError("Price snapshot china_calendar must be a mapping")
+    for year, holidays in calendar.items():
+        try:
+            if not isinstance(year, str) or not year.isdigit() or not isinstance(holidays, list):
+                raise ValueError
+            if any(str(date.fromisoformat(day).year) != year for day in holidays):
+                raise ValueError
+        except (ValueError, TypeError) as exc:
+            raise EvalError("Invalid holiday date in price snapshot") from exc
+    return book
+
+
+def validate_rule(rule) -> None:
+    if not isinstance(rule, dict) or rule.keys() - {*RATE_KEYS, *BOUNDS, "tier"}:
+        raise EvalError("Invalid price rule")
+    if "tier" in rule and (not isinstance(rule["tier"], str) or not rule["tier"]):
+        raise EvalError("Invalid price rule tier")
+    for key in BOUNDS:
+        if key in rule and (type(rule[key]) is not int or rule[key] < 0):
+            raise EvalError(f"Invalid price rule {key}")
+    for key, rate in ((key, rule[key]) for key in RATE_KEYS if key in rule):
+        if key == "cache_write" and isinstance(rate, dict):
+            if not rate or any(not isinstance(ttl, str) or not ttl for ttl in rate):
+                raise EvalError("Cache write prices must be keyed by TTL")
+            for value in rate.values():
+                decimal_amount(value)
+        else:
+            decimal_amount(rate)
+
+
+def china_tier(sample: dict, calendar: dict) -> str | None:
+    if sample.get("scope") != "request" or not sample.get("timestamp"):
+        return None
+    try:
+        stamp = datetime.fromisoformat(sample["timestamp"])
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    beijing = stamp.astimezone(timezone(timedelta(hours=8)))
+    if beijing.weekday() >= 5 or not (9 <= beijing.hour < 12 or 14 <= beijing.hour < 18):
+        return "off-peak"
+    holidays = calendar.get(str(beijing.year))
+    if holidays is None:
+        return None
+    return "off-peak" if beijing.date().isoformat() in holidays else "peak"
+
+
+def bound_matches(sample: dict, rule: dict) -> bool | None:
+    aggregate = sample.get("scope") != "request"
+    ambiguous = False
+    for key in BOUNDS:
+        if key not in rule:
+            continue
+        limit = rule[key]
+        tokens = sample["input_tokens" if "input" in key else "output_tokens"]
+        if key.startswith("min") and limit == 0:
+            continue
+        if tokens is None:
+            ambiguous = True
+        elif aggregate and tokens >= limit:
+            ambiguous = True
+        elif (tokens >= limit) != key.startswith("min"):
+            return False
+    return None if ambiguous else True
+
+
+def select_rule(book: dict, sample: dict) -> tuple[str, dict] | str:
+    provider = book["providers"].get(sample.get("provider"))
+    if provider is None:
+        return "unknown_provider"
+    model = sample["model"].lower()
+    model = provider.get("aliases", {}).get(model, model)
+    rules = provider["models"].get(model)
+    if not rules:
+        return "unknown_model"
+    tier = sample.get("price_tier")
+    if tier is None and provider.get("schedule") == "china-peak":
+        tier = china_tier(sample, book.get("china_calendar", {}))
+        if tier is None:
+            return "missing_schedule"
+    if tier is None:
+        tier = sample.get("service_tier") or "standard"
+        tier = "standard" if tier in {"auto", "default"} else tier
+    for rule in rules:
+        if rule.get("tier", "standard") != tier:
+            continue
+        match = bound_matches(sample, rule)
+        if match is None:
+            return "missing_request_size"
+        if match:
+            return provider["currency"], rule
+    return "unknown_price_tier"
+
+
+def write_charges(sample: dict, rule: dict) -> list[tuple[int | None, object]]:
+    tokens = sample["cache_write_input_tokens"]
+    rates = rule.get("cache_write")
+    if not isinstance(rates, dict):
+        return [(tokens, rates)]
+    split = sample.get("cache_write_by_ttl", {})
+    charges = [(size, rates.get(ttl)) for ttl, size in split.items()]
+    remaining = None if tokens is None else tokens - sum(split.values())
+    return [*charges, (remaining, rates.get(sample.get("cache_write_ttl")))]
+
+
+def price_observation(book: dict, sample: dict) -> tuple[str | None, Decimal | None, str | None]:
+    matched = select_rule(book, sample)
+    if isinstance(matched, str):
+        return None, None, matched
+    currency, rule = matched
+    charges = [
+        (sample["uncached_input_tokens"], rule.get("input")),
+        (sample["cache_read_input_tokens"], rule.get("cache_read")),
+        *write_charges(sample, rule),
+        (sample["output_tokens"], rule.get("output")),
+    ]
+    known = [
+        Decimal(0) if tokens == 0 else tokens * decimal_amount(rate) / PER_MILLION
+        for tokens, rate in charges if tokens is not None and (tokens == 0 or rate is not None)
+    ]
+    gap = None if len(known) == len(charges) else "missing_tokens_or_rate"
+    return currency, sum(known, Decimal(0)) if known else None, gap
+
+
+def estimate(book: dict, usages: list[dict], expected: int) -> dict:
+    totals: dict[str, Decimal] = defaultdict(Decimal)
+    gaps = Counter()
+    covered = priced = observations = 0
+    for usage in usages:
+        samples = usage.get("observations", [])
+        if usage["coverage"] == "complete" and samples:
+            covered += 1
+        else:
+            gaps["incomplete_usage" if samples else "missing_breakdown"] += 1
+        for sample in samples:
+            observations += 1
+            currency, amount, gap = price_observation(book, sample)
+            if amount is not None:
+                totals[currency] += amount
+            if gap:
+                gaps[gap] += 1
+            else:
+                priced += 1
+    if expected > len(usages):
+        gaps["missing_trial"] += expected - len(usages)
+    complete = expected > 0 and covered == expected and not gaps
+    observed = {currency: decimal_text(amount) for currency, amount in sorted(totals.items())}
+    return {
+        "coverage": "complete" if complete else ("partial" if observed else "unknown"),
+        "observed": observed, "total": observed if complete else None,
+        "observations": observations, "priced_observations": priced, "gaps": dict(gaps),
+    }
+
+
+def summarize_pricing(usages: list[dict], book: dict | None, *, expected: int | None = None) -> dict:
+    totals: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
+    for usage in usages:
+        for entry in usage.get("reported_amounts", []):
+            totals[entry["kind"], entry["unit"], entry["source"]] += decimal_amount(entry["amount"])
+    return {
+        "estimated": estimate(book, usages, len(usages) if expected is None else expected) if book else None,
+        "reported": [
+            {"kind": kind, "unit": unit, "source": source, "amount": decimal_text(amount)}
+            for (kind, unit, source), amount in sorted(totals.items())
+        ],
+    }
