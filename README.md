@@ -1,6 +1,6 @@
 # CapEval
 
-CapEval 比较同一批任务上不同 Agent、Skill 和 Workflow 的完成情况及 token 消耗。候选接收同一份任务描述，任务方提供验收入口。
+CapEval 比较同一批任务上不同 Agent、Skill 和 Workflow 的完成情况、耗时和 token 消耗。候选接收同一份任务描述，任务方提供验收入口。
 
 ## 运行与报告
 
@@ -11,6 +11,8 @@ cap-eval report <run-dir>
 ```
 
 运行目录包含固定的 `manifest.json`、逐次试验和 `report.json`、`report.md`。重用同一目录会核对配置、输入和声明的文件摘要。需要在修复环境后重跑无效试验时，使用 `run --retry-infra`。曾经失败且已有效验收的试验仍保留。
+
+报告分别列出候选执行和独立验收的墙钟耗时。执行耗时包括候选启动脚本自身的准备和远程调度时间。汇总取每个任务和轮次的最后一次尝试，并列出有耗时记录的轮次。比较耗时节省时，只使用双方均通过验收、执行正常退出且已记录耗时的配对。旧运行可以直接用 `report` 重算，缺失耗时留空。
 
 - `run --prepare-only` 创建固定的清单和初始输入。
 - `import <run-dir> <results.json>` 导入该清单下的外部运行。结果文件包含 `manifest_fingerprint` 和 `records`。每条记录提供 `task_id`、`candidate_id`、`repeat`、`verdict` 及可选的 `usage` 和 `evidence`。

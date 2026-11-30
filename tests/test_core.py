@@ -86,6 +86,18 @@ def test_isolates_inputs_and_pairs_independent_verdicts(fixture):
     report = read(output / "report.json")
     assert report["comparisons"][0]["improved"] == 1
     assert report["comparisons"][0]["token_savings_percent"] == 60
+    result = report["matrix"][0]["results"]["next"]
+    record = read(record_dir(output, "next") / "record.json")
+    assert result["timing"] == {
+        "candidate_seconds": record["execution"]["duration_seconds"],
+        "candidate_status": "exited",
+        "candidate_returncode": 0,
+        "verifier_seconds": record["verifier_execution"]["duration_seconds"],
+    }
+    assert report["candidates"][1]["timing"]["candidate"] == {
+        "measured_runs": 1, "observed_seconds": result["timing"]["candidate_seconds"],
+    }
+    assert report["comparisons"][0]["timing"]["measured_pairs"] == 0
     assert main(["run", str(config), "-o", str(output)]) == 0
     assert not record_dir(output, "next", 2).exists()
     write(fixture / "prompt.txt", "changed task")
@@ -216,6 +228,10 @@ def test_verifies_timeout_artifact_and_tracks_infra_cost(fixture):
     assert report["comparisons"][0]["token_status"] == "incomplete_usage"
     assert report["comparisons"][0]["token_savings_percent"] is None
     assert report["comparisons"][0]["candidate_usage"]["observed_total_tokens"] == 10
+    assert report["matrix"][0]["results"]["slow"]["timing"]["candidate_status"] == "timeout"
+    assert report["comparisons"][0]["timing"]["savings_percent"] is None
+    assert report["candidates"][0]["timing"]["candidate"]["observed_seconds"] == second["execution"]["duration_seconds"]
+    assert "超时" in (output / "report.md").read_text(encoding="utf-8")
 
 
 def test_manual_judgment_and_import_are_bound_to_run(fixture):
@@ -244,10 +260,39 @@ def test_manual_judgment_and_import_are_bound_to_run(fixture):
     assert main(["import", str(blank), str(envelope)]) == 0
     assert not record_dir(blank, "next", 2).exists()
     assert read(blank / "report.json")["candidates"][0]["usage"]["total_tokens"] is None
+    assert read(blank / "report.json")["candidates"][0]["timing"]["candidate"] == {
+        "measured_runs": 0, "observed_seconds": None,
+    }
     assert (record_dir(blank, "next") / "imported/review.txt").exists()
     result["verdict"] = "fail"
     write(envelope, json.dumps({"manifest_fingerprint": fingerprint, "records": [result]}))
     assert main(["import", str(blank), str(envelope)]) != 0
+
+
+def test_reports_paired_wall_time_from_imported_trials(fixture):
+    output = fixture / "out"
+    config = configure(fixture, ["old", "next"])
+    assert main(["run", str(config), "-o", str(output), "--prepare-only"]) == 0
+    fingerprint = read(output / "manifest.json")["fingerprint"]
+    envelope = fixture / "external.json"
+    records = [
+        {"task_id": "file", "candidate_id": name, "repeat": 1, "verdict": "pass",
+         "execution": {"status": "exited", "returncode": 0, "duration_seconds": seconds},
+         "verifier_execution": {"duration_seconds": verifier_seconds}}
+        for name, seconds, verifier_seconds in [("old", 20, 0), ("next", 15, True)]
+    ]
+    write(envelope, json.dumps({"manifest_fingerprint": fingerprint, "records": records}))
+    assert main(["import", str(output), str(envelope)]) == 0
+    report = read(output / "report.json")
+    assert report["comparisons"][0]["timing"] == {
+        "measured_pairs": 1, "baseline_seconds": 20, "candidate_seconds": 15,
+        "delta_seconds": -5, "savings_percent": 25,
+    }
+    assert report["candidates"][0]["timing"]["verifier"]["observed_seconds"] == 0
+    assert report["candidates"][1]["timing"]["verifier"]["observed_seconds"] is None
+    markdown = (output / "report.md").read_text(encoding="utf-8")
+    assert "执行 15.000 秒" in markdown
+    assert "25.00%" in markdown
 
 
 def test_repeated_suite_pins_transitive_files_and_reports_offline(fixture):

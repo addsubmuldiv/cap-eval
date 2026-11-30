@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from itertools import combinations
+from math import inf
 from pathlib import Path
 
 from .pricing import summarize_pricing
@@ -59,6 +60,28 @@ def attempts_costs(attempt_lists: list[list[Attempt]], prices: dict | None = Non
     return {name: add_pricing(summarize_usage(group), group, prices) for name, group in groups.items()}
 
 
+def duration_seconds(execution) -> int | float | None:
+    seconds = execution.get("duration_seconds") if isinstance(execution, dict) else None
+    return seconds if type(seconds) in (int, float) and 0 <= seconds < inf else None
+
+
+def summarize_duration(records: list[dict], phase: str) -> dict:
+    values = [duration_seconds(record.get(phase)) for record in records]
+    measured = [value for value in values if value is not None]
+    return {"measured_runs": len(measured), "observed_seconds": round(sum(measured), 3) if measured else None}
+
+
+def trial_timing(record: dict) -> dict:
+    execution = record.get("execution")
+    execution = execution if isinstance(execution, dict) else {}
+    return {
+        "candidate_seconds": duration_seconds(execution),
+        "candidate_status": execution.get("status"),
+        "candidate_returncode": execution.get("returncode"),
+        "verifier_seconds": duration_seconds(record.get("verifier_execution")),
+    }
+
+
 def candidate_summary(candidate: dict, trials: dict[Slot, list[Attempt]], prices: dict | None = None) -> dict:
     by_slot = {slot: attempts for slot, attempts in trials.items() if slot.candidate_id == candidate["id"]}
     effective = [(slot, attempts[-1]) for slot, attempts in by_slot.items() if attempts]
@@ -68,6 +91,7 @@ def candidate_summary(candidate: dict, trials: dict[Slot, list[Attempt]], prices
     total = usage["total_tokens"]
     passed = counts["pass"]
     usage["tokens_per_pass"] = round(total / passed, 2) if total is not None and passed else None
+    records = [attempt.record for _, attempt in effective]
     return add_pricing({
         "id": candidate["id"],
         "artifact_ref": candidate["artifact_ref"],
@@ -81,6 +105,8 @@ def candidate_summary(candidate: dict, trials: dict[Slot, list[Attempt]], prices
         "infra_error_runs": counts["infra_error"],
         "missing_runs": len(by_slot) - len(effective),
         "usage": usage,
+        "timing": {"candidate": summarize_duration(records, "execution"),
+                   "verifier": summarize_duration(records, "verifier_execution")},
         "costs": attempts_costs(list(by_slot.values()), prices),
     }, judged_usage, prices, expected=len(by_slot))
 
@@ -104,6 +130,7 @@ def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict |
             "source": judgment["source"] if judgment else record["source"],
             "reason": judgment.get("reason") if judgment else record.get("reason"),
             "usage": record["usage"],
+            "timing": trial_timing(record),
             "record": (path / ("judgment.json" if judgment else "record.json")).as_posix()
             if (attempt.path / "record.json").exists() else None,
             "evidence": [(path / name).as_posix() for name in evidence],
@@ -111,11 +138,33 @@ def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict |
     return [{"task_id": task_id, "repeat": repeat, "results": results} for (task_id, repeat), results in rows.items()]
 
 
+def completed_duration(timing: dict) -> int | float | None:
+    code = timing["candidate_returncode"]
+    if timing["candidate_status"] == "exited" and type(code) is int and code == 0:
+        return timing["candidate_seconds"]
+    return None
+
+
+def summarize_paired_timing(durations: list[tuple[int | float, int | float]]) -> dict:
+    baseline = candidate = delta = savings = None
+    if durations:
+        baseline_values, candidate_values = zip(*durations)
+        baseline = round(sum(baseline_values), 3)
+        candidate = round(sum(candidate_values), 3)
+        delta = round(candidate - baseline, 3)
+        savings = round(-delta / baseline * 100, 4) if baseline else None
+    return {
+        "measured_pairs": len(durations), "baseline_seconds": baseline, "candidate_seconds": candidate,
+        "delta_seconds": delta, "savings_percent": savings,
+    }
+
+
 def compare(baseline: str, candidate: str, matrix: list[dict]) -> dict:
     labels = {("pass", "pass"): "both_pass", ("fail", "fail"): "both_fail",
               ("fail", "pass"): "improved", ("pass", "fail"): "regressed"}
     paired = {label: [] for label in [*labels.values(), "unpaired"]}
     baseline_usage, candidate_usage = [], []
+    paired_durations = []
     complete_usage_pairs = 0
     same_models = True
     for row in matrix:
@@ -124,6 +173,11 @@ def compare(baseline: str, candidate: str, matrix: list[dict]) -> dict:
         paired[label].append({"task_id": row["task_id"], "repeat": row["repeat"]})
         if label == "unpaired":
             continue
+        if label == "both_pass":
+            baseline_seconds = completed_duration(left["timing"])
+            candidate_seconds = completed_duration(right["timing"])
+            if baseline_seconds is not None and candidate_seconds is not None:
+                paired_durations.append((baseline_seconds, candidate_seconds))
         baseline_usage.append(left["usage"])
         candidate_usage.append(right["usage"])
         if left["usage"]["coverage"] == right["usage"]["coverage"] == "complete":
@@ -162,6 +216,7 @@ def compare(baseline: str, candidate: str, matrix: list[dict]) -> dict:
         "token_status": token_status,
         "token_delta": token_delta,
         "token_savings_percent": savings,
+        "timing": summarize_paired_timing(paired_durations),
     }
 
 
@@ -200,6 +255,42 @@ def table_value(value) -> str:
 
 def amount_list(values: dict | None) -> str:
     return " / ".join(f"{unit} {amount}" for unit, amount in (values or {}).items()) or "—"
+
+
+def seconds_text(value) -> str:
+    return "—" if value is None else f"{value:,.3f}"
+
+
+def trial_timing_text(timing: dict) -> str:
+    parts = []
+    if (seconds := timing.get("candidate_seconds")) is not None:
+        parts.append(f"执行 {seconds_text(seconds)} 秒")
+    if (seconds := timing.get("verifier_seconds")) is not None:
+        parts.append(f"验收 {seconds_text(seconds)} 秒")
+    status = timing.get("candidate_status")
+    code = timing.get("candidate_returncode")
+    if status == "timeout":
+        parts.append("超时")
+    elif status == "start_error":
+        parts.append("启动失败")
+    elif type(code) is int and code:
+        parts.append(f"退出码 {code}")
+    return " · ".join(parts)
+
+
+def timing_markdown(candidates: list[dict]) -> list[str]:
+    lines = ["", "## 耗时", "",
+             "每个任务和轮次取最后一次尝试。统计包含失败和超时，缺失耗时留空。", "",
+             "| 候选 | 执行合计（秒） | 执行已测轮次 | 独立验收合计（秒） | 验收已测轮次 |",
+             "| --- | ---: | ---: | ---: | ---: |"]
+    for row in candidates:
+        execution = row["timing"]["candidate"]
+        verifier = row["timing"]["verifier"]
+        planned = row["planned_runs"]
+        lines.append(f"| {row['id']} | {seconds_text(execution['observed_seconds'])} "
+                     f"| {execution['measured_runs']}/{planned} | {seconds_text(verifier['observed_seconds'])} "
+                     f"| {verifier['measured_runs']}/{planned} |")
+    return lines
 
 
 def pricing_markdown(report: dict) -> list[str]:
@@ -260,18 +351,23 @@ def markdown(report: dict) -> str:
                      f"| {row['missing_runs']} | {number(usage['observed_total_tokens'])} | {usage['coverage']['complete']} "
                      f"| {number(usage['tokens_per_pass'])} |")
 
+    lines += timing_markdown(candidates)
+
     if report["comparisons"]:
         lines += ["", "## 逐题配对", "",
-                  "| 基线 | 对照 | 有效配对 | 由失败转为通过 | 由通过转为失败 | 通过率差值 | 用量完整配对 | token 节省 |",
-                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+                  "耗时节省只统计双方均通过验收、正常退出且有执行耗时的配对。", "",
+                  "| 基线 | 对照 | 有效配对 | 由失败转为通过 | 由通过转为失败 | 通过率差值 | 用量完整配对 | token 节省 | 耗时配对/均通过 | 执行耗时节省 |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
         reasons = {"missing_pairs": "有缺失配对", "incomplete_usage": "有用量缺口", "different_models": "模型组合不同"}
         for row in report["comparisons"]:
             token = percent(row["token_savings_percent"])
             if row["token_status"] in reasons:
                 token = reasons[row["token_status"]]
             points = percent(row["completion_delta_percentage_points"], " 个百分点")
+            timing = row["timing"]
             lines.append(f"| {row['baseline']} | {row['candidate']} | {row['valid_pairs']}/{row['planned_pairs']} "
-                         f"| {row['improved']} | {row['regressed']} | {points} | {row['complete_usage_pairs']} | {token} |")
+                         f"| {row['improved']} | {row['regressed']} | {points} | {row['complete_usage_pairs']} | {token} "
+                         f"| {timing['measured_pairs']}/{row['both_pass']} | {percent(timing['savings_percent'])} |")
 
     lines += ["", "## 任务和轮次", "", "| 任务 | 轮次 | " + " | ".join(row["id"] for row in candidates) + " |",
               "| --- | ---: | " + " | ".join("---" for _ in candidates) + " |"]
@@ -282,6 +378,8 @@ def markdown(report: dict) -> str:
             verdict = result["verdict"]
             if result.get("record"):
                 verdict = f"[{verdict}]({result['record']})"
+            if timing := trial_timing_text(result.get("timing", {})):
+                verdict += f" · {timing}"
             results.append(verdict)
         lines.append(f"| {row['task_id']} | {row['repeat']} | " + " | ".join(results) + " |")
 
