@@ -1,0 +1,129 @@
+"""Give a network-disabled Linux container a single model service over a Unix socket."""
+
+from contextlib import contextmanager
+import http.client
+import os
+from pathlib import Path
+import select
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+from urllib.parse import urlsplit
+
+
+CODEX_HOSTS = ("api.openai.com", "auth.openai.com", "chatgpt.com")
+SOCKET = "/run/capeval-model.sock"
+SCRIPT = "/opt/capeval/model_network.py"
+
+
+def transfer(left, right):
+    peers = {left: right, right: left}
+    while peers:
+        readable, _, _ = select.select(list(peers), [], [], 300)
+        if not readable:
+            return
+        for source in readable:
+            chunk = source.recv(65536)
+            if chunk:
+                peers[source].sendall(chunk)
+            else:
+                peers.pop(source).shutdown(socket.SHUT_WR)
+
+
+def codex_connection(client, upstream):
+    # A CONNECT tunnel has no request body. Do not forward the client's headers or credentials.
+    with client.makefile("rb", buffering=0) as stream:
+        line = stream.readline(4097)
+        size = len(line)
+        while size <= 16384:
+            header = stream.readline(4097)
+            if header == b"\r\n":
+                break
+            if not header:
+                raise OSError("Incomplete CONNECT headers")
+            size += len(header)
+        else:
+            raise OSError("CONNECT headers too long")
+    fields = line.split()
+    targets = {(host + ":443").encode(): host for host in CODEX_HOSTS}
+    if len(fields) != 3 or fields[0] != b"CONNECT" or fields[1].lower() not in targets:
+        client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+        return None
+    host = targets[fields[1].lower()]
+    if upstream:
+        proxy = urlsplit(upstream)
+        if proxy.scheme != "http" or not proxy.hostname or proxy.username or proxy.password:
+            raise OSError("CAP_EVAL_HTTPS_PROXY must be an HTTP proxy URL without credentials")
+        connection = http.client.HTTPConnection(proxy.hostname, proxy.port or 80, timeout=15)
+        connection.set_tunnel(host, 443)
+        connection.connect()
+        remote = connection.sock
+    else:
+        remote = socket.create_connection((host, 443), timeout=15)
+    client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+    return remote
+
+
+@contextmanager
+def model_socket(*, relay_port=None):
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            try:
+                self.request.settimeout(20)
+                remote = (socket.create_connection(("127.0.0.1", relay_port), timeout=15) if relay_port else
+                          codex_connection(self.request, os.environ.get("CAP_EVAL_HTTPS_PROXY")))
+                if remote is not None:
+                    with remote:
+                        remote.settimeout(None)
+                        self.request.settimeout(None)
+                        transfer(self.request, remote)
+            except OSError:
+                return
+
+    class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+    with tempfile.TemporaryDirectory(prefix="capeval-net-") as directory:
+        path = Path(directory) / "model.sock"
+        with Server(str(path), Handler) as server:
+            os.chmod(path, 0o600)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                yield path
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+def launch(mode, argv):
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as remote:
+                    remote.connect(SOCKET)
+                    transfer(self.request, remote)
+            except OSError:
+                return
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+        env = dict(os.environ)
+        if mode == "relay":
+            env["ANTHROPIC_BASE_URL"] = endpoint
+        elif mode == "codex":
+            for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+                env[name] = env[name.lower()] = endpoint
+            env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+        else:
+            raise ValueError("Unknown model network mode")
+        return subprocess.run(argv, env=env, check=False).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(launch(sys.argv[1], sys.argv[2:]))

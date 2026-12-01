@@ -16,4 +16,4 @@ cap-eval = "cap_eval.cli:main"
 include = ["cap_eval*"]
 
 [tool.setuptools.package-data]
-cap_eval = ["official-prices.json"]
+cap_eval = ["official-prices.json", "litellm-snapshot.json"]

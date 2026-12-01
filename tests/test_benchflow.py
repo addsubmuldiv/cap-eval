@@ -100,6 +100,14 @@ class BenchFlowBackendTests(unittest.TestCase):
         result = self.run_trial("oracle", native, reward_text="1\n")
         self.assertEqual(result["verdict"], "infra_error")
 
+    def test_timing_comes_from_distinct_native_phases(self):
+        native = self.native_control("oracle", 1.0)
+        native["timing"] = {"agent_execution": 0.5, "verifier": 4.0, "verifier_sandbox_total": 12.0}
+        result = self.run_trial("oracle", native, reward_text="1\n")
+        self.assertEqual(result["execution"]["duration_seconds"], 0.5)
+        self.assertEqual(result["verifier_execution"]["duration_seconds"], 4.0)
+        self.assertGreaterEqual(result["execution"]["backend_wall_seconds"], 0)
+
     def test_scored_agent_timeout_uses_the_verifier_reward_and_partial_usage(self):
         native = self.native_control("codex-acp", 0.0)
         native["model"] = "demo-model"

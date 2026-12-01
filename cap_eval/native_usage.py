@@ -97,7 +97,7 @@ def last_usage(events: list[dict], kind: str) -> dict:
 def codex_sample(model: str, usage: dict, **metadata) -> dict:
     return observation(
         model, input_value=usage.get("input_tokens"), output=usage.get("output_tokens"),
-        cache_read=usage.get("cached_input_tokens"), cache_write=usage.get("cache_write_input_tokens"),
+        cache_read=usage.get("cached_input_tokens", 0), cache_write=usage.get("cache_write_input_tokens", 0),
         reasoning=usage.get("reasoning_output_tokens"), inclusive=True, raw_usage=usage, **metadata,
     )
 

@@ -12,8 +12,10 @@ from .external import import_results, judge, known_slot
 from .report import write_report
 from .runner import run_trials
 from .native_usage import read_native_usage
-from .pricing import load_prices, summarize_pricing
-from .storage import EvalError, json_digest, run_lock, write_json
+from .pricing import load_prices, summarize_pricing, validate_prices
+from .storage import EvalError, json_digest, run_lock, write_json, write_text
+from .crossrun import compare_runs, comparison_markdown
+from .litellm import import_catalog
 from .trials import validate_usage
 from .usage import NATIVE_FORMATS, usage_settings
 
@@ -24,6 +26,7 @@ def create_parser() -> argparse.ArgumentParser:
 
     run = commands.add_parser("run", help="Create or resume a run")
     run.add_argument("config", type=Path, help="Evaluation YAML configuration")
+    run.add_argument("--only", action="append", default=[], metavar="CANDIDATE", help="Execute only the named candidate (repeatable)")
     run.add_argument("-o", "--output", "--run-dir", type=Path, help="Run directory")
     mode = run.add_mutually_exclusive_group()
     mode.add_argument("--prepare-only", action="store_true", help="Write the manifest and snapshots without executing trials")
@@ -31,7 +34,20 @@ def create_parser() -> argparse.ArgumentParser:
 
     report = commands.add_parser("report", help="Recompute a run's JSON and Markdown reports offline")
     report.add_argument("run_dir", type=Path)
-    report.add_argument("--prices", help="Override the price snapshot with 'official' or a JSON file")
+    report.add_argument("--prices", help="Use 'official', 'litellm', or a frozen price JSON file")
+    report.add_argument("-o", "--output", type=Path, help="Write recomputed reports outside the archived run")
+
+    compare = commands.add_parser("compare", help="Compare candidates from compatible archived runs")
+    compare.add_argument("--arm", action="append", required=True, metavar="LABEL=DIRECTORY:CANDIDATE")
+    compare.add_argument("--baseline", help="Baseline label (defaults to the first arm)")
+    compare.add_argument("--prices", help="Reprice every arm with the same snapshot")
+    compare.add_argument("-o", "--output", type=Path, help="Write comparison.json and comparison.md")
+
+    freeze = commands.add_parser("freeze-prices", help="Freeze selected models from a local LiteLLM price catalog")
+    freeze.add_argument("catalog", type=Path)
+    freeze.add_argument("--model", action="append", required=True)
+    freeze.add_argument("--as-of", required=True, help="Catalog date (YYYY-MM-DD)")
+    freeze.add_argument("-o", "--output", type=Path, required=True)
 
     usage = commands.add_parser("usage", help="Read a trial's native usage log or export")
     usage.add_argument("format", choices=NATIVE_FORMATS)
@@ -68,6 +84,9 @@ def new_run_path(config: Path) -> Path:
 
 def run_from_config(args: argparse.Namespace) -> Path:
     plan = load_plan(args.config)
+    unknown = set(args.only) - {c["id"] for c in plan.manifest["candidates"]}
+    if unknown:
+        raise EvalError(f"Unknown --only candidate: {', '.join(sorted(unknown))}")
     run_dir = (args.output or new_run_path(args.config)).resolve()
     for source, _ in plan.sources.values():
         if source.is_dir() and run_dir.is_relative_to(source):
@@ -76,13 +95,21 @@ def run_from_config(args: argparse.Namespace) -> Path:
     with run_lock(run_dir):
         prepare_run(plan, run_dir)
         if not args.prepare_only:
-            run_trials(run_dir, plan, retry_infra=args.retry_infra)
+            run_trials(run_dir, plan, retry_infra=args.retry_infra, only=set(args.only))
         write_report(run_dir, plan.manifest)
     return run_dir
 
 
 def update_run(args: argparse.Namespace) -> Path:
     run_dir = args.run_dir.resolve()
+    if args.command == "report" and args.output:
+        destination = args.output.resolve()
+        if destination.is_relative_to(run_dir):
+            raise EvalError("Use a report output directory outside the source run")
+        destination.mkdir(parents=True, exist_ok=True)
+        prices = load_prices(args.prices) if args.prices else None
+        write_report(run_dir, load_manifest(run_dir), prices=prices, destination=destination)
+        return destination
     with run_lock(run_dir):
         manifest = load_manifest(run_dir)
         if args.command == "import":
@@ -124,6 +151,28 @@ def read_usage_command(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = create_parser().parse_args(argv)
     try:
+        if args.command == "compare":
+            result = compare_runs(args.arm, args.baseline, load_prices(args.prices) if args.prices else None)
+            output = comparison_markdown(result)
+            if args.output:
+                destination = args.output.resolve()
+                if any(destination.is_relative_to(Path(arm["run"])) for arm in result["arms"].values()):
+                    raise EvalError("Use a comparison output directory outside the source runs")
+                destination.mkdir(parents=True, exist_ok=True)
+                write_json(destination / "comparison.json", result)
+                write_text(destination / "comparison.md", output)
+                print(destination / "comparison.md")
+            else:
+                print(output)
+            return 2 if result["status"] == "incompatible" else 0
+        if args.command == "freeze-prices":
+            if args.catalog.resolve() == args.output.resolve():
+                raise EvalError("Output must be different from the source catalog")
+            book = validate_prices(import_catalog(args.catalog, args.model, args.as_of))
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            write_json(args.output, book)
+            print(args.output)
+            return 0
         if args.command == "usage":
             read_usage_command(args)
             return 0

@@ -1,0 +1,8 @@
+# The staged A2 payload is byte-checked on both the Windows launcher and Linux host.
+/scripts/a2-host.sh text eol=lf
+/scripts/a2_container.py text eol=lf
+/cap_eval/__init__.py text eol=lf
+/cap_eval/sandbox_network.py text eol=lf
+/benchmarks/a2/workflow.sh text eol=lf
+/benchmarks/a2/verify.py text eol=lf
+/benchmarks/a2/fixture/* text eol=lf

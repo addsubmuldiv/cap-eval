@@ -295,6 +295,50 @@ def test_reports_paired_wall_time_from_imported_trials(fixture):
     assert "25.00%" in markdown
 
 
+def test_compare_reuses_baseline_and_reports_changed_protocol(fixture):
+    first, second, destination = (fixture / n for n in ("first", "second", "comparison"))
+    config = configure(fixture, ["old", "next"])
+    assert main(["run", str(config), "-o", str(first), "--only", "old"]) == 0
+    assert not record_dir(first, "next").exists()
+    assert main(["run", str(config), "-o", str(second), "--only", "next"]) == 0
+    compare = ["compare", "--arm", f"base={first}:old", "--arm", f"test={second}:next", "-o", str(destination)]
+    assert main(compare) == 0
+    result = read(destination / "comparison.json")
+    task, = result["comparisons"][0]["tasks"]
+    assert (result["status"], task["pass_delta_pp"], task["token_delta"], task["cost_delta"]) == ("compatible", 100, -6, None)
+    previous = (second / "report.json").read_bytes()
+    reprice = fixture / "reprice"
+    assert main(["report", str(second), "--prices", "litellm", "-o", str(reprice)]) == 0
+    assert (second / "report.json").read_bytes() == previous
+    assert (reprice / "report.json").is_file()
+    write(fixture / "prompt.txt", "changed task")
+    third = fixture / "third"
+    assert main(["run", str(config), "-o", str(third), "--prepare-only"]) == 0
+    assert main(["compare", "--arm", f"a={first}:old", "--arm", f"b={third}:next", "-o", str(destination)]) == 2
+    assert "inputs" in read(destination / "comparison.json")["comparisons"][0]["tasks"][0]["incompatible"]
+
+
+def test_repeated_samples_do_not_pair_by_repeat_number():
+    from cap_eval.report import compare
+
+    def row(verdict, seconds):
+        return {"verdict": verdict, "timing": {"candidate_status": "exited", "candidate_returncode": 0,
+                                               "candidate_seconds": seconds},
+                "usage": {"coverage": "complete", "by_model": {"a": {"input_tokens": 0, "output_tokens": 0}}}}
+
+    def compared(a, b):
+        return compare("a", "b", [{"task_id": "case", "repeat": i, "results": {"a": x, "b": y}}
+                                  for i, (x, y) in enumerate(zip(a, b), 1)])
+
+    a = [row("pass", 12), row("pass", 18), row("fail", 1)]
+    b = [row("fail", 2), row("pass", 10), row("pass", 14)]
+    result = compared(a, b)
+    assert result == compared(a, list(reversed(b)))
+    assert result["pairs"] is None and result["improved"] == result["regressed"] == 0
+    assert result["tasks"][0]["baseline"]["flaky"]
+    assert result["timing"]["baseline_seconds"] == 15 and result["timing"]["candidate_seconds"] == 12
+
+
 def test_repeated_suite_pins_transitive_files_and_reports_offline(fixture):
     output = fixture / "out"
     config = configure(fixture, ["old", "nonzero"])

@@ -1,5 +1,7 @@
 schema_version: 1
 model: deepseek-v4-flash[1m]
+pricing: litellm
+usage: {billing: gateway}
 timeout_seconds: 1800
 verifier_timeout_seconds: 300
 repeats: 1
@@ -8,6 +10,9 @@ pinned_files:
   - verify.py
   - workflow.sh
   - ../../scripts/a2-host.sh
+  - ../../scripts/a2_container.py
+  - ../../cap_eval/__init__.py
+  - ../../cap_eval/sandbox_network.py
   - ../../cap_eval/metering.py
   - ../../cap_eval/usage.py
 environment:
@@ -19,15 +24,21 @@ environment:
   torch: 2.10.0
   torch_npu: 2.10.0.post4
   triton_ascend: 3.2.2
-  execution: isolated A2 workspace with a shared host runtime
+  execution: per-attempt Docker candidate and offline verifier
 
 candidates:
   - id: mindspeed
     artifact_ref: Ascend/MindSpeed-Agent@126f9168cd8983127e8288c6a3c7480b976d6788
-    entry: ['{python}', '{root}/../../scripts/a2_adapter.py', candidate, --workflow, mindspeed]
+    kind: workflow
+    harness: claude-code
+    trigger_mode: explicit
+    entry: ['{python}', '{root}/../../scripts/a2_adapter.py', candidate, --sandbox, docker, --workflow, mindspeed]
   - id: cannbot
     artifact_ref: cann/cannbot@e80b08465d187855f5f7e3b5098242da89a7bf2a
-    entry: ['{python}', '{root}/../../scripts/a2_adapter.py', candidate, --workflow, cannbot]
+    kind: workflow
+    harness: claude-code
+    trigger_mode: explicit
+    entry: ['{python}', '{root}/../../scripts/a2_adapter.py', candidate, --sandbox, docker, --workflow, cannbot]
     environment:
       skills: 70e2c52e1c2abe53ccee944c46932a3413af0652
       knowledge: 276fdec6e33c06f8a51fcb629d4a4f3dd292638c

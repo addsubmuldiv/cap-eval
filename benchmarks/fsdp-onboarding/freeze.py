@@ -5,30 +5,49 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 
 import yaml
 
 
-MIND_SOURCE_FILES = (
-    "core/runner", "core/workflow", "plugins/model-migration/workflows/fsdp-training-onboarding.yaml",
-    "plugins/model-migration/agents/fsdp-training-developer", "plugins/model-migration/gates/fsdp_training_onboarding.py",
-    "plugins/model-migration/gates/fsdp_training_development.py",
-    "plugins/model-migration/gates/fsdp_training_development_observe.py",
-    "skills/model-migration/llm-mm/fsdp-training-onboarding", "catalog/plugins.yaml",
-)
+WORKFLOW_INPUTS = ("catalog", "core", "plugins", "skills", "knowledge", "tools",
+                   "benchmark/veomni/schemas", "benchmark/veomni/quick_migration", "benchmark/agents/ops",
+                   "docs/migration/v0_7-layout.json", "docs/repo-instructions.template.md", "install.sh",
+                   "README.md", "LICENSE", "CLAUDE.md", "AGENTS.md")
+GENERATED = {".git", "__pycache__", ".pytest_cache", "node_modules", ".runtime", ".skills-install-backup"}
 
 
-def workflow_digest(source):
+def workflow_digest(source, destination=None):
+    """Fingerprint the same runtime files that the trial stages, including local edits."""
+    for required in ("tools/install-unit.py", "core/runner/cli.py",
+                     "plugins/model-migration/workflows/fsdp-training-onboarding.yaml"):
+        if not (source / required).is_file():
+            raise OSError(f"Missing workflow artifact: {required}")
     checksum = hashlib.sha256()
-    for name in MIND_SOURCE_FILES:
-        item = source / name
-        if not item.exists():
-            raise OSError(f"Missing workflow artifact: {item}")
-        files = sorted(item.rglob("*.py")) if name.startswith("core/") else (
-            sorted(path for path in item.rglob("*") if path.is_file()) if item.is_dir() else [item])
+    for name in WORKFLOW_INPUTS:
+        root = source / name
+        if not root.exists() or root.is_symlink():
+            continue
+        files = [root] if root.is_file() else []
+        if root.is_dir():
+            for directory, dirs, names in os.walk(root):
+                dirs[:] = sorted(d for d in dirs if d not in GENERATED and not d.startswith(".env")
+                                 and not (Path(directory) / d).is_symlink())
+                files.extend(Path(directory) / n for n in sorted(names) if not n.startswith(".env"))
         for path in files:
-            checksum.update(path.relative_to(source).as_posix().encode("utf-8") + b"\0")
-            checksum.update(hashlib.sha256(path.read_bytes()).digest())
+            # The installer regenerates plugin links inside the staged copy.
+            if path.is_symlink() or not path.is_file() or path.suffix == ".pyc":
+                continue
+            relative = path.relative_to(source)
+            contents = path.read_bytes()
+            checksum.update(relative.as_posix().encode("utf-8") + b"\0")
+            checksum.update(bytes([bool(path.stat().st_mode & 0o111)]))
+            checksum.update(hashlib.sha256(contents).digest())
+            if destination is not None:
+                target = destination / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(contents)
+                shutil.copymode(path, target)
     return checksum.hexdigest()
 
 
@@ -67,7 +86,7 @@ def main():
             item["artifact_ref"] = f"MindSpeed-Agent:sha256:{version}"
     for task in suite["tasks"]:
         case = (args.assets / "cases" / f"{task['id']}.json").resolve(strict=True)
-        suite["pinned_files"].append(Path(os.path.relpath(case, here)).as_posix())
+        task["pinned_files"] = [Path(os.path.relpath(case, here)).as_posix()]
     path = here / args.output_name
     path.write_text(yaml.safe_dump(suite, sort_keys=False, allow_unicode=True), encoding="utf-8")
     print(path)

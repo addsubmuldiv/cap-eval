@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import queue
 import re
@@ -24,6 +25,9 @@ from cap_eval.storage import EvalError, read_json, write_json
 
 PAYLOAD_FILES = (
     "scripts/a2-host.sh",
+    "scripts/a2_container.py",
+    "cap_eval/__init__.py",
+    "cap_eval/sandbox_network.py",
     "benchmarks/a2/workflow.sh",
     "benchmarks/a2/verify.py",
     "benchmarks/a2/fixture/bias_relu.py",
@@ -128,6 +132,7 @@ class CandidateLaunch:
     workflow: str | None
     gateway: str
     command: list[str]
+    sandbox: str
 
 
 def parse_launch(name: str, args: list[str]) -> CandidateLaunch:
@@ -136,6 +141,7 @@ def parse_launch(name: str, args: list[str]) -> CandidateLaunch:
     parser = argparse.ArgumentParser(prog="a2_adapter.py candidate", add_help=False, exit_on_error=False)
     parser.add_argument("--workflow", choices=WORKFLOW_RECIPES)
     parser.add_argument("--gateway", choices=("native", "anthropic-relay"))
+    parser.add_argument("--sandbox", choices=("docker", "host"), default="host")
     options, unknown = parser.parse_known_args(args[:separator])
     workflow = options.workflow
     if not args and name in WORKFLOW_RECIPES:
@@ -144,7 +150,7 @@ def parse_launch(name: str, args: list[str]) -> CandidateLaunch:
         raise A2Error("Use candidate [--gateway MODE] -- COMMAND [ARG ...] or candidate --workflow RECIPE.")
     if command and (not command[0] or any("\0" in arg for arg in command)):
         raise A2Error("An agent command needs an executable and arguments without NUL bytes.")
-    return CandidateLaunch(workflow, options.gateway or ("anthropic-relay" if workflow else "native"), command)
+    return CandidateLaunch(workflow, options.gateway or ("anthropic-relay" if workflow else "native"), command, options.sandbox)
 
 
 def launch_command(command: list[str], model: str, root: PurePosixPath, target: PurePosixPath) -> list[str]:
@@ -179,6 +185,19 @@ def candidate(host: A2Host, attempt: Path, arguments: list[str] | None = None) -
     if not re.fullmatch(CANDIDATE_ID, name):
         raise A2Error("Invalid A2 candidate ID.")
     launch = parse_launch(name, arguments or [])
+    image = os.environ.get("CAP_EVAL_A2_IMAGE", "") if launch.sandbox == "docker" else None
+    if image is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        raise A2Error("CAP_EVAL_A2_IMAGE must be the immutable Docker image ID staged on A2")
+    revisions = {}
+    if image and launch.workflow:
+        manifest = read_json(attempt.parents[4] / "manifest.json")
+        candidate_spec = next(item for item in manifest["candidates"] if item["id"] == name)
+        revisions[launch.workflow] = candidate_spec["artifact_ref"].rpartition("@")[2]
+        if launch.workflow == "cannbot":
+            for key in ("skills", "knowledge"):
+                revisions["cannbot-" + key] = candidate_spec["environment"][key]
+        if not all(re.fullmatch(r"[0-9a-f]{40}", rev) for rev in revisions.values()):
+            raise A2Error("The A2 workflow and dependencies must identify exact Git revisions")
     trial = f"{name}-{secrets.token_hex(8)}"
     target = host.root / "trials" / trial
     model = os.environ["CAP_EVAL_MODEL"]
@@ -191,9 +210,17 @@ def candidate(host: A2Host, attempt: Path, arguments: list[str] | None = None) -
         prepared = host.ssh(host.host_script("prepare", trial), timeout=30)
         if prepared.returncode:
             raise A2Error("Could not prepare an isolated A2 trial directory.")
-        write_json(attempt / "a2-trial.json", {"trial": trial, "device": host.device, "workflow": launch.workflow})
+        write_json(attempt / "a2-trial.json", {"trial": trial, "device": host.device, "workflow": launch.workflow,
+                                               "image": image})
+        write_json(attempt / "sandbox-runtime.json", {"engine": launch.sandbox, "image": image,
+                   "network": ("model-only" if image else "host"), "verifier": "separate-container" if image else "host",
+                   "devices": [host.device]})
         host.transfer(Path(os.environ["CAP_EVAL_PROMPT_FILE"]), target / "prompt.md")
-        if launch.workflow:
+        if image:
+            command = launch_command(launch.command, model, host.root, target)
+            args = host.host_script("docker-candidate", trial, image, launch.workflow or "", model, port, timeout,
+                                    os.environ.get("CAP_EVAL_A2_CODEX_AUTH", ""), json.dumps(revisions), *command)
+        elif launch.workflow:
             args = host.host_script("candidate", trial, launch.workflow, model, port, timeout)
         else:
             command = launch_command(launch.command, model, host.root, target)
@@ -216,13 +243,20 @@ def verify(host: A2Host, attempt: Path) -> int:
     if workflow is not None and workflow not in WORKFLOW_RECIPES:
         raise A2Error("Invalid A2 workflow in the execution receipt.")
     host.check_payload()
-    args = host.host_script("verify", trial, workflow or "")
+    image = metadata.get("image")
+    args = (host.host_script("docker-verify", trial, image, workflow or "") if image
+            else host.host_script("verify", trial, workflow or ""))
     result = host.ssh(args)
     if result.returncode == 255:
         raise A2Error("A2 SSH disconnected during verification.")
     target = host.root / "trials" / trial
     verdict = Path(os.environ["CAP_EVAL_VERDICT_FILE"])
     host.transfer(verdict, target / "precision.json", download=True)
+    receipt = attempt / "sandbox-runtime.json"
+    if receipt.is_file():
+        result_data = read_json(verdict)
+        result_data["isolation"] = read_json(receipt)
+        write_json(verdict, result_data)
     has_delivery = host.ssh(["test", "-f", target / "delivery/submission.py"], capture_output=True, timeout=15)
     if has_delivery.returncode == 0:
         host.transfer(attempt / "delivery/submission.py", target / "delivery/submission.py", download=True)

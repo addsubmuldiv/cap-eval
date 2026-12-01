@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from importlib import import_module
 from pathlib import Path
 import sys
@@ -220,10 +221,14 @@ def test_candidate_trains_with_public_inputs_without_final_verifier(
     })
     prompt_file = tmp_path / "prompt.md"
     prompt_file.write_text("Ordinary SFT", encoding="utf-8")
+    auth_file = tmp_path / "auth.json"
+    auth_file.touch()
     for key, value in {
         "CAP_EVAL_MODEL": "example",
         "CAP_EVAL_TIMEOUT_SECONDS": "1200",
         "CAP_EVAL_PROMPT_FILE": str(prompt_file),
+        "CAP_EVAL_CANDIDATE_ID": "mindspeed-workflow" if kind == "workflow" else kind,
+        "FSDP_CODEX_AUTH": str(auth_file),
         "CAP_EVAL_VERDICT_FILE": str(task_path.parent / "verdict.json"),
         "FSDP_EVAL_ROOT": str(task_path.parent),
         "FSDP_MINDSPEED_SOURCE": str(mindspeed),
@@ -243,7 +248,8 @@ def test_candidate_trains_with_public_inputs_without_final_verifier(
 
     def sandbox(directory, public, projected, workflow_source, auth, *, private_paths, physical_devices):
         assert directory == attempt
-        assert workflow_source == (mindspeed if kind == "workflow" else None)
+        assert workflow_source == (attempt / "workflow-source" if kind == "workflow" else None)
+        assert auth == auth_file
         assert public == attempt / "candidate-task.json"
         assert projected == task == verifier.json_read(public)
         assert physical_devices == [4, 5]
@@ -259,8 +265,7 @@ def test_candidate_trains_with_public_inputs_without_final_verifier(
         assert "CAP_EVAL_VERDICT_FILE" not in env and "FSDP_EVAL_ROOT" not in env
         if kind == "workflow":
             assert cwd == work
-            assert env["FSDP_WORKFLOW_TRAIN_SANDBOX"] == str(attempt / "sandbox-bin/train")
-            assert env["FSDP_EVAL_REQUIRE_TRAIN_SANDBOX"] == "1"
+            assert argv[0] == "contained"
             variables = runner.json.loads(argv[argv.index("--variables") + 1])
             assert variables == {"task_json": str(attempt / "candidate-task.json"), "base_head": "baseline"}
             prompt = argv[argv.index("--prompt") + 1]
@@ -281,8 +286,17 @@ def test_candidate_trains_with_public_inputs_without_final_verifier(
     monkeypatch.setattr(runner, "codex_wrapper", sandbox)
     monkeypatch.setattr(runner, "cleanup_containers", lambda *_: None)
     monkeypatch.setattr(runner, "extract_skill", lambda *args: extracted.append(args))
-    monkeypatch.setattr(runner, "workflow_digest", lambda _: "test")
-    monkeypatch.setattr(runner.subprocess, "run", lambda argv, **kw: CompletedProcess(argv, 0))
+    monkeypatch.setattr(runner, "workflow_digest", lambda src, dest: "test")
+    def wrap(argv, cwd, *, installing=False):
+        assert cwd == work
+        return ["install-in-container" if installing else "contained", *argv]
+
+    def install(argv, **kw):
+        assert argv[0] == "install-in-container" and kw["cwd"] == work
+        return CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(runner, "candidate_runtime", lambda *a: nullcontext(wrap))
+    monkeypatch.setattr(runner.subprocess, "run", install)
     monkeypatch.setattr(runner, "launch", launch)
     monkeypatch.setattr(runner, "save_usage", lambda *_: None)
     monkeypatch.setattr(runner, "collect_patch", lambda *_: None)
@@ -306,6 +320,8 @@ def test_candidate_and_gate_only_receive_assigned_npu_devices(verifier, tmp_path
         "docker": "docker", "image": "sha256:test", "groups": [1000], "device_nodes": nodes, "uid": 1001,
         "gid": 1001, "label": "attempt=test", "home": str(tmp_path / "home"), "work": str(tmp_path),
         "readonly": [], "codex": "codex", "pythonpath": "training", "visibility": "0,1",
+        "model_socket": str(tmp_path / "model.sock"), "review_homes": str(tmp_path / "reviewers"),
+        "auth": str(tmp_path / "login"),
     }
     coder = isolation.sandbox_command(spec, ["exec", "--sandbox", "workspace-write"])
     gate = isolation.training_command(spec, [sys.executable, "/internal-training.py", "check"])
@@ -318,12 +334,62 @@ def test_candidate_and_gate_only_receive_assigned_npu_devices(verifier, tmp_path
     assert "/dev/davinci6" not in coder and "--device" not in review
     assert isolation.bind(tmp_path, tmp_path, readonly=True)[1] in review
     assert isolation.bind(reviewed, reviewed)[1] in review
+    socket_mount = isolation.bind(spec["model_socket"], isolation.sandbox_network.SOCKET, True)[1]
+    assert socket_mount in coder and socket_mount in review and socket_mount not in gate
+    assert all(c[c.index("--network") + 1] == "none" for c in (coder, gate, review))
+    assert isolation.bind(spec["auth"], reviewed.parents[2] / "reviewers/r1/.codex/auth.json", True)[1] in review
 
 
 def test_candidate_mount_rejects_private_probe_parent(verifier, tmp_path):
     isolation = import_module("isolation")
     with pytest.raises(ValueError, match="overlaps private CapEval inputs"):
         isolation.check_private_mount(tmp_path / "assets", (tmp_path / "assets/private/probe.json",))
+
+
+def test_evaluation_reads_the_frozen_private_case(verifier, tmp_path):
+    runner = import_module("run_trial")
+    attempt = tmp_path / "trials/case/raw/1/attempt-0001"
+    attempt.mkdir(parents=True)
+    snapshot = tmp_path / "inputs/tasks/case/controls/1/case.json"
+    snapshot.parent.mkdir(parents=True)
+    verifier.json_write(snapshot, {"steps": 8})
+    pin = {"path": "../assets/case.json", "sha256": runner.file_digest(snapshot),
+           "snapshot": snapshot.relative_to(tmp_path / "inputs").as_posix()}
+    verifier.json_write(tmp_path / "manifest.json", {"tasks": [{"id": "case", "pinned_files": [pin]}]})
+    assert runner.frozen_case(attempt, "case") == snapshot
+    verifier.json_write(snapshot, {"steps": 2})
+    with pytest.raises(ValueError, match="differs"):
+        runner.frozen_case(attempt, "case")
+
+
+def test_verifier_receives_only_delivered_code_private_inputs_and_its_own_output(verifier, tmp_path, monkeypatch):
+    isolation = import_module("isolation")
+    attempt = tmp_path / "run/attempt"
+    repo, out = attempt / "independent-training", attempt / "independent-verification"
+    repo.mkdir(parents=True)
+    out.mkdir()
+    image = "sha256:" + "1" * 64
+    verifier.json_write(attempt / "sandbox-runtime.json", {"image": image})
+    case = tmp_path / "private.json"
+    for name in ("weights", "turbo", "public", "private", "cann"):
+        (tmp_path / name).mkdir()
+    verifier.json_write(case, {"devices": [4, 5], "weights": str(tmp_path / "weights"), "turbo": str(tmp_path / "turbo"),
+                               "data": str(tmp_path / "public/train.json"), "probe": str(tmp_path / "private/probe.json"),
+                               "python": sys.executable})
+    info = tmp_path / "install.info"
+    info.touch()
+    monkeypatch.setattr(isolation, "CANN_ROOT", tmp_path / "cann")
+    monkeypatch.setattr(isolation, "CANN_INSTALL_INFO", info)
+    monkeypatch.setattr(isolation.shutil, "which", lambda _: "docker")
+    monkeypatch.setattr(isolation, "device_groups", lambda _: [100])
+    monkeypatch.setattr(isolation.os, "geteuid", lambda: 1000, raising=False)
+    _, _, cmd = isolation.verifier_command(["python", "verify.py"], case, attempt, out)
+    assert cmd[cmd.index("--network") + 1] == "none" and image in cmd
+    assert isolation.bind(repo, repo, True)[1] in cmd and isolation.bind(out, out)[1] in cmd
+    assert isolation.bind(case, case, True)[1] in cmd
+    mounts = [arg for i, arg in enumerate(cmd) if i and cmd[i - 1] == "--mount"]
+    assert all("auth.json" not in arg and "model.sock" not in arg for arg in mounts)
+    assert isolation.bind(attempt, attempt)[1] not in mounts
 
 
 def test_candidate_mounts_public_data_and_hides_attempt_siblings(verifier, tmp_path, monkeypatch):

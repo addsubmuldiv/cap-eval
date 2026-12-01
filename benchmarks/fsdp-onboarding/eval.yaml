@@ -1,5 +1,7 @@
 schema_version: 1
 model: gpt-6-luna
+pricing: litellm
+usage: {provider: openai, billing: subscription}
 timeout_seconds: 3600
 verifier_timeout_seconds: 1200
 repeats: 1
@@ -8,11 +10,13 @@ environment:
   device: Ascend 910B3
   training_source: Ascend/FSDPTraining@4215798dea9e01a45d5ff9b4d0e077a300cd063a
   turbo_source: Ascend/FSDPTurbo@118e5829
-  execution: Docker-isolated A2 workspaces with native training on assigned NPU devices
+  execution: Network-disabled per-role Docker containers with model-only egress and an offline verifier
   evaluation_protocol: post-delivery
 pinned_files:
   - run_trial.py
   - isolation.py
+  - workflow_tools.py
+  - ../../cap_eval/sandbox_network.py
   - inputs.py
   - verify.py
   - observe.py
@@ -22,14 +26,22 @@ pinned_files:
   - reduce_checkpoint.py
 candidates:
   - id: integration-skill
+    kind: skill
+    harness: codex
+    trigger_mode: explicit
     artifact_ref: Ascend/FSDPTraining@09a55c6091bb5ffea14c6de66a713b971c8f927f
     entry: ['{python}', '{root}/run_trial.py', candidate, skill]
     usage: {format: codex, billing: subscription}
   - id: raw-codex
+    kind: native
+    harness: codex
     artifact_ref: codex-exec
     entry: ['{python}', '{root}/run_trial.py', candidate, raw]
     usage: {format: codex, billing: subscription}
   - id: mindspeed-workflow
+    kind: workflow
+    harness: codex
+    trigger_mode: explicit
     artifact_ref: MindSpeed-Agent:working-tree
     entry: ['{python}', '{root}/run_trial.py', candidate, workflow]
 verifier: ['{python}', '{root}/run_trial.py', verify]

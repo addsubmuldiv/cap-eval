@@ -18,6 +18,11 @@ BOUNDS = ("min_input_tokens", "max_input_tokens", "min_output_tokens", "max_outp
 
 
 def load_prices(value: str, base: Path = Path()) -> dict:
+    if value == "litellm":
+        from .litellm import convert_catalog
+        snapshot = read_json(Path(__file__).with_name("litellm-snapshot.json"))
+        return validate_prices(convert_catalog(snapshot["entries"], snapshot["entries"],
+                                                snapshot["as_of"], snapshot["source"]))
     path = Path(__file__).with_name("official-prices.json") if value == "official" else base / value
     return validate_prices(read_json(path))
 
@@ -56,6 +61,10 @@ def validate_prices(book) -> dict:
                 raise EvalError(f"Expected ordered price rules for {name}/{model}")
             for rule in rules:
                 validate_rule(rule)
+    reference = book.get("reference_models", {})
+    if not isinstance(reference, dict) or any(not isinstance(key, str) or not isinstance(channel, str)
+                                              or channel not in providers for key, channel in reference.items()):
+        raise EvalError("Invalid public price reference models")
     calendar = book.get("china_calendar", {})
     if not isinstance(calendar, dict):
         raise EvalError("Price snapshot china_calendar must be a mapping")
@@ -126,11 +135,18 @@ def bound_matches(sample: dict, rule: dict) -> bool | None:
 
 
 def select_rule(book: dict, sample: dict) -> tuple[str, dict] | str:
-    provider = book["providers"].get(sample.get("provider"))
+    model = sample["model"].strip().lower()
+    base_model = re.sub(r"\[(?:\d+(?:k|m))\]$", "", model)
+    channel = sample.get("provider")
+    if channel is None and sample.get("billing") != "gateway":
+        channel = book.get("reference_models", {}).get(base_model)
+    provider = book["providers"].get(channel)
     if provider is None:
         return "unknown_provider"
-    model = sample["model"].lower()
-    model = provider.get("aliases", {}).get(model, model)
+    aliases = provider.get("aliases", {})
+    if model not in aliases and model not in provider["models"]:
+        model = base_model.removeprefix(channel + "/")
+    model = aliases.get(model, model)
     rules = provider["models"].get(model)
     if not rules:
         return "unknown_model"
@@ -141,7 +157,7 @@ def select_rule(book: dict, sample: dict) -> tuple[str, dict] | str:
             return "missing_schedule"
     if tier is None:
         tier = sample.get("service_tier") or "standard"
-        tier = "standard" if tier in {"auto", "default"} else tier
+        tier = {"auto": "standard", "default": "standard", "fast": "priority"}.get(tier, tier)
     for rule in rules:
         if rule.get("tier", "standard") != tier:
             continue
@@ -162,6 +178,16 @@ def write_charges(sample: dict, rule: dict) -> list[tuple[int | None, object]]:
     charges = [(size, rates.get(ttl)) for ttl, size in split.items()]
     remaining = None if tokens is None else tokens - sum(split.values())
     return [*charges, (remaining, rates.get(sample.get("cache_write_ttl")))]
+
+
+def cost_change(left, right):
+    if not left or not right or len(left) != 1 or left.keys() != right.keys():
+        return None
+    currency, value = next(iter(left.items()))
+    old = Decimal(value)
+    delta = Decimal(right[currency]) - old
+    return {"currency": currency, "delta": decimal_text(delta),
+            "percent": round(float(100 * delta / old), 4) if old else None}
 
 
 def price_observation(book: dict, sample: dict) -> tuple[str | None, Decimal | None, str | None]:
@@ -187,6 +213,7 @@ def estimate(book: dict, usages: list[dict], expected: int) -> dict:
     totals: dict[str, Decimal] = defaultdict(Decimal)
     gaps = Counter()
     covered = priced = observations = 0
+    scopes, priced_scopes, assumptions = Counter(), Counter(), Counter()
     for usage in usages:
         samples = usage.get("observations", [])
         if usage["coverage"] == "complete" and samples:
@@ -195,6 +222,8 @@ def estimate(book: dict, usages: list[dict], expected: int) -> dict:
             gaps["incomplete_usage" if samples else "missing_breakdown"] += 1
         for sample in samples:
             observations += 1
+            scope = sample.get("scope", "unknown")
+            scopes[scope] += 1
             currency, amount, gap = price_observation(book, sample)
             if amount is not None:
                 totals[currency] += amount
@@ -202,6 +231,11 @@ def estimate(book: dict, usages: list[dict], expected: int) -> dict:
                 gaps[gap] += 1
             else:
                 priced += 1
+                priced_scopes[scope] += 1
+                if not sample.get("service_tier") and not sample.get("price_tier") and (
+                    not book["providers"].get(sample.get("provider"), {}).get("schedule")
+                ):
+                    assumptions["standard_tier"] += 1
     if expected > len(usages):
         gaps["missing_trial"] += expected - len(usages)
     complete = expected > 0 and covered == expected and not gaps
@@ -210,6 +244,7 @@ def estimate(book: dict, usages: list[dict], expected: int) -> dict:
         "coverage": "complete" if complete else ("partial" if observed else "unknown"),
         "observed": observed, "total": observed if complete else None,
         "observations": observations, "priced_observations": priced, "gaps": dict(gaps),
+        "by_scope": dict(scopes), "priced_by_scope": dict(priced_scopes), "assumptions": dict(assumptions),
     }
 
 
@@ -219,6 +254,8 @@ def summarize_pricing(usages: list[dict], book: dict | None, *, expected: int | 
         for entry in usage.get("reported_amounts", []):
             totals[entry["kind"], entry["unit"], entry["source"]] += decimal_amount(entry["amount"])
     return {
+        "billing_modes": sorted({sample["billing"] for usage in usages for sample in usage.get("observations", [])
+                                if sample.get("billing")}),
         "estimated": estimate(book, usages, len(usages) if expected is None else expected) if book else None,
         "reported": [
             {"kind": kind, "unit": unit, "source": source, "amount": decimal_text(amount)}

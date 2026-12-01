@@ -171,7 +171,12 @@ class UsageLedger:
                     usage.model, usage.raw_usage, output_known=usage.final_output, scope="request",
                     timestamp=record["timestamp"], request_id=provider_request_id or usage.message_id,
                 )
-                identity = usage.message_id or provider_request_id or f"request:{request}"
+                if provider_request_id:
+                    identity = f"provider:{provider_request_id}"
+                elif usage.message_id:
+                    identity = f"message:{usage.message_id}"
+                else:
+                    identity = f"request:{request}"
                 previous = self._messages.get(identity)
                 if previous is None or complete or not previous["complete"]:
                     self._messages[identity] = record

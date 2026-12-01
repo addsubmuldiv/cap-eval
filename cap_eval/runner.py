@@ -164,7 +164,7 @@ def attempt_evidence(path: Path) -> list[str]:
 
 
 def command_trial(manifest: dict, task: dict, candidate: dict, context: ExecutionContext) -> dict:
-    controls = manifest.get("pinned_files", [])
+    controls = [*manifest.get("pinned_files", []), *task.get("pinned_files", [])]
     settings = candidate.get("usage", {})
     execution = run_command(
         candidate["entry"], candidate["entry_files"] + controls, context, "candidate", manifest["timeout_seconds"],
@@ -192,6 +192,7 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         "verdict": verification["verdict"],
         "reason": verification.get("reason"),
         "verification": verification,
+        "isolation": verification.get("isolation"),
         "verifier_execution": verifier_execution,
         "verifier_usage": read_usage(verifier_usage) if verifier_usage.exists() else None,
     }
@@ -258,11 +259,13 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
     return record
 
 
-def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False) -> None:
+def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=()) -> None:
     manifest = plan.manifest
     tasks = {task["id"]: task for task in manifest["tasks"]}
     candidates = {candidate["id"]: candidate for candidate in manifest["candidates"]}
     for slot in slots(manifest):
+        if only and slot.candidate_id not in only:
+            continue
         attempts = read_attempts(run_dir, manifest, slot, finalize_interrupted=True)
         if attempts and attempts[-1].verdict != "infra_error":
             continue

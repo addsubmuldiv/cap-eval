@@ -23,6 +23,14 @@ if [[ "$action" == prepare ]]; then
     exit
 fi
 
+if [[ "$action" == docker-candidate || "$action" == docker-verify ]]; then
+    if [[ ! -x "$root/venv/bin/python" ]]; then
+        echo 'A2 requires the staged Python environment' >&2
+        exit 70
+    fi
+    exec "$root/venv/bin/python" "$root/payload/scripts/a2_container.py" "${action#docker-}" "$root" "$trial" "$device" "$@"
+fi
+
 if [[ ! -x "$root/venv/bin/python" || ! -d "$suite" ]]; then
     echo 'The A2 runtime or suite has not been staged' >&2
     exit 70

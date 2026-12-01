@@ -125,7 +125,7 @@ def register_input(sources: dict, value, base: Path, prefix: Path, *, directory:
     return {"path": destination.as_posix(), "sha256": digest}
 
 
-def pinned_files(value, config_dir: Path, sources: dict) -> list[dict]:
+def pinned_files(value, config_dir: Path, sources: dict, prefix: Path = Path("controls")) -> list[dict]:
     if not isinstance(value, list):
         raise EvalError("pinned_files must be a list of file paths")
     files = []
@@ -136,7 +136,7 @@ def pinned_files(value, config_dir: Path, sources: dict) -> list[dict]:
         if original in known:
             raise EvalError(f"Duplicate pinned file: {reference}")
         known.add(original)
-        pinned = register_input(sources, entry, config_dir, Path("controls") / str(index), directory=False)
+        pinned = register_input(sources, entry, config_dir, prefix / str(index), directory=False)
         files.append({"path": reference.as_posix(), "sha256": pinned["sha256"], "snapshot": pinned["path"]})
     return files
 
@@ -172,6 +172,8 @@ def load_tasks(config: dict, config_dir: Path, sources: dict) -> list[dict]:
             "verifier_files": command_files(verifier, config_dir),
             "environment": metadata(entry.get("environment", {}), f"{prefix} environment"),
         }
+        if "pinned_files" in entry:
+            task["pinned_files"] = pinned_files(entry["pinned_files"], config_dir, sources, prefix / "controls")
         if backend == "benchflow":
             if verifier is not None:
                 raise EvalError(f"{prefix} uses the verifier in its native BenchFlow task")
@@ -197,6 +199,13 @@ def load_candidates(config: dict, config_dir: Path, backends: set[str]) -> list[
             "entry_files": command_files(argv, config_dir),
             "environment": metadata(entry.get("environment", {}), f"{candidate_id} environment"),
         }
+        for field, choices in (("kind", {"native", "skill", "workflow"}), ("trigger_mode", {"implicit", "explicit"})):
+            if field in entry:
+                if not isinstance(entry[field], str) or entry[field] not in choices:
+                    raise EvalError(f"Invalid {candidate_id}.{field}")
+                candidate[field] = entry[field]
+        if "harness" in entry:
+            candidate["harness"] = nonempty(entry["harness"], f"{candidate_id} harness")
         if "benchflow" in backends:
             candidate["benchflow_agent"] = nonempty(entry.get("benchflow_agent"), f"{candidate_id} benchflow_agent")
         usage = {**default_usage, **usage_settings(entry.get("usage", {}))}

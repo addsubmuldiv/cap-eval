@@ -216,6 +216,8 @@ def verify_submission(submission, device_index):
 
     if all(case["verdict"] == "pass" for case in result["cases"]):
         result["verdict"] = "pass"
+        result["metrics"] = {"max_abs_error": max(case["max_abs_error"] for case in result["cases"]),
+                             "verified_cases": len(result["cases"])}
     return result
 
 

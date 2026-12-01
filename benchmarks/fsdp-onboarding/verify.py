@@ -318,7 +318,8 @@ def train(repo, task, config, out):
     script = Path(__file__).with_name("observe.py")
     argv = [task["python"], "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
             f"--nproc-per-node={task['ranks']}", str(script), str(config)]
-    environment = {**os.environ, "ASCEND_RT_VISIBLE_DEVICES": ",".join(map(str, task["devices"])),
+    devices = range(task["ranks"]) if os.environ.get("CAP_EVAL_NPU_RENUMBERED") == "1" else task["devices"]
+    environment = {**os.environ, "ASCEND_RT_VISIBLE_DEVICES": ",".join(map(str, devices)),
                    "FSDP_OBSERVE_DIR": str(out), "FSDP_OBSERVE_WEIGHTS": task["weights"],
                    "FSDP_OBSERVE_TRAIN_DATA": task["data"], "FSDP_OBSERVE_PROBE_DATA": task["probe"],
                    "PYTHONPATH": os.pathsep.join((str(repo), task["turbo"])), "PYTHONDONTWRITEBYTECODE": "1",
@@ -418,7 +419,9 @@ def check(task_path, repo, out):
                if (out / f"rank-{rank}.json").is_file()]
     findings = judge(task, reports)
     if not returncode and not findings:
-        return receipt("pass", "Verified short training", ranks=reports)
+        drop = min(100 * (r["loss_before"] - r["loss_after"]) / r["loss_before"] for r in reports)
+        return {**receipt("pass", "Verified short training", ranks=reports),
+                "metrics": {"min_rank_probe_loss_drop_percent": drop, "optimizer_steps": task["steps"]}}
     if returncode:
         diagnostic = training_failure(out / "training.log", returncode)
     else:

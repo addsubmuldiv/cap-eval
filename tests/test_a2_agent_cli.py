@@ -30,6 +30,8 @@ class LocalA2:
 
     def transfer(self, local, remote, *, download=False):
         self.transfers.append((local, remote, download))
+        if download and remote.name == "precision.json":
+            local.write_text('{"verdict": "pass"}', encoding="utf-8")
 
     @contextmanager
     def reverse_forward(self, port):
@@ -120,3 +122,34 @@ def test_generic_candidate_rejects_paths_as_candidate_ids(a2, monkeypatch):
     monkeypatch.setenv("CAP_EVAL_CANDIDATE_ID", "../not-a-candidate")
     assert run_adapter(monkeypatch, "candidate", "--", "codex", "exec", "-") == 70
     assert host.calls == []
+
+
+def test_docker_candidate_and_verifier_use_one_frozen_image(a2, monkeypatch):
+    host, attempt = a2
+    image = "sha256:" + "a" * 64
+    monkeypatch.setenv("CAP_EVAL_A2_IMAGE", image)
+    assert run_adapter(monkeypatch, "candidate", "--sandbox", "docker", "--", "codex", "exec", "-") == 0
+    receipt = json.loads((attempt / "a2-trial.json").read_text())
+    assert host.calls[1][0][:3] == ["docker-candidate", receipt["trial"], image]
+    assert run_adapter(monkeypatch, "verify") == 0
+    assert host.calls[2][0] == ["docker-verify", receipt["trial"], image, ""]
+    isolation = json.loads((attempt / "verdict.json").read_text())["isolation"]
+    assert isolation["image"] == image and isolation["verifier"] == "separate-container"
+
+
+def test_container_sources_match_the_pinned_commit(tmp_path):
+    from scripts.a2_container import stage_sources
+
+    repo = tmp_path / "sources/mindspeed"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "code.py").write_text("original")
+    subprocess.run(["git", "-C", str(repo), "add", "code.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@example.com",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True)
+    revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    (repo / "code.py").write_text("changed")
+    staged = tmp_path / "trial/sources"
+    stage_sources(tmp_path, staged, "mindspeed", {"mindspeed": revision})
+    assert (staged / "mindspeed/code.py").read_text() == "original"
+    assert not (staged / "mindspeed/.git").exists()

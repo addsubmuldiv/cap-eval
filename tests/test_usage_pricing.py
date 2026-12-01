@@ -14,6 +14,47 @@ def write_events(path, *events):
     path.write_text("".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events), encoding="utf-8")
 
 
+def test_freeze_litellm_catalog_prices_request_boundaries_without_charging_a_gateway(tmp_path):
+    from cap_eval.pricing import load_prices, summarize_pricing
+    from cap_eval.usage import observation, usage_result
+
+    catalog, snapshot = tmp_path / "catalog.json", tmp_path / "prices.json"
+    write_json(catalog, {"sample": {"litellm_provider": "openai", "input_cost_per_token": 0.000001,
+        "output_cost_per_token": 0.000002, "input_cost_per_token_above_1k_tokens": 0.000003,
+        "output_cost_per_token_above_1k_tokens": 0.000004, "cache_read_input_token_cost": 0.0000005,
+        "cache_creation_input_token_cost": 0.000002, "cache_creation_input_token_cost_above_12hr": 0.000003}})
+    assert main(["freeze-prices", str(catalog), "--model", "sample", "--as-of", "2026-12-01", "-o", str(snapshot)]) == 0
+    book = load_prices(str(snapshot))
+    def measured(inputs, **fields):
+        return observation("sample", input_value=inputs, output=10, cache_read=0, cache_write=0,
+                           inclusive=True, **fields)
+
+    rows = [measured(1000, scope="request"), measured(1001, scope="request"),
+            measured(1001, scope="session", billing="subscription")]
+    usage = usage_result("codex", rows, complete=True)
+    estimate = summarize_pricing([usage], book)["estimated"]
+    assert estimate["observed"] == {"USD": "0.004063"} and estimate["total"] is None
+    assert estimate["gaps"] == {"missing_request_size": 1}
+    assert estimate["priced_by_scope"] == {"request": 2} and estimate["assumptions"] == {"standard_tier": 2}
+    samples = [measured(100, provider="my-router"), measured(100, billing="gateway")]
+    unknown = summarize_pricing([usage_result("api", samples, complete=True)], book)["estimated"]
+    assert unknown["gaps"] == {"unknown_provider": 2} and unknown["observed"] == {}
+    ttl = observation("sample", input_value=8, output=0, cache_read=0, cache_write=8, inclusive=True,
+                      cache_write_by_ttl={"30m": 1, "12h": 7}, scope="request")
+    assert summarize_pricing([usage_result("api", [ttl], complete=True)], book)["estimated"]["total"] == {"USD": "0.000023"}
+
+
+def test_bundled_luna_catalog_distinguishes_partial_billing_and_service_tier(tmp_path):
+    source, output = tmp_path / "events.jsonl", tmp_path / "usage.json"
+    write_events(source, {"type": "turn.completed", "usage": {"input_tokens": 1000, "cached_input_tokens": 900,
+                                                               "output_tokens": 100, "reasoning_output_tokens": 10}})
+    assert main(["usage", "codex", str(source), "--model", "gpt-6-luna", "--billing", "subscription",
+                 "--prices", "litellm", "-o", str(output)]) == 0
+    price = read_json(output)["pricing"]
+    assert price["estimated"]["total"] == {"USD": "0.000069"}
+    assert price["billing_modes"] == ["subscription"] and price["reported"] == []
+
+
 def claude_result(model="claude-sonnet-4-6"):
     return {
         "type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 9.99,

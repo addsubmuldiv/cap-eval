@@ -12,7 +12,7 @@ import tarfile
 
 from freeze import workflow_digest
 from inputs import candidate_task
-from isolation import cleanup_containers, codex_wrapper
+from isolation import candidate_runtime, cleanup_containers, codex_wrapper, run_container, verifier_command
 from verify import OUTPUT_MARKER, json_read, json_write, validate_assets
 
 
@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 
 from cap_eval.native_usage import read_native_usage
-from cap_eval.storage import EvalError
+from cap_eval.storage import EvalError, file_digest
 from cap_eval.usage import usage_result
 
 TRAINING_REVISION = "4215798dea9e01a45d5ff9b4d0e077a300cd063a"
@@ -62,10 +62,7 @@ def isolated_home(attempt):
     home = attempt / "home"
     codex_home = home / ".codex"
     codex_home.mkdir(parents=True, mode=0o700)
-    auth = Path(os.environ.get("FSDP_CODEX_AUTH", str(Path.home() / ".codex" / "auth.json"))).resolve()
-    if not auth.is_file():
-        raise OSError("Codex authentication is missing on the A2 host")
-    (codex_home / "auth.json").symlink_to(auth)
+    (codex_home / "auth.json").touch(mode=0o600)
     (codex_home / "config.toml").write_text("[sandbox_workspace_write]\nnetwork_access = true\n", encoding="utf-8")
     return home
 
@@ -110,11 +107,15 @@ def workflow_usage(work, attempt, model, code, metadata):
     review_dir = work / "checks/reviews"
     rollouts = [path for path in rollout_dir.rglob("rollout-*.jsonl") if plain_path(path, attempt)
                 ] if plain_path(rollout_dir, attempt) else []
-    reviewers = [folder / "codex.jsonl" for folder in review_dir.glob("*")
-                 if plain_path(folder, work) and folder.is_dir()] if plain_path(review_dir, work) else []
+    reviewers = []
+    if plain_path(review_dir, work):
+        for folder in review_dir.glob("*"):
+            if not plain_path(folder, work) or not folder.is_dir():
+                continue
+            requests = session_files(attempt / "review-homes" / folder.name, attempt)
+            reviewers.extend(requests or [folder / "codex.jsonl"])
     settings = {"format": "codex", "model": model, "billing": "subscription"}
-    # Resumed CLI sessions report cumulative totals. Count each request in the persistent
-    # rollout once and each ephemeral reviewer once from its own CLI output.
+    # Each reviewer contributes either its request log or the older CLI session summary.
     measurements = []
     for path in (*rollouts, *reviewers):
         if not path.is_symlink() and path.is_file():
@@ -151,6 +152,13 @@ def save_usage(work, attempt, model, code):
             shutil.copy2(source, attempt / name)
     if code == 0 and (type(spawns) is not int or spawns < 1):
         raise ValueError("The workflow completed without a developer Codex invocation")
+
+
+def session_files(home, attempt):
+    sessions = home / ".codex/sessions"
+    if not plain_path(sessions, attempt):
+        return []
+    return sorted(p for p in sessions.rglob("rollout-*.jsonl") if plain_path(p, attempt) and p.is_file())
 
 
 def ignore_evidence(directory, names):
@@ -199,9 +207,16 @@ def candidate(kind, private_task_path, private_task, attempt, source):
     timeout = max(1, int(os.environ["CAP_EVAL_TIMEOUT_SECONDS"]) - 30)
     logs = work / "training-runs"
     logs.mkdir()
-    mindspeed = Path(os.environ["FSDP_MINDSPEED_SOURCE"]).resolve(strict=True) if kind == "workflow" else None
-    auth = (home / ".codex/auth.json").resolve(strict=True)
+    auth = Path(os.environ.get("FSDP_CODEX_AUTH", Path.home() / ".codex/auth.json")).resolve(strict=True)
     manifest = json_read(attempt.parents[4] / "manifest.json")
+    mindspeed = None
+    if kind == "workflow":
+        mindspeed = attempt / "workflow-source"
+        mindspeed.mkdir()
+        source_hash = workflow_digest(Path(os.environ["FSDP_MINDSPEED_SOURCE"]).resolve(strict=True), mindspeed)
+        selected = next(item for item in manifest["candidates"] if item["id"] == os.environ["CAP_EVAL_CANDIDATE_ID"])
+        if selected["artifact_ref"] != f"MindSpeed-Agent:sha256:{source_hash}":
+            raise ValueError("MindSpeed workflow source differs from the frozen version")
     sandbox_bin = codex_wrapper(
         attempt, task_path, task, mindspeed, auth, physical_devices=private_task["devices"],
         private_paths=(HERE, private_task_path, Path(private_task["probe"]).parent,
@@ -221,31 +236,39 @@ def candidate(kind, private_task_path, private_task, attempt, source):
         extract_skill(source, home)
         prompt += "\n使用 $fsdp-training-model-integration 完成本题。\n"
     try:
-        if kind == "workflow":
-            selected = next(item for item in manifest["candidates"] if item["id"] == "mindspeed-workflow")
-            if selected["artifact_ref"] != f"MindSpeed-Agent:sha256:{workflow_digest(mindspeed)}":
-                raise ValueError("MindSpeed workflow source differs from the frozen version")
-            subprocess.run([sys.executable, str(mindspeed / "tools/install-unit.py"), "setup", "codex", "model-migration"],
-                           cwd=mindspeed, env=extra_env, check=True, timeout=60)
-            workflow = mindspeed / "plugins/model-migration/workflows/fsdp-training-onboarding.yaml"
-            var = json.dumps({"task_json": str(task_path), "base_head": baseline})
-            command = [sys.executable, str(mindspeed / "core/runner/cli.py"), "run", "--workflow", str(workflow),
-                       "--workspace", str(work), "--agent-cli", "codex", "--model", model, "--prompt", prompt,
-                       "--authorize-external", "--max-wall-minutes", str(timeout / 60), "--variables", var,
-                       "--trace-dir", str(attempt / "codex-trace")]
-            extra_env["FSDP_WORKFLOW_TRAIN_SANDBOX"] = str(sandbox_bin / "train")
-            extra_env["FSDP_EVAL_REQUIRE_TRAIN_SANDBOX"] = "1"
-            result = launch(command, work, extra_env, "", timeout)
-        else:
-            codex = ["codex", "exec", "--ephemeral", "--json", "--skip-git-repo-check",
-                     "--sandbox", "workspace-write", "--model", model, "-"]
-            result = launch(codex, repo, extra_env, prompt, timeout)
+        with candidate_runtime(sandbox_bin, attempt, kind == "workflow") as wrap:
+            result = run_candidate(wrap, kind, mindspeed, work, repo, attempt, model, task_path,
+                                   baseline, prompt, extra_env, timeout)
     finally:
         cleanup_containers(sandbox_bin)
     if kind == "workflow":
         save_usage(work, attempt, model, result)
+    else:
+        logs = session_files(home, attempt)
+        if logs:
+            measurements = [read_native_usage(p, {"format": "codex", "model": model,
+                                                   "billing": "subscription"}) for p in logs]
+            json_write(attempt / "usage.json", usage_result("codex_rollouts",
+                       [row for item in measurements for row in item["observations"]],
+                       complete=result == 0 and all(item["coverage"] == "complete" for item in measurements)))
     collect_patch(work, attempt, attempt / "submission.patch", sandbox_bin / "git", extra_env)
     return result
+
+
+def run_candidate(wrap, kind, mindspeed, work, repo, attempt, model, task_path, baseline, prompt, extra_env, timeout):
+    if kind == "workflow":
+        install = [sys.executable, str(mindspeed / "tools/install-unit.py"), "setup", "codex", "model-migration"]
+        subprocess.run(wrap(install, work, installing=True), cwd=work, env=extra_env, check=True, timeout=60)
+        workflow = mindspeed / "plugins/model-migration/workflows/fsdp-training-onboarding.yaml"
+        var = json.dumps({"task_json": str(task_path), "base_head": baseline})
+        command = [sys.executable, str(mindspeed / "core/runner/cli.py"), "run", "--workflow", str(workflow),
+                   "--workspace", str(work), "--agent-cli", "codex", "--model", model, "--prompt", prompt,
+                   "--authorize-external", "--max-wall-minutes", str(timeout / 60), "--variables", var,
+                   "--trace-dir", str(attempt / "codex-trace")]
+        return launch(wrap(command, work), work, extra_env, "", timeout)
+    codex = ["codex", "exec", "--json", "--skip-git-repo-check",
+             "--sandbox", "workspace-write", "--model", model, "-"]
+    return launch(codex, repo, extra_env, prompt, timeout)
 
 
 def verification_command(source, task_path, patch, repo, out):
@@ -271,11 +294,31 @@ def independent(task_path, attempt, source):
         command = verification_command(source, task_path, attempt / "submission.patch",
                                        attempt / "independent-training", out)
     except InvalidPatch as error:
-        json_write(verdict_path, {"verdict": "fail", "reason": str(error)})
+        json_write(verdict_path, {"verdict": "fail", "reason": str(error),
+                                  "isolation": json_read(attempt / "sandbox-runtime.json")})
         return 1
-    result = subprocess.run(command, check=False)
-    shutil.copy2(out / "verdict.json", verdict_path)
-    return result.returncode
+    out.mkdir(exist_ok=True)
+    docker, name, command = verifier_command(command, task_path, attempt, out)
+    result = run_container(command, docker, name)
+    if (out / "verdict.json").is_symlink() or not (out / "verdict.json").is_file():
+        raise OSError("The FSDP verifier did not return a regular verdict file")
+    verdict = json_read(out / "verdict.json")
+    verdict["isolation"] = json_read(attempt / "sandbox-runtime.json")
+    json_write(verdict_path, verdict)
+    return result
+
+
+def frozen_case(attempt, task_id):
+    run = attempt.parents[4]
+    manifest = json_read(run / "manifest.json")
+    task = next((item for item in manifest["tasks"] if item["id"] == task_id), {})
+    cases = [pin for pin in task.get("pinned_files", []) if Path(pin["path"]).name == f"{task_id}.json"]
+    if len(cases) != 1:
+        raise ValueError("Freeze the staged FSDP case with freeze.py before running it")
+    case = (run / "inputs" / cases[0]["snapshot"]).resolve(strict=True)
+    if not case.is_relative_to((run / "inputs").resolve()) or file_digest(case) != cases[0]["sha256"]:
+        raise ValueError("FSDP case snapshot differs from the frozen manifest")
+    return case
 
 
 def main():
@@ -284,7 +327,7 @@ def main():
         attempt = Path(os.environ["CAP_EVAL_ATTEMPT_DIR"]).resolve()
         root = Path(os.environ["FSDP_EVAL_ROOT"]).resolve(strict=True)
         source = root / "sources" / "FSDPTraining.git"
-        task_path = (root / "assets" / "cases" / (os.environ["CAP_EVAL_TASK_ID"] + ".json")).resolve(strict=True)
+        task_path = frozen_case(attempt, os.environ["CAP_EVAL_TASK_ID"])
         if phase == "verify":
             return independent(task_path, attempt, source)
         kind, = sys.argv[2:]

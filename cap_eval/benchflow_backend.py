@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 
 from .trials import unknown_usage
 
@@ -98,6 +100,7 @@ def run_benchflow(
         # A fresh jobs directory makes each CapEval attempt its own native job.
         # BenchFlow applies the candidate limit separately from setup and grading.
         jobs_dir.mkdir()
+        started = time.monotonic()
         with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
             completed = subprocess.run(
                 argv,
@@ -111,6 +114,7 @@ def run_benchflow(
         outcome["evidence"] = _evidence_paths(attempt_dir, stdout_path, stderr_path)
         return outcome | {"reason": f"BenchFlow launch failed: {exc}"}
 
+    execution["backend_wall_seconds"] = round(time.monotonic() - started, 3)
     execution["returncode"] = completed.returncode
     job_dir = jobs_dir / _JOB_NAME
     outcome["evidence"] = _evidence_paths(
@@ -134,6 +138,14 @@ def run_benchflow(
         verifier_error_category=result.get("verifier_error_category"),
         verifier_isolation=result.get("verifier_isolation"),
     )
+    timing = result.get("timing") or {}
+    if isinstance(timing, dict):
+        for key, target in (("agent_execution", execution), ("verifier", outcome.setdefault("verifier_execution", {}))):
+            value = timing.get(key)
+            if type(value) in (float, int) and isfinite(value) and value >= 0:
+                target["duration_seconds"] = value
+    if result.get("verifier_isolation") == "separate":
+        outcome["isolation"] = {"engine": "benchflow-docker", "verifier": "separate"}
     verdict, reason = _trial_verdict(result, trial_dir)
     return outcome | {"verdict": verdict, "reason": reason}
 

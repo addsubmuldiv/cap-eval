@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import combinations
 from math import inf
 from pathlib import Path
 
-from .pricing import summarize_pricing
+from .pricing import cost_change, summarize_pricing
 from .storage import json_digest, write_json, write_text
+from .task_stats import delivery, task_difference, task_sample
+from .usage import INPUT_COMPONENTS
 from .trials import CACHE_FIELDS, TOKEN_FIELDS, VALID_VERDICTS, Attempt, Slot, read_attempts, slots
 
 
@@ -23,6 +25,14 @@ def summarize_usage(usage: list[dict], expected: int | None = None) -> dict:
                 cache = counts.setdefault("cache", dict.fromkeys(CACHE_FIELDS, 0))
                 for field in CACHE_FIELDS:
                     cache[field] += details[field]
+        for sample in measurement.get("observations", []):
+            counts = by_model.get(sample["model"])
+            if counts is None:
+                continue
+            parts = counts.setdefault("input_breakdown", {})
+            for field in INPUT_COMPONENTS:
+                if sample.get(field) is not None:
+                    parts[field] = parts.get(field, 0) + sample[field]
     for tokens in by_model.values():
         if cache := tokens.get("cache"):
             measured = cache["measured_input_tokens"]
@@ -92,9 +102,21 @@ def candidate_summary(candidate: dict, trials: dict[Slot, list[Attempt]], prices
     passed = counts["pass"]
     usage["tokens_per_pass"] = round(total / passed, 2) if total is not None and passed else None
     records = [attempt.record for _, attempt in effective]
+    by_task = defaultdict(list)
+    for slot, attempts in by_slot.items():
+        last = attempts[-1] if attempts else None
+        by_task[slot.task_id].append({"verdict": last.verdict if last else "missing",
+                                     "timing": trial_timing(last.record) if last else {}})
+    per_task = [task_sample(rows) for rows in by_task.values()]
+    measured = [s["pass_rate"] for s in per_task if s["valid"] == s["planned"]]
     return add_pricing({
         "id": candidate["id"],
         "artifact_ref": candidate["artifact_ref"],
+        **{key: candidate[key] for key in ("kind", "harness", "trigger_mode") if key in candidate},
+        "stability": {"fully_judged_tasks": len(measured), "mean_pass_at_1": sum(measured) / len(measured) if measured else None,
+                      "all_repeats_passed": sum(s["passed"] == s["planned"] for s in per_task),
+                      "flaky_tasks": sum(s["flaky"] for s in per_task),
+                      "clean_passes": sum(s["clean_passes"] for s in per_task)},
         "task_count": len({slot.task_id for slot in by_slot}),
         "passed_tasks": len({slot.task_id for slot, attempt in effective if attempt.verdict == "pass"}),
         "planned_runs": len(by_slot),
@@ -129,6 +151,7 @@ def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict |
             "attempt": record["attempt"],
             "source": judgment["source"] if judgment else record["source"],
             "reason": judgment.get("reason") if judgment else record.get("reason"),
+            "metrics": (record.get("verification") or {}).get("metrics", {}),
             "usage": record["usage"],
             "timing": trial_timing(record),
             "record": (path / ("judgment.json" if judgment else "record.json")).as_posix()
@@ -136,13 +159,6 @@ def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict |
             "evidence": [(path / name).as_posix() for name in evidence],
         }, [record["usage"]], prices)
     return [{"task_id": task_id, "repeat": repeat, "results": results} for (task_id, repeat), results in rows.items()]
-
-
-def completed_duration(timing: dict) -> int | float | None:
-    code = timing["candidate_returncode"]
-    if timing["candidate_status"] == "exited" and type(code) is int and code == 0:
-        return timing["candidate_seconds"]
-    return None
 
 
 def summarize_paired_timing(durations: list[tuple[int | float, int | float]]) -> dict:
@@ -162,36 +178,41 @@ def summarize_paired_timing(durations: list[tuple[int | float, int | float]]) ->
 def compare(baseline: str, candidate: str, matrix: list[dict]) -> dict:
     labels = {("pass", "pass"): "both_pass", ("fail", "fail"): "both_fail",
               ("fail", "pass"): "improved", ("pass", "fail"): "regressed"}
-    paired = {label: [] for label in [*labels.values(), "unpaired"]}
-    baseline_usage, candidate_usage = [], []
-    paired_durations = []
-    complete_usage_pairs = 0
-    same_models = True
+    grouped = defaultdict(list)
     for row in matrix:
-        left, right = (row["results"][name] for name in (baseline, candidate))
-        label = labels.get((left["verdict"], right["verdict"]), "unpaired")
-        paired[label].append({"task_id": row["task_id"], "repeat": row["repeat"]})
-        if label == "unpaired":
-            continue
-        if label == "both_pass":
-            baseline_seconds = completed_duration(left["timing"])
-            candidate_seconds = completed_duration(right["timing"])
-            if baseline_seconds is not None and candidate_seconds is not None:
-                paired_durations.append((baseline_seconds, candidate_seconds))
-        baseline_usage.append(left["usage"])
-        candidate_usage.append(right["usage"])
-        if left["usage"]["coverage"] == right["usage"]["coverage"] == "complete":
-            complete_usage_pairs += 1
-        same_models &= left["usage"]["by_model"].keys() == right["usage"]["by_model"].keys()
+        grouped[row["task_id"]].append(row)
+    single = all(len(rows) == 1 for rows in grouped.values())
+    pairs = {label: [] for label in (*labels.values(), "unpaired")}
+    tasks, durations = [], []
+    usages = {baseline: [], candidate: []}
+    valid = complete = eligible_times = 0
+    same_models = True
+    for task_id, rows in grouped.items():
+        by_arm = [[r["results"][arm] for r in rows] for arm in (baseline, candidate)]
+        left, right = (task_sample(results) for results in by_arm)
+        change, delta = task_difference(left, right)
+        tasks.append({"task_id": task_id, "baseline": left, "candidate": right, "change": change, "delta_pp": delta})
+        task_usages = [[r["usage"] for r in results if r["verdict"] in VALID_VERDICTS] for results in by_arm]
+        for arm, values in zip((baseline, candidate), task_usages):
+            usages[arm].extend(values)
+        valid += min(map(len, task_usages))
+        complete += min(sum(u["coverage"] == "complete" for u in values) for values in task_usages)
+        models = [{model for u in values for model in u["by_model"]} for values in task_usages]
+        same_models &= models[0] == models[1]
+        if change != "incomplete" and left["passed"] and right["passed"]:
+            eligible_times += 1
+            if left["median_seconds"] is not None and right["median_seconds"] is not None:
+                durations.append((left["median_seconds"], right["median_seconds"]))
+        if single:
+            label = labels.get(tuple(r[0]["verdict"] for r in by_arm), "unpaired")
+            pairs[label].append({"task_id": task_id, "repeat": rows[0]["repeat"]})
 
-    valid = len(matrix) - len(paired["unpaired"])
-    baseline_summary = summarize_usage(baseline_usage, expected=len(matrix))
-    candidate_summary = summarize_usage(candidate_usage, expected=len(matrix))
-    difference = len(paired["improved"]) - len(paired["regressed"])
-    token_delta, savings = None, None
+    baseline_summary, candidate_summary = (summarize_usage(usages[arm], expected=len(matrix))
+                                          for arm in (baseline, candidate))
+    token_delta = savings = None
     if valid != len(matrix):
         token_status = "missing_pairs"
-    elif complete_usage_pairs != valid:
+    elif complete != valid:
         token_status = "incomplete_usage"
     elif not same_models:
         token_status = "different_models"
@@ -201,22 +222,19 @@ def compare(baseline: str, candidate: str, matrix: list[dict]) -> dict:
         token_delta = candidate_summary["total_tokens"] - old
         if old:
             savings = round(-token_delta / old * 100, 4)
+    changes = [t["delta_pp"] for t in tasks if t["delta_pp"] is not None]
     return {
-        "baseline": baseline,
-        "candidate": candidate,
-        "planned_pairs": len(matrix),
-        "valid_pairs": valid,
-        "status": "complete" if valid == len(matrix) else "partial",
-        **{label: len(rows) for label, rows in paired.items()},
-        "pairs": paired,
-        "completion_delta_percentage_points": round(difference / valid * 100, 4) if valid else None,
-        "complete_usage_pairs": complete_usage_pairs,
-        "baseline_usage": baseline_summary,
-        "candidate_usage": candidate_summary,
-        "token_status": token_status,
-        "token_delta": token_delta,
-        "token_savings_percent": savings,
-        "timing": summarize_paired_timing(paired_durations),
+        "baseline": baseline, "candidate": candidate,
+        "planned_pairs": len(matrix), "valid_pairs": valid, "status": "complete" if valid == len(matrix) else "partial",
+        "both_pass": len(pairs["both_pass"]) if single else None, "both_fail": len(pairs["both_fail"]) if single else None,
+        "unpaired": len(pairs["unpaired"]) if single else None,
+        "improved": sum(t["change"] == "improved" for t in tasks),
+        "regressed": sum(t["change"] == "regressed" for t in tasks),
+        "tasks": tasks, "pairs": pairs if single else None,
+        "completion_delta_percentage_points": round(sum(changes) / len(changes), 4) if changes else None,
+        "complete_usage_pairs": complete, "baseline_usage": baseline_summary, "candidate_usage": candidate_summary,
+        "token_status": token_status, "token_delta": token_delta, "token_savings_percent": savings,
+        "timing_eligible_tasks": eligible_times, "timing": summarize_paired_timing(durations),
     }
 
 
@@ -225,6 +243,12 @@ def build_report(run_dir: Path, manifest: dict, *, prices: dict | None = None) -
     trials = {slot: read_attempts(run_dir, manifest, slot) for slot in slots(manifest)}
     matrix = matrix_rows(run_dir, trials, prices)
     candidates = [candidate_summary(candidate, trials, prices) for candidate in manifest["candidates"]]
+    comparisons = []
+    for left, right in combinations(candidates, 2):
+        result = compare(left["id"], right["id"], matrix)
+        costs = [(side.get("pricing", {}).get("estimated") or {}).get("total") for side in (left, right)]
+        result["cost_delta"] = cost_change(*costs) if result["token_status"] == "complete" else None
+        comparisons.append(result)
     report = {
         "schema_version": 1,
         "manifest_fingerprint": manifest["fingerprint"],
@@ -232,7 +256,7 @@ def build_report(run_dir: Path, manifest: dict, *, prices: dict | None = None) -
         "repeats": manifest["repeats"],
         "task_count": len(manifest["tasks"]),
         "candidates": candidates,
-        "comparisons": [compare(left["id"], right["id"], matrix) for left, right in combinations(candidates, 2)],
+        "comparisons": comparisons,
         "matrix": matrix,
         "costs": attempts_costs(list(trials.values()), prices),
     }
@@ -328,6 +352,10 @@ def pricing_markdown(report: dict) -> list[str]:
         coverage = labels.get(estimate.get("coverage"), "—")
         if estimate.get("observations"):
             coverage += f" {estimate['priced_observations']}/{estimate['observations']} 条"
+        if assumed := (estimate.get("assumptions") or {}).get("standard_tier"):
+            coverage += f"，{assumed} 条按标准档估算"
+        if "subscription" in details.get("billing_modes", []):
+            coverage += "，订阅按 API 等价估算"
         if reasons := estimate.get("gaps"):
             coverage += "（" + "、".join(gaps.get(reason, reason) for reason in sorted(reasons)) + "）"
         lines.append(f"| {name} | {amount_list(estimate.get('observed'))} | {amount_list(estimate.get('total'))} "
@@ -351,13 +379,23 @@ def markdown(report: dict) -> str:
                      f"| {row['missing_runs']} | {number(usage['observed_total_tokens'])} | {usage['coverage']['complete']} "
                      f"| {number(usage['tokens_per_pass'])} |")
 
+    if report["repeats"] > 1:
+        lines += ["", "## 重复试验", "", "平均通过率只统计每一轮都完成验收的题目。", "",
+                  "| 候选 | 完整验收题数 | 平均逐题通过率 | 每轮均通过题数 | 既有通过又有失败的题数 |",
+                  "| --- | ---: | ---: | ---: | ---: |"]
+        for row in candidates:
+            stats = row["stability"]
+            rate = stats["mean_pass_at_1"]
+            lines.append(f"| {row['id']} | {stats['fully_judged_tasks']}/{row['task_count']} | "
+                         f"{percent(rate * 100 if rate is not None else None)} | "
+                         f"{stats['all_repeats_passed']} | {stats['flaky_tasks']} |")
     lines += timing_markdown(candidates)
 
     if report["comparisons"]:
         lines += ["", "## 逐题配对", "",
-                  "耗时节省只统计双方均通过验收、正常退出且有执行耗时的配对。", "",
-                  "| 基线 | 对照 | 有效配对 | 由失败转为通过 | 由通过转为失败 | 通过率差值 | 用量完整配对 | token 节省 | 耗时配对/均通过 | 执行耗时节省 |",
-                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+                  "每题分别计算两组通过率。耗时取各组正常交付且通过验收的中位数，再对可比题目求和。", "",
+                  "| 基线 | 对照 | 双方有效轮次 | 通过率上升题数 | 通过率下降题数 | 平均逐题通过率差值 | 双方用量完整轮次 | token 节省 | 可比较耗时的题数 | 执行耗时节省 | API 等价费用差值 |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
         reasons = {"missing_pairs": "有缺失配对", "incomplete_usage": "有用量缺口", "different_models": "模型组合不同"}
         for row in report["comparisons"]:
             token = percent(row["token_savings_percent"])
@@ -365,9 +403,11 @@ def markdown(report: dict) -> str:
                 token = reasons[row["token_status"]]
             points = percent(row["completion_delta_percentage_points"], " 个百分点")
             timing = row["timing"]
+            cost = row["cost_delta"]
             lines.append(f"| {row['baseline']} | {row['candidate']} | {row['valid_pairs']}/{row['planned_pairs']} "
                          f"| {row['improved']} | {row['regressed']} | {points} | {row['complete_usage_pairs']} | {token} "
-                         f"| {timing['measured_pairs']}/{row['both_pass']} | {percent(timing['savings_percent'])} |")
+                         f"| {timing['measured_pairs']}/{row['timing_eligible_tasks']} | {percent(timing['savings_percent'])} "
+                         f"| {amount_list({cost['currency']: cost['delta']} if cost else None)} |")
 
     lines += ["", "## 任务和轮次", "", "| 任务 | 轮次 | " + " | ".join(row["id"] for row in candidates) + " |",
               "| --- | ---: | " + " | ".join("---" for _ in candidates) + " |"]
@@ -376,10 +416,13 @@ def markdown(report: dict) -> str:
         for candidate in candidates:
             result = row["results"][candidate["id"]]
             verdict = result["verdict"]
+            health = delivery(result)
             if result.get("record"):
                 verdict = f"[{verdict}]({result['record']})"
             if timing := trial_timing_text(result.get("timing", {})):
                 verdict += f" · {timing}"
+            if health == "degraded":
+                verdict += " · 交付异常"
             results.append(verdict)
         lines.append(f"| {row['task_id']} | {row['repeat']} | " + " | ".join(results) + " |")
 
@@ -394,8 +437,8 @@ def markdown(report: dict) -> str:
         show_cache = any(
             "cache" in usage for row in candidates for usage in row["usage"]["by_model"].values()
         )
-        header = "| 候选 | 模型 | 输入 token | 输出 token |"
-        divider = "| --- | --- | ---: | ---: |"
+        header = "| 候选 | 模型 | 输入 token | 输出 token | 已知未缓存输入 | 已知缓存写入 |"
+        divider = "| --- | --- | ---: | ---: | ---: | ---: |"
         if show_cache:
             header += " 缓存读取 token | 缓存明细已测输入 token | 已测命中率 |"
             divider += " ---: | ---: | ---: |"
@@ -403,6 +446,8 @@ def markdown(report: dict) -> str:
         for row in candidates:
             for model, usage in sorted(row["usage"]["by_model"].items()):
                 line = f"| {row['id']} | {table_value(model)} | {number(usage['input_tokens'])} | {number(usage['output_tokens'])} |"
+                breakdown = usage.get("input_breakdown", {})
+                line += f" {number(breakdown.get('uncached_input_tokens'))} | {number(breakdown.get('cache_write_input_tokens'))} |"
                 if show_cache:
                     cache = usage.get("cache", {})
                     line += (
@@ -416,8 +461,15 @@ def markdown(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None) -> dict:
+def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, destination: Path | None = None) -> dict:
     report = build_report(run_dir, manifest, prices=prices)
-    write_json(run_dir / "report.json", report)
-    write_text(run_dir / "report.md", markdown(report))
+    destination = destination or run_dir
+    if destination.resolve() != run_dir.resolve():
+        for row in report["matrix"]:
+            for entry in row["results"].values():
+                if entry.get("record"):
+                    entry["record"] = (run_dir / entry["record"]).resolve().as_uri()
+                entry["evidence"] = [(run_dir / p).resolve().as_uri() for p in entry.get("evidence", [])]
+    write_json(destination / "report.json", report)
+    write_text(destination / "report.md", markdown(report))
     return report

@@ -50,6 +50,16 @@ def test_ledger_keeps_failed_calls_and_deduplicates_completed_usage(tmp_path):
     }
 
 
+def test_distinct_provider_requests_can_reuse_a_message_id(tmp_path):
+    ledger = UsageLedger(tmp_path / "gateway.jsonl")
+    for provider_id in ("call-1", "call-2", "call-2"):
+        response = AnthropicUsage()
+        response.read_json(b'{"id":"same","model":"model","usage":{"input_tokens":4,"output_tokens":2}}')
+        ledger.finish(ledger.begin(), 200, response, provider_request_id=provider_id)
+    assert ledger.snapshot()["by_model"]["model"]["input_tokens"] == 8
+    assert len(ledger.snapshot()["observations"]) == 2
+
+
 def test_missing_sse_end_keeps_observed_usage_but_marks_partial(tmp_path):
     ledger = UsageLedger(tmp_path / "usage.jsonl")
     response = AnthropicUsage()
