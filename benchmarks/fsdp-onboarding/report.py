@@ -127,8 +127,8 @@ def markdown(sources, recovery, output):
     if all(protocols.values()):
         scope = "评测口径为交付后独立评分。候选可以自行运行原生训练并查看日志。"
         verification_note = (
-            "验证打回和验证直接通过仅统计 Workflow 的交付前内部门禁。"
-            "候选自行发起的训练记录在各自的 trace，代码审查另计。通过与否以 CapEval 交付后的独立验收为准。"
+            "验证打回和验证直接通过仅统计 Workflow 的交付前 NPU 开发短训。"
+            "配置预检和代码审查各有独立回执，候选自行训练可查各自的 trace。通过与否以 CapEval 交付后的独立验收为准。"
             "“复评”沿用原候选的补丁、交付耗时和 token，只重新运行独立验收。"
         )
     elif not any(protocols.values()):
