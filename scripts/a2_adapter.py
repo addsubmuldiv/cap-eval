@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -13,6 +14,7 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -20,16 +22,25 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cap_eval.metering import UsageLedger, gateway_credentials, start_relay
+from cap_eval.sandbox_network import fixed_cli_argv
 from cap_eval.storage import EvalError, read_json, write_json
+
+if __package__:
+    from . import a2_runtime
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import a2_runtime
 
 
 PAYLOAD_FILES = (
     "scripts/a2-host.sh",
     "scripts/a2_container.py",
+    "scripts/a2_runtime.py",
     "cap_eval/__init__.py",
     "cap_eval/sandbox_network.py",
     "benchmarks/a2/workflow.sh",
     "benchmarks/a2/verify.py",
+    "benchmarks/a2/submission_worker.py",
     "benchmarks/a2/fixture/bias_relu.py",
     "benchmarks/a2/fixture/bias_relu.json",
 )
@@ -90,9 +101,14 @@ class A2Host:
         expected = [hashlib.sha256((project / name).read_bytes()).hexdigest() for name in PAYLOAD_FILES]
         remote = [self.root / "payload" / name for name in PAYLOAD_FILES]
         result = self.ssh(["sha256sum", *remote], capture_output=True, text=True, timeout=20)
+        if result.returncode:
+            detail = result.stderr.strip().splitlines()
+            hint = f": {detail[-1][:512]}" if detail else ""
+            raise A2Error(f"Could not read staged A2 files over SSH (exit {result.returncode}){hint}")
         received = [line.split(maxsplit=1)[0] for line in result.stdout.splitlines() if line]
-        if result.returncode or received != expected:
-            raise A2Error("The staged A2 workflow, fixture or verifier differs from the local files.")
+        if received != expected:
+            different = [name for i, name in enumerate(PAYLOAD_FILES) if i >= len(received) or received[i] != expected[i]]
+            raise A2Error("A2 payload digest mismatch: " + ", ".join(different or ["unexpected output"]))
 
     @contextmanager
     def reverse_forward(self, local_port: int):
@@ -141,16 +157,20 @@ def parse_launch(name: str, args: list[str]) -> CandidateLaunch:
     parser = argparse.ArgumentParser(prog="a2_adapter.py candidate", add_help=False, exit_on_error=False)
     parser.add_argument("--workflow", choices=WORKFLOW_RECIPES)
     parser.add_argument("--gateway", choices=("native", "anthropic-relay"))
-    parser.add_argument("--sandbox", choices=("docker", "host"), default="host")
+    parser.add_argument("--sandbox", choices=("docker", "host"), default="docker")
     options, unknown = parser.parse_known_args(args[:separator])
     workflow = options.workflow
-    if not args and name in WORKFLOW_RECIPES:
+    if not workflow and not command and separator == len(args) and name in WORKFLOW_RECIPES:
         workflow = name
     if unknown or bool(workflow) == bool(command) or (separator < len(args) and not command):
         raise A2Error("Use candidate [--gateway MODE] -- COMMAND [ARG ...] or candidate --workflow RECIPE.")
     if command and (not command[0] or any("\0" in arg for arg in command)):
         raise A2Error("An agent command needs an executable and arguments without NUL bytes.")
-    return CandidateLaunch(workflow, options.gateway or ("anthropic-relay" if workflow else "native"), command, options.sandbox)
+    claude = command and PurePosixPath(command[0]).name == "claude"
+    gateway = options.gateway or ("anthropic-relay" if workflow or claude else "native")
+    if options.sandbox == "docker" and gateway == "native" and (workflow or claude):
+        raise A2Error("Select the Anthropic relay for Claude Code in the offline A2 container")
+    return CandidateLaunch(workflow, gateway, command, options.sandbox)
 
 
 def launch_command(command: list[str], model: str, root: PurePosixPath, target: PurePosixPath) -> list[str]:
@@ -161,7 +181,11 @@ def launch_command(command: list[str], model: str, root: PurePosixPath, target: 
         "{a2_sources}": str(root / "sources"),
     }
     markers = re.compile("|".join(map(re.escape, substitutions)))
-    return [markers.sub(lambda match: substitutions[match[0]], arg) for arg in command]
+    result = [markers.sub(lambda match: substitutions[match[0]], arg) for arg in command]
+    try:
+        return fixed_cli_argv(result)[0]
+    except ValueError as exc:
+        raise A2Error(str(exc)) from exc
 
 
 @contextmanager
@@ -177,19 +201,122 @@ def trial_relay(host: A2Host, attempt: Path):
     finally:
         server.shutdown()
         server.server_close()
-        write_json(usage_path, ledger.snapshot())
+        ledger.close()
 
 
-def candidate(host: A2Host, attempt: Path, arguments: list[str] | None = None) -> int:
+def matching_environment(receipt, phase, image, device):
+    if not isinstance(receipt, dict):
+        raise A2Error(f"Invalid A2 {phase} runtime receipt")
+    identity = receipt.get("before")
+    if receipt.get("status") != "matched":
+        raise A2Error(receipt.get("reason") or f"The A2 {phase} runtime check failed")
+    if (receipt.get("phase") != phase or not isinstance(identity, dict) or identity != receipt.get("after")
+            or identity.get("coverage") != "partial" or identity.get("method") != a2_runtime.METHOD
+            or identity.get("image") != image
+            or not all(isinstance(identity.get(k), dict) for k in ("host", "device", "runtime"))
+            or not identity["host"].get("hostname_sha256") or not identity["device"].get("device_number")
+            or identity["device"].get("physical_index") != device
+            or not isinstance(identity.get("mounts"), list) or not identity["mounts"]
+            or identity["runtime"].get("tensor_check") != "pass"
+            or identity["runtime"].get("triton_backend") not in ("ascend", "npu")
+            or not identity["runtime"].get("device_name")):
+        raise A2Error(f"The A2 {phase} lacks matching host, device and runtime measurements")
+    for key in ("before_seconds", "after_seconds"):
+        if type(receipt.get(key)) not in (int, float) or not math.isfinite(receipt[key]) or receipt[key] < 0:
+            raise A2Error(f"The A2 {phase} did not time its runtime check")
+    return identity
+
+
+def remote_timing(value, trial, device, image, exit_code):
+    keys = ("setup_seconds", "agent_wall_seconds", "teardown_seconds")
+    if (not isinstance(value, dict) or type(value.get("schema_version")) is not int or value["schema_version"] != 1
+            or value.get("trial") != trial
+            or value.get("device") != device or value.get("image") != image
+            or type(value.get("agent_dispatched")) is not bool or type(value.get("model_channel_exposed")) is not bool
+            or any(type(value.get(k)) not in (int, float) or not math.isfinite(value[k]) or value[k] < 0 for k in keys)
+            or (not value["agent_dispatched"] and (exit_code != 70 or value["agent_wall_seconds"] != 0))
+            or (value["agent_dispatched"] and not value["model_channel_exposed"])):
+        raise A2Error("Missing or inconsistent timing from the A2 trial controller")
+    return value
+
+
+def record_no_call(attempt, model_channel_exposed):
+    path = Path(os.environ.get("CAP_EVAL_USAGE_FILE", attempt / "usage.json"))
+    empty_relay = False
+    if path.is_file():
+        try:
+            prior = read_json(path)
+        except EvalError:
+            return
+        # Preserve any requests, even when their usage is unknown or they arrived during workflow setup.
+        empty_relay = (isinstance(prior, dict) and prior.get("source") == "anthropic_gateway"
+                       and type(prior.get("requests")) is int and prior["requests"] == 0
+                       and prior.get("unresolved_requests") == 0 and prior.get("by_model") == {}
+                       and not prior.get("observations") and not prior.get("reported_amounts"))
+        if not empty_relay:
+            return
+    if model_channel_exposed and not empty_relay:
+        return
+    usage = {"source": "a2:no_model_call", "coverage": "complete", "by_model": {}, "observations": [],
+             "requests": 0, "provenance": "a2_controller", "reason": "Agent was not dispatched",
+             "request_timing": {"model_wait_seconds": 0, "measured_requests": 0, "first_token_measured_requests": 0,
+                                "requests": []}}
+    write_json(attempt / "a2-no-model-call.json", usage)
+    write_json(path, usage)
+
+
+class CandidateAccounting:
+    def __init__(self):
+        self.started = time.monotonic()
+        self.dispatched = self.returned = self.cleanup = None
+        self.timing = None
+        self.source = "a2-docker-exec"
+
+    def begin_local_cleanup(self):
+        self.cleanup = time.monotonic()
+
+    def finish(self, attempt):
+        now = time.monotonic()
+        if self.dispatched is None:
+            # Local checks or staging failed before the SSH invocation that can start a candidate.
+            split = self.cleanup if self.cleanup is not None else now
+            receipt = {"source": "a2-adapter-before-dispatch", "agent_dispatched": False, "model_channel_exposed": False,
+                       "setup_seconds": split - self.started, "agent_wall_seconds": 0, "teardown_seconds": now - split}
+        elif self.timing is not None and self.returned is not None:
+            receipt = {**self.timing, "source": self.source}
+            remote_wall = sum(receipt[key] for key in ("setup_seconds", "agent_wall_seconds", "teardown_seconds"))
+            # The round trip includes SSH launch/return overhead outside the remote controller's clock.
+            ssh_overhead = max(0, self.returned - self.dispatched - remote_wall)
+            receipt["ssh_overhead_seconds"] = ssh_overhead
+            receipt["setup_seconds"] += self.dispatched - self.started + ssh_overhead
+            receipt["teardown_seconds"] += now - self.returned
+        else:
+            return  # SSH was dispatched but there is no complete controller receipt.
+        write_json(attempt / "candidate-timing.json", receipt)
+        if not receipt["agent_dispatched"]:
+            record_no_call(attempt, receipt["model_channel_exposed"])
+
+
+def candidate(host: A2Host | None, attempt: Path, arguments: list[str] | None = None) -> int:
+    accounting = CandidateAccounting()
+    try:
+        return dispatch_candidate(host or A2Host(), attempt, arguments or [], accounting)
+    finally:
+        # The relay has finished writing its ledger before a proven zero is published.
+        accounting.finish(attempt)
+
+
+def dispatch_candidate(host: A2Host, attempt: Path, arguments: list[str], accounting: CandidateAccounting) -> int:
     name = os.environ["CAP_EVAL_CANDIDATE_ID"]
     if not re.fullmatch(CANDIDATE_ID, name):
         raise A2Error("Invalid A2 candidate ID.")
-    launch = parse_launch(name, arguments or [])
-    image = os.environ.get("CAP_EVAL_A2_IMAGE", "") if launch.sandbox == "docker" else None
-    if image is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+    launch = parse_launch(name, arguments)
+    image = os.environ.get("CAP_EVAL_A2_IMAGE")
+    docker = launch.sandbox == "docker"
+    if (docker or image is not None) and not re.fullmatch(r"sha256:[0-9a-f]{64}", image or ""):
         raise A2Error("CAP_EVAL_A2_IMAGE must be the immutable Docker image ID staged on A2")
     revisions = {}
-    if image and launch.workflow:
+    if docker and launch.workflow:
         manifest = read_json(attempt.parents[4] / "manifest.json")
         candidate_spec = next(item for item in manifest["candidates"] if item["id"] == name)
         revisions[launch.workflow] = candidate_spec["artifact_ref"].rpartition("@")[2]
@@ -201,22 +328,24 @@ def candidate(host: A2Host, attempt: Path, arguments: list[str] | None = None) -
     trial = f"{name}-{secrets.token_hex(8)}"
     target = host.root / "trials" / trial
     model = os.environ["CAP_EVAL_MODEL"]
-    timeout = str(max(1, int(os.environ["CAP_EVAL_TIMEOUT_SECONDS"]) - 45))
+    timeout = str(max(1, int(os.environ["CAP_EVAL_TIMEOUT_SECONDS"])))
     host.check_payload()
     with ExitStack() as resources:
         port, ssh_options = "0", {"stdin": subprocess.DEVNULL}
         if launch.gateway == "anthropic-relay":
             port, ssh_options = resources.enter_context(trial_relay(host, attempt))
+        resources.callback(accounting.begin_local_cleanup)
         prepared = host.ssh(host.host_script("prepare", trial), timeout=30)
         if prepared.returncode:
             raise A2Error("Could not prepare an isolated A2 trial directory.")
         write_json(attempt / "a2-trial.json", {"trial": trial, "device": host.device, "workflow": launch.workflow,
-                                               "image": image})
-        write_json(attempt / "sandbox-runtime.json", {"engine": launch.sandbox, "image": image,
-                   "network": ("model-only" if image else "host"), "verifier": "separate-container" if image else "host",
-                   "devices": [host.device]})
+                                               "image": image, "sandbox": launch.sandbox})
+        write_json(attempt / "sandbox-runtime.json", {"engine": launch.sandbox, "image": image if docker else None,
+                   "network": ("model-only" if docker else "host"), "model_channel": launch.gateway if docker else None,
+                   "web_search": "disabled-by-claude-cli" if launch.workflow else fixed_cli_argv(launch.command)[1],
+                   "verifier": "separate-container", "verifier_image": image, "devices": [host.device]})
         host.transfer(Path(os.environ["CAP_EVAL_PROMPT_FILE"]), target / "prompt.md")
-        if image:
+        if docker:
             command = launch_command(launch.command, model, host.root, target)
             args = host.host_script("docker-candidate", trial, image, launch.workflow or "", model, port, timeout,
                                     os.environ.get("CAP_EVAL_A2_CODEX_AUTH", ""), json.dumps(revisions), *command)
@@ -225,10 +354,37 @@ def candidate(host: A2Host, attempt: Path, arguments: list[str] | None = None) -
         else:
             command = launch_command(launch.command, model, host.root, target)
             args = host.host_script("agent-cli", trial, port, timeout, *command)
+        accounting.dispatched = time.monotonic()
         result = host.ssh(args, **ssh_options)
-        if result.returncode in (70, 255):
-            raise A2Error("The agent launcher or the A2 SSH connection failed.")
-        return result.returncode
+        accounting.returned = time.monotonic()
+        if result.returncode == 255:
+            raise A2Error("The A2 SSH connection failed.")
+        if docker:
+            timing_error = None
+            try:
+                timing_file = attempt / "a2-controller-timing.json"
+                host.transfer(timing_file, target / "candidate-timing.json", download=True)
+                accounting.timing = remote_timing(read_json(timing_file), trial, host.device, image, result.returncode)
+            except (OSError, A2Error, EvalError, subprocess.SubprocessError) as error:
+                timing_error = error
+            evidence_file = attempt / "a2-candidate-runtime.json"
+            host.transfer(evidence_file, target / "candidate-runtime.json", download=True)
+            environment = read_json(evidence_file)
+            identity = matching_environment(environment, "candidate", image, host.device)
+            isolation_path = attempt / "sandbox-runtime.json"
+            isolation = read_json(isolation_path)
+            write_json(isolation_path, {**isolation, "host_dependencies": identity})
+            if result.returncode == 70:
+                raise A2Error(environment.get("reason") or "The isolated A2 agent launcher failed.")
+            if timing_error:
+                raise timing_error
+        else:
+            if result.returncode == 70:
+                raise A2Error("The A2 agent launcher failed.")
+            accounting.source = "a2-host-ssh-command"
+            accounting.timing = {"setup_seconds": 0, "agent_wall_seconds": accounting.returned - accounting.dispatched,
+                                 "teardown_seconds": 0, "agent_dispatched": True, "model_channel_exposed": True}
+    return result.returncode
 
 
 def verify(host: A2Host, attempt: Path) -> int:
@@ -243,37 +399,52 @@ def verify(host: A2Host, attempt: Path) -> int:
     if workflow is not None and workflow not in WORKFLOW_RECIPES:
         raise A2Error("Invalid A2 workflow in the execution receipt.")
     host.check_payload()
-    image = metadata.get("image")
-    args = (host.host_script("docker-verify", trial, image, workflow or "") if image
-            else host.host_script("verify", trial, workflow or ""))
+    image = metadata.get("image") or os.environ.get("CAP_EVAL_A2_IMAGE")
+    if not isinstance(image, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        raise A2Error("Isolated A2 verification needs the staged immutable CAP_EVAL_A2_IMAGE")
+    receipt = attempt / "sandbox-runtime.json"
+    isolation = read_json(receipt) if receipt.is_file() else {}
+    expected = isolation.get("host_dependencies")
+    if metadata.get("sandbox") == "docker" and (not isinstance(expected, dict) or expected.get("method") != a2_runtime.METHOD):
+        raise A2Error("Missing the A2 candidate's trusted runtime measurement")
+    checks = [a2_runtime.identity_digest(expected)] if expected else []
+    if expected and "configured_command" in expected["runtime"]:
+        checks.append(expected["runtime"]["configured_command"]["command"])
+    args = host.host_script("docker-verify", trial, image, workflow or "", *checks)
     result = host.ssh(args)
-    if result.returncode == 255:
-        raise A2Error("A2 SSH disconnected during verification.")
+    if result.returncode not in (0, 1, 2):
+        raise A2Error(f"The A2 verifier controller or SSH connection failed (exit {result.returncode}).")
     target = host.root / "trials" / trial
     verdict = Path(os.environ["CAP_EVAL_VERDICT_FILE"])
     host.transfer(verdict, target / "precision.json", download=True)
-    receipt = attempt / "sandbox-runtime.json"
-    if receipt.is_file():
-        result_data = read_json(verdict)
-        result_data["isolation"] = read_json(receipt)
+    result_data = read_json(verdict)
+    if isolation:
+        if expected:
+            runtime_path = attempt / "a2-verifier-runtime.json"
+            host.transfer(runtime_path, target / "precision.runtime.json", download=True)
+            if result_data.get("verdict") != "infra_error":
+                verified = matching_environment(read_json(runtime_path), "verifier", image, host.device)
+                if result_data.get("host_dependencies") != expected or verified != expected:
+                    result_data = {"verdict": "infra_error", "reason": "A2 verifier and candidate host/device measurements differ"}
+        result_data["isolation"] = isolation
         write_json(verdict, result_data)
     has_delivery = host.ssh(["test", "-f", target / "delivery/submission.py"], capture_output=True, timeout=15)
     if has_delivery.returncode == 0:
         host.transfer(attempt / "delivery/submission.py", target / "delivery/submission.py", download=True)
-    return result.returncode
+    return 2 if result_data.get("verdict") == "infra_error" else result.returncode
 
 
 def main() -> int:
     try:
         arguments = sys.argv[1:]
         if arguments and arguments[0] == "candidate":
-            return candidate(A2Host(), Path(os.environ["CAP_EVAL_ATTEMPT_DIR"]), arguments[1:])
+            return candidate(None, Path(os.environ["CAP_EVAL_ATTEMPT_DIR"]), arguments[1:])
         if arguments == ["verify"]:
             return verify(A2Host(), Path(os.environ["CAP_EVAL_ATTEMPT_DIR"]))
         raise A2Error("Use 'candidate' or 'verify' as the A2 adapter action.")
     except (A2Error, argparse.ArgumentError, EvalError, KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"A2 adapter: {error}", file=sys.stderr)
-        if sys.argv[1:] == ["verify"] and "CAP_EVAL_VERDICT_FILE" in os.environ:
+        if "CAP_EVAL_VERDICT_FILE" in os.environ:
             write_json(Path(os.environ["CAP_EVAL_VERDICT_FILE"]), {"verdict": "infra_error", "reason": str(error)})
         return 70
 

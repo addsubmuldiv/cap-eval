@@ -40,6 +40,11 @@ if [[ $# == 3 && $1 == --collect ]]; then
     collect_submission "$2" "$(realpath -- "$3")"
     exit
 fi
+mode=all
+if [[ "${1:-}" == --setup || "${1:-}" == --agent ]]; then
+    mode=$1
+    shift
+fi
 if [[ $# != 5 ]]; then
     printf 'Usage: %s <mindspeed|cannbot> <workspace> <sources_dir> <model> <prompt_path>\n' "$0" >&2
     exit 64
@@ -60,26 +65,57 @@ export ANTHROPIC_DEFAULT_SONNET_MODEL="$model" ANTHROPIC_DEFAULT_OPUS_MODEL="$mo
 export ANTHROPIC_SMALL_FAST_MODEL="$model" CLAUDE_CODE_SUBAGENT_MODEL="$model"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
-mkdir -p "$workspace/reference"
-cp -- "$suite/fixture/bias_relu.py" "$suite/fixture/bias_relu.json" "$workspace/reference/"
-chmod a-w -- "$workspace/reference/bias_relu.py" "$workspace/reference/bias_relu.json"
 cd "$workspace"
-
-case "$(claude --version)" in
-    '2.1.332'|'2.1.332 '*) ;;
-    *) printf 'The benchmark requires Claude Code 2.1.332\n' >&2; exit 70 ;;
-esac
-export CLAUDE_CONFIG_DIR
-CLAUDE_CONFIG_DIR=$(mktemp -d -- "${TMPDIR:-/tmp}/cap-eval-claude.XXXXXXXX")
-cat > "$CLAUDE_CONFIG_DIR/settings.json" <<'EOF'
-{"permissions":{"allow":["Bash","Read","Edit","Write","Glob","Grep","Agent","Skill"]}}
+export CLAUDE_CONFIG_DIR="$HOME/.claude"
+export CANNBOT_KNOWLEDGE_ROOT="$sources/cannbot-knowledge"
+if [[ -f /opt/capeval/model_network.py ]]; then
+    export CAP_EVAL_CLI_POLICY=/opt/capeval/model_network.py
+else
+    export CAP_EVAL_CLI_POLICY="$suite/../../cap_eval/sandbox_network.py"
+fi
+if [[ "$mode" != --agent ]]; then
+    mkdir -p "$workspace/reference" "$CLAUDE_CONFIG_DIR" "$HOME/.a2-cli"
+    cp -- "$suite/fixture/bias_relu.py" "$suite/fixture/bias_relu.json" "$workspace/reference/"
+    chmod a-w -- "$workspace/reference/bias_relu.py" "$workspace/reference/bias_relu.json"
+    case "$(claude --version)" in
+        '2.1.332'|'2.1.332 '*) ;;
+        *) printf 'The benchmark requires Claude Code 2.1.332\n' >&2; exit 70 ;;
+    esac
+    cat > "$CLAUDE_CONFIG_DIR/settings.json" <<'EOF'
+{"permissions":{"allow":["Bash","Read","Edit","Write","Glob","Grep","Agent","Skill"],"deny":["WebSearch","WebFetch"]}}
 EOF
+    cat > "$HOME/.a2-cli/claude" <<'EOF'
+#!/usr/bin/env bash
+exec python "$CAP_EVAL_CLI_POLICY" fixed-cli "$CAP_EVAL_CLAUDE_BIN" "$@"
+EOF
+    chmod 700 "$HOME/.a2-cli/claude"
+    case "$candidate" in
+        mindspeed)
+            bash "$sources/mindspeed/install.sh" claude-code ops >&2
+            ;;
+        cannbot)
+            dependency="$workspace/.cannbot/dependencies/triton-op-generator/cannbot-knowledge"
+            mkdir -p "$(dirname "$dependency")"
+            ln -s -- "$CANNBOT_KNOWLEDGE_ROOT" "$dependency"
+            CANNBOT_SKIP_KNOWLEDGE_RESOURCES="${CANNBOT_SKIP_KNOWLEDGE_RESOURCES:-1}" \
+                bash "$sources/cannbot/plugins-official/triton-op-generator/init.sh" project claude "$workspace" \
+                --skills "$sources/cannbot-skills" >&2
+            if [[ ! -f "$workspace/.cannbot/knowledge.env" ]]; then
+                printf 'CANN Bot did not install the pinned knowledge consumer\n' >&2
+                exit 70
+            fi
+            ;;
+        *) printf 'Unknown candidate %s\n' "$candidate" >&2; exit 64 ;;
+    esac
+fi
+if [[ "$mode" == --setup ]]; then exit 0; fi
 
+CAP_EVAL_CLAUDE_BIN=$(command -v claude)
+export CAP_EVAL_CLAUDE_BIN PATH="$HOME/.a2-cli:$PATH"
 status=0
 case "$candidate" in
     mindspeed)
         repo="$sources/mindspeed"
-        bash "$repo/install.sh" claude-code ops >&2
         python "$repo/core/runner/cli.py" run \
             --workflow "$repo/plugins/ops/workflows/ops-dev.yaml" --workspace "$workspace" \
             --agent-cli claude --authorize-external --prompt "$prompt" \
@@ -87,24 +123,10 @@ case "$candidate" in
             || status=$?
         ;;
     cannbot)
-        repo="$sources/cannbot"
-        knowledge="$sources/cannbot-knowledge"
-        export CANNBOT_KNOWLEDGE_ROOT="$knowledge"
-        dependency="$workspace/.cannbot/dependencies/triton-op-generator/cannbot-knowledge"
-        mkdir -p "$(dirname "$dependency")"
-        ln -s -- "$knowledge" "$dependency"
-        CANNBOT_SKIP_KNOWLEDGE_RESOURCES="${CANNBOT_SKIP_KNOWLEDGE_RESOURCES:-1}" \
-            bash "$repo/plugins-official/triton-op-generator/init.sh" project claude "$workspace" \
-            --skills "$sources/cannbot-skills" >&2
-        if [[ ! -f "$workspace/.cannbot/knowledge.env" ]]; then
-            printf 'CANN Bot did not install the pinned knowledge consumer\n' >&2
-            exit 70
-        fi
         claude -p --model "$model" --output-format stream-json --verbose --permission-mode acceptEdits \
             "$prompt" || status=$?
         ;;
     *) printf 'Unknown candidate %s\n' "$candidate" >&2; exit 64 ;;
 esac
-
-collect_submission "$candidate" "$workspace" || true
+if [[ "$mode" == all ]]; then collect_submission "$candidate" "$workspace" || true; fi
 exit "$status"

@@ -1,10 +1,17 @@
 """Render the FSDPTraining delivery and verification metrics from CapEval runs."""
 
 import argparse
+from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path
-from urllib.parse import quote
+import sys
+from urllib.parse import quote, urlsplit
+from urllib.request import url2pathname
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from cap_eval.pricing import summarize_pricing
+from cap_eval.trials import validate_usage
 
 
 HEADERS = (
@@ -29,6 +36,13 @@ def read(path):
 
 def record_key(record):
     return "/".join(str(record[key]) for key in ("manifest_fingerprint", "task_id", "candidate_id", "repeat", "attempt"))
+
+
+def evidence_path(source, reference):
+    uri = urlsplit(reference)
+    if uri.scheme == "file":
+        return Path(url2pathname(("//" + uri.netloc if uri.netloc else "") + uri.path)).resolve()
+    return (source.parent / reference).resolve()
 
 
 def verification_counts(attempt, *, shared=True):
@@ -120,9 +134,14 @@ def loss_report(rows):
 
 def markdown(sources, recovery, output):
     protocols = {}
+    manifests, selected, reports = {}, {}, {}
     for _, source in sources:
-        manifest = source.with_name("manifest.json")
-        environment = read(manifest).get("environment", {}) if manifest.is_file() else {}
+        report = reports[source] = read(source)
+        manifest = evidence_path(source, report.get("source_manifest_uri", "manifest.json"))
+        manifests[source] = read(manifest) if manifest.is_file() else {}
+        environment = manifests[source].get("environment", {})
+        scope_file = manifest.with_name("execution-scope.json")
+        selected[source] = set(read(scope_file)["selected"]) if scope_file.is_file() else None
         protocols[source] = environment.get("evaluation_protocol") == "post-delivery"
     if all(protocols.values()):
         scope = "评测口径为交付后独立评分。候选可以自行运行原生训练并查看日志。"
@@ -144,27 +163,39 @@ def markdown(sources, recovery, output):
         "同题对照使用同一任务输入、训练模式和 CapEval 独立验收。每行对应一次候选执行。" + scope, "",
         "- 交付耗时从候选启动到交付结束，包含开发、候选自检、代码审查和返修。复跑耗时来自 CapEval 在干净工作副本上的独立验收。",
         "- token 输入包含缓存输入。缓存命中率为缓存读取 token 除以全部输入 token，用量不全时留空。Workflow 用量包含开发和 reviewer，续接使用去重后的逐请求记录。",
-        "- 本批用 Codex 订阅执行，缺少单题扣费账单。费用留空。后续如有实际扣费或完整 API 价格估算，会在单元格注明来源类型。",
+        "- 费用列区分明确上报的扣费和按 API 价目表计算的估算。训练进程产生的 rank 指标由宿主复核，仍依赖训练代码的配合。",
         "- " + verification_note,
         "- “—”表示该项缺少可用证据。“归档”标记沿用已有的基线。独立验收通过且候选进程异常退出时标记“交付异常”。", "",
     ]
     groups = {}
     loss_rows = []
+    seen = set()
     for label, source in sources:
-        for row in read(source)["matrix"]:
+        manifest = manifests[source]
+        candidates = {item["id"]: item for item in manifest.get("candidates", [])}
+        for row in reports[source]["matrix"]:
             family, mode = row["task_id"].rsplit("-", 1)
             for arm, result in row["results"].items():
                 verdict = result["verdict"]
+                if verdict == "missing" and selected[source] is not None and arm not in selected[source]:
+                    continue
                 record_path = result.get("record")
                 usage = result.get("usage", {})
+                pricing = result.get("pricing", {})
                 ranks = result.get("ranks", [])
                 counts = {}
                 status = VERDICTS[verdict]
+                identity = (source.resolve(), row["task_id"], arm, row.get("repeat"))
                 if record_path:
-                    path = (source.parent / record_path).resolve()
+                    path = evidence_path(source, record_path)
                     attempt = path.parent
                     record = attempt / "record.json"
                     evidence = read(record) if record.is_file() else {}
+                    identity = ("path", path)
+                    if evidence.get("execution_id"):
+                        identity = ("execution", evidence["execution_id"])
+                    elif evidence.get("started_at") and evidence.get("finished_at"):
+                        identity = (record_key(evidence), evidence["started_at"], evidence["finished_at"])
                     receipt = attempt / "independent-verification/verdict.json"
                     if receipt.is_file():
                         ranks = read(receipt).get("ranks", [])
@@ -175,6 +206,8 @@ def markdown(sources, recovery, output):
                         # Old Runner totals were cumulative across CLI resume. They are superseded
                         # only by measured native usage for this exact attempt.
                         usage = derived.get("usage", {})
+                        book = (reports[source].get("pricing_snapshot") or {}).get("catalog") or manifest.get("pricing")
+                        pricing = summarize_pricing([validate_usage(usage)], book) if usage else {}
                     if protocols[source]:
                         counts = verification_counts(attempt, shared=False) if arm == "mindspeed-workflow" else {}
                     else:
@@ -186,6 +219,9 @@ def markdown(sources, recovery, output):
                     except ValueError:
                         link = path.as_posix()
                     status = f"[{status}]({quote(link, safe='/:')})"
+                if identity in seen:
+                    continue
+                seen.add(identity)
                 if result.get("origin") == "archived":
                     status += "（归档）"
                 elif protocols[source] and result.get("source") == "import":
@@ -199,24 +235,33 @@ def markdown(sources, recovery, output):
                 cells = [
                     MODELS.get(family, family), MODES[mode],
                     seconds(timing.get("candidate_seconds")), seconds(timing.get("verifier_seconds")),
-                    *usage_cells(usage), fee(result.get("pricing", {})),
+                    *usage_cells(usage), fee(pricing),
                     str(counts["returned"]) if counts.get("returned") is not None else UNKNOWN,
                     str(counts["first_pass"]) if counts.get("first_pass") is not None else UNKNOWN,
                     status,
                 ]
-                group = (arm, label if arm == "mindspeed-workflow" else "")
+                candidate = candidates.get(arm, {})
+                spec = {"candidate": candidate, "protocol": {key: manifest.get(key) for key in (
+                        "environment", "model", "timeout_seconds", "verifier_timeout_seconds", "infra_retries",
+                        "schedule", "cache_policy", "pinned_files", "tasks")}}
+                digest = sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:8]
+                group = (arm, label, digest, candidate.get("artifact_ref"))
                 groups.setdefault(group, []).append((mode, verdict, cells))
                 scheme = f"{ARMS[arm]} {group[1]}".strip()
                 rank = next((item for item in ranks if item["rank"] == 0), {})
                 loss_rows.append((scheme, cells[0], cells[1], rank))
-    for (arm, label), rows in sorted(groups.items(), key=lambda item: list(ARMS).index(item[0][0])):
+    for (arm, label, digest, ref), rows in sorted(groups.items(), key=lambda item: list(ARMS).index(item[0][0])):
         heading = f"{ARMS[arm]} {label}".strip()
         lines.extend([f"## {heading}", ""])
+        if ref:
+            lines.extend([f"候选版本为 `{ref}`，配置摘要为 `{digest}`。", ""])
         totals = []
         for mode, name in MODES.items():
             results = [verdict for row_mode, verdict, _ in rows if row_mode == mode]
             if results:
-                totals.append(f"{name} {results.count('pass')}/{len(results)} 通过")
+                valid = results.count("pass") + results.count("fail")
+                totals.append(f"{name} {results.count('pass')}/{valid} 通过（计划 {len(results)}，"
+                              f"环境故障 {results.count('infra_error')}，待验收 {results.count('pending')}，缺失 {results.count('missing')}）")
         lines.extend(["，".join(totals) + "。", ""])
         lines.append("| " + " | ".join(HEADERS) + " |")
         lines.append("| " + " | ".join(["---", "---", *(["---:"] * 8), "---"]) + " |")

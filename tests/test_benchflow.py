@@ -106,6 +106,8 @@ class BenchFlowBackendTests(unittest.TestCase):
         result = self.run_trial("oracle", native, reward_text="1\n")
         self.assertEqual(result["execution"]["duration_seconds"], 0.5)
         self.assertEqual(result["verifier_execution"]["duration_seconds"], 4.0)
+        self.assertEqual(result["execution"]["status"], "completed")
+        self.assertIsNone(result["execution"]["returncode"])
         self.assertGreaterEqual(result["execution"]["backend_wall_seconds"], 0)
 
     def test_scored_agent_timeout_uses_the_verifier_reward_and_partial_usage(self):
@@ -128,9 +130,11 @@ class BenchFlowBackendTests(unittest.TestCase):
         result = self.run_trial("codex-acp", native, reward_text="0\n", jobs_exit=1)
         self.assertEqual(result["verdict"], "fail")
         self.assertEqual(result["usage"]["coverage"], "partial")
-        self.assertEqual(
-            result["usage"]["by_model"], {"demo-model": {"input_tokens": 129, "output_tokens": 15}}
-        )
+        self.assertEqual(result["usage"]["by_model"]["demo-model"], {
+            "input_tokens": 129, "output_tokens": 15, "cache": {"measured_input_tokens": 129, "read_input_tokens": 25}})
+        self.assertEqual(result["usage"]["observations"][0]["uncached_input_tokens"], 100)
+        self.assertEqual(result["execution"]["status"], "timeout")
+        self.assertEqual(result["execution"]["backend_returncode"], 1)
 
     def test_missing_model_telemetry_stays_unknown(self):
         native = self.native_control("codex-acp", 1.0)

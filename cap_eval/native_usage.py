@@ -7,11 +7,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .metering import AnthropicUsage
+from .relay_protocols import AnthropicUsage
 from .storage import EvalError
 from .usage import (
-    anthropic_sample, cache_ttl, count, decimal_amount, mapping, observation,
-    reported_amount, route_observation, usage_result,
+    anthropic_sample, cache_ttl, count, decimal_amount, mapping, observation, openai_sample,
+    reported_amount, route_observation, usage_result, write_count,
 )
 
 
@@ -82,10 +82,10 @@ def event_metadata(event: dict) -> dict:
     }
 
 
-def camel_sample(model: str, usage: dict, *, cache_read: str, cache_write: str, **meta) -> dict:
+def camel_sample(model: str, usage: dict, *, cache_read: str, cache_write: str, settings=None, **meta) -> dict:
     return observation(
         model, input_value=usage.get("inputTokens"), output=usage.get("outputTokens"),
-        cache_read=usage.get(cache_read), cache_write=usage.get(cache_write),
+        cache_read=usage.get(cache_read), cache_write=write_count(model, usage.get(cache_write), settings),
         reasoning=usage.get("reasoningTokens"), inclusive=False, raw_usage=usage, **meta,
     )
 
@@ -94,10 +94,12 @@ def last_usage(events: list[dict], kind: str) -> dict:
     return next((event for event in reversed(events) if event.get("type") == kind), {})
 
 
-def codex_sample(model: str, usage: dict, **metadata) -> dict:
+def codex_sample(model: str, usage: dict, settings: dict, **metadata) -> dict:
     return observation(
         model, input_value=usage.get("input_tokens"), output=usage.get("output_tokens"),
-        cache_read=usage.get("cached_input_tokens", 0), cache_write=usage.get("cache_write_input_tokens", 0),
+        # Codex includes cache reads and writes in its input total. Older logs omit counters.
+        cache_read=usage.get("cached_input_tokens"),
+        cache_write=write_count(model, usage.get("cache_write_input_tokens"), settings),
         reasoning=usage.get("reasoning_output_tokens"), inclusive=True, raw_usage=usage, **metadata,
     )
 
@@ -135,7 +137,7 @@ def codex_rollout(events: list[dict], settings: dict) -> Measurement:
             continue
         complete = False
         rows[identifier] = codex_sample(
-            model_id(payload.get("model"), {"model": model}), usage, scope="request",
+            model_id(payload.get("model"), {"model": model}), usage, settings, scope="request",
             request_id=identifier, timestamp=stamp, service_tier=payload.get("service_tier") or tier,
         )
     return Measurement(list(rows.values()), complete and not missing_ids)
@@ -150,7 +152,7 @@ def codex(events: list[dict], settings: dict) -> Measurement:
     if result is None:
         return Measurement()
     usage = result["usage"]
-    row = codex_sample(model_id(result.get("model"), settings), usage, scope="session", **event_metadata(result))
+    row = codex_sample(model_id(result.get("model"), settings), usage, settings, scope="session", **event_metadata(result))
     return Measurement([row], result is terminal[-1])
 
 
@@ -158,7 +160,7 @@ def model_usage(result: dict, settings: dict) -> list[dict]:
     return [
         camel_sample(
             model_id(model, settings), counts, cache_read="cacheReadInputTokens",
-            cache_write="cacheCreationInputTokens", scope="session",
+            cache_write="cacheCreationInputTokens", settings=settings, scope="session",
         )
         for model, counts in mapping(result.get("modelUsage") or result.get("model_usage")).items()
         if isinstance(counts, dict)
@@ -174,7 +176,7 @@ def claude(events: list[dict], settings: dict) -> Measurement:
         return Measurement(rows, terminal, amounts)
     if terminal and (usage := mapping(result.get("usage"))):
         return Measurement(
-            [anthropic_sample(model_id(result.get("model"), settings), usage, scope="session")],
+            [anthropic_sample(model_id(result.get("model"), settings), usage, settings=settings, scope="session")],
             False, amounts,
         )
     # The JSONL assistant entry can repeat per content block and has stream-start output counts.
@@ -187,7 +189,7 @@ def claude(events: list[dict], settings: dict) -> Measurement:
             continue
         key = (event.get("requestId") or event.get("request_id"), identifier)
         messages[key] = anthropic_sample(
-            model_id(message.get("model"), settings), usage, output_known=False, scope="request",
+            model_id(message.get("model"), settings), usage, settings=settings, output_known=False, scope="request",
             **{**event_metadata(event), "request_id": key[0] or identifier},
         )
     return Measurement(list(messages.values()), False, amounts if terminal else [])
@@ -209,50 +211,14 @@ def api_payloads(events: list[dict]) -> tuple[list[dict], bool]:
     return list(measured.values()), seen <= measured.keys()
 
 
-def has_no_write_charge(model: str, provider: str | None) -> bool:
-    return provider in {"deepseek", "deepseek-usd", "zhipu", "zai"} or (
-        provider in {"kimi", "kimi-usd"} and model.startswith(("kimi-k2", "moonshot-v1"))
-    )
-
-
-def openai_sample(payload: dict, settings: dict) -> dict:
-    usage = payload["usage"]
-    model = model_id(payload.get("model"), settings)
-    details = mapping(usage.get("prompt_tokens_details") or usage.get("input_tokens_details"))
-    outputs = mapping(usage.get("completion_tokens_details") or usage.get("output_tokens_details"))
-    total = count(usage.get("prompt_tokens", usage.get("input_tokens")))
-    read = usage.get("prompt_cache_hit_tokens", details.get("cached_tokens"))
-    write = details.get("cache_write_tokens")
-    split = cache_ttl(mapping(details.get("cache_write_tokens_details")), {
-        "30m": "ttl_30m_tokens", "12h": "ttl_12h_tokens",
-    })
-    headers = {key.lower(): value for key, value in mapping(payload.get("headers")).items()}
-    kimi_split = {}
-    for ttl in ("5m", "1h"):
-        value = str(headers.get(f"msh-usage-cache-write-tokens-{ttl}", ""))
-        if value.isascii() and value.isdigit():
-            kimi_split[ttl] = int(value)
-    if kimi_split:
-        split = kimi_split
-        if write is None and len(split) == 2:
-            write = sum(split.values())
-    if write is None and has_no_write_charge(model, settings.get("provider")):
-        write = 0
-    if (total is not None and count(read) is not None and count(usage.get("prompt_cache_miss_tokens")) is not None
-            and total != read + usage["prompt_cache_miss_tokens"]):
-        raise EvalError(f"Inconsistent cache hit and miss counts for {model}")
-    return observation(
-        model, input_value=total, output=usage.get("completion_tokens", usage.get("output_tokens")),
-        cache_read=read, cache_write=write, reasoning=outputs.get("reasoning_tokens"),
-        inclusive=True, raw_usage=usage, scope="request", cache_write_by_ttl=split,
-        **event_metadata(payload),
-    )
-
-
 def openai_api(events: list[dict], settings: dict) -> Measurement:
     payloads, all_responses = api_payloads(events)
     complete = all_responses and all(payload.get("status") not in {"incomplete", "failed", "cancelled"} for payload in payloads)
-    return Measurement([openai_sample(payload, settings) for payload in payloads], complete)
+    return Measurement([
+        openai_sample(model_id(payload.get("model"), settings), payload["usage"], settings=settings,
+                      headers=mapping(payload.get("headers")), **event_metadata(payload))
+        for payload in payloads
+    ], complete)
 
 
 def anthropic_api(events: list[dict], settings: dict) -> Measurement:
@@ -265,7 +231,7 @@ def anthropic_api(events: list[dict], settings: dict) -> Measurement:
                 messages[-1][0].take_event(event)
         rows = [
             anthropic_sample(
-                model_id(message.model, settings), message.raw_usage, scope="request",
+                model_id(message.model, settings), message.raw_usage, settings=settings, scope="request",
                 output_known=message.final_output, **{**meta, "request_id": message.message_id},
             )
             for message, meta in messages
@@ -273,7 +239,7 @@ def anthropic_api(events: list[dict], settings: dict) -> Measurement:
         return Measurement(rows, all(message.complete for message, _ in messages))
     payloads, all_responses = api_payloads(events)
     return Measurement([
-        anthropic_sample(model_id(payload.get("model"), settings), payload["usage"],
+        anthropic_sample(model_id(payload.get("model"), settings), payload["usage"], settings=settings,
                          scope="request", **event_metadata(payload))
         for payload in payloads
     ], all_responses and all(payload.get("stop_reason") is not None for payload in payloads))
@@ -283,7 +249,7 @@ def grok(events: list[dict], settings: dict) -> Measurement:
     result = next((event for event in reversed(events) if event.get("type") in {"end", "result"}), events[-1] if events else {})
     rows = model_usage(result, settings)
     if not rows and (usage := mapping(result.get("usage"))):
-        rows = [anthropic_sample(model_id(result.get("model"), settings), usage, scope="session")]
+        rows = [anthropic_sample(model_id(result.get("model"), settings), usage, settings=settings, scope="session")]
     amount = result.get("total_cost_usd_ticks")
     amounts = (
         reported_amount(amount, "provider_reported", "USD", "grok-build", divisor=10**10)
@@ -439,11 +405,17 @@ def read_native_usage(path: Path, settings: dict, *, partial: bool = False) -> d
     format_name = settings["format"]
     events, truncated = read_events(path)
     try:
-        measurement = READERS[format_name](events, settings)
+        # Preserve whether a name came from the response or only from the requested configuration.
+        measurement = READERS[format_name](events, {**settings, "model": "unknown-model"})
     except (KeyError, OverflowError, TypeError, ValueError) as exc:
         raise EvalError(f"Invalid {format_name} usage fields in {path.name}") from exc
     # The process may stop after emitting usage. A session summary and its request events never get added together.
-    observations = [route_observation(sample, settings) for sample in measurement.observations]
+    observations = []
+    for sample in measurement.observations:
+        if sample["model"] == "unknown-model":
+            requested = settings.get("model")
+            sample = {**sample, "model": requested or "unknown-model", "model_source": "request" if requested else "unreported"}
+        observations.append(route_observation(sample, settings))
     return usage_result(
         format_name, observations, complete=measurement.complete and not partial and not truncated,
         amounts=measurement.amounts, reason="The native source did not establish complete usage coverage",

@@ -51,8 +51,51 @@ def test_bundled_luna_catalog_distinguishes_partial_billing_and_service_tier(tmp
     assert main(["usage", "codex", str(source), "--model", "gpt-6-luna", "--billing", "subscription",
                  "--prices", "litellm", "-o", str(output)]) == 0
     price = read_json(output)["pricing"]
-    assert price["estimated"]["total"] == {"USD": "0.000069"}
+    assert price["estimated"]["total"] is None
+    assert price["estimated"]["gaps"] == {"unconfirmed_model": 1}
+    assert read_json(output)["observations"][0]["model_source"] == "request"
+    assert read_json(output)["observations"][0]["cache_write_input_tokens"] is None
     assert price["billing_modes"] == ["subscription"] and price["reported"] == []
+    write_events(source, {"type": "turn.completed", "model": "gpt-6-luna", "usage": {"input_tokens": 1000, "cached_input_tokens": 900,
+                                                               "cache_write_input_tokens": 0, "output_tokens": 100}})
+    assert main(["usage", "codex", str(source), "--model", "gpt-6-luna", "--billing", "subscription",
+                 "--prices", "litellm", "-o", str(output)]) == 0
+    assert read_json(output)["pricing"]["estimated"]["total"] == {"USD": "0.000069"}
+
+
+@pytest.mark.parametrize(("provider", "model", "expected_write"), [
+    ("openai", "gpt-6.2-sol", None), ("openai", "gpt-5.5", 0),
+    ("kimi", "kimi-k3", None), ("deepseek", "deepseek-v4-flash", 0),
+    ("private", "gpt-5.5", None),
+])
+def test_codex_missing_cache_counters_require_independent_evidence(tmp_path, provider, model, expected_write):
+    from cap_eval.native_usage import read_native_usage
+
+    source = tmp_path / "codex.jsonl"
+    write_events(source, {"type": "turn.completed", "model": model, "usage": {"input_tokens": 50, "output_tokens": 3}})
+    sample = read_native_usage(source, {"format": "codex", "model": model, "provider": provider})["observations"][0]
+    assert sample["cache_read_input_tokens"] is None and sample["uncached_input_tokens"] is None
+    assert sample["input_tokens"] == 50 and sample["cache_write_input_tokens"] == expected_write
+
+
+@pytest.mark.parametrize("format_name", ["anthropic-api", "claude-code"])
+def test_anthropic_compatible_native_infers_only_a_known_write_channel(tmp_path, format_name):
+    from cap_eval.native_usage import read_native_usage
+
+    path = tmp_path / "claude.json"
+    if format_name == "anthropic-api":
+        value = {"id": "x", "model": "alias", "stop_reason": "end_turn",
+                 "usage": {"input_tokens": 4, "cache_read_input_tokens": 6, "output_tokens": 2}}
+    else:
+        value = {"type": "result", "subtype": "success", "modelUsage": {
+            "alias": {"inputTokens": 4, "cacheReadInputTokens": 6, "outputTokens": 2}}}
+    write_json(path, value)
+    settings = {"format": format_name, "model_aliases": {"alias": "deepseek-v4-flash"}}
+    known = read_native_usage(path, {**settings, "provider": "deepseek"})
+    unknown = read_native_usage(path, {**settings, "provider": "private"})
+    assert known["coverage"] == "complete" and known["observations"][0]["input_tokens"] == 10
+    assert known["observations"][0]["cache_write_input_tokens"] == 0
+    assert unknown["coverage"] == "partial" and unknown["observations"][0]["cache_write_input_tokens"] is None
 
 
 def claude_result(model="claude-sonnet-4-6"):

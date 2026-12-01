@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -23,6 +24,8 @@ CANN_ROOT = Path("/usr/local/Ascend")
 CANN_INSTALL_INFO = Path("/etc/ascend_install.info")
 CANN_ENV = ". /usr/local/Ascend/ascend-toolkit/set_env.sh && exec \"$@\""
 FORWARDED_ENV = ("HCCL_CONNECT_TIMEOUT", "CAP_EVAL_MODEL")
+OBSERVER_FILES = ("observe.py", "observer_support.py", "reduce_checkpoint.py", "weights.py", "preflight.py")
+DISABLE_SEARCH = 'web_search="disabled"'
 
 
 def npu_devices(devices):
@@ -48,7 +51,7 @@ def docker_command(spec, executable, args, *, use_npu, train_pythonpath=False, r
                    mounts=(), extra_env=None, model_access=False):
     group = spec["groups"][0] if use_npu else spec["gid"]
     argv = [
-        spec["docker"], "run", "--pull=never", "--rm", "--init", "--interactive", "--network", "none", "--read-only",
+        spec["docker"], "run", *spec.get("pull_args", ["--pull=never"]), "--rm", "--interactive", "--network", "none", "--read-only",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
         "--tmpfs", "/tmp:exec,mode=1777", "--shm-size", "1g",
         "--user", f"{spec['uid']}:{group}", "--workdir", spec.get("cwd", os.getcwd()), "--label", spec["label"],
@@ -115,6 +118,8 @@ def sandbox_command(spec, args, *, name=None):
             arguments.remove("--ephemeral")
     needs_model = arguments[:1] == ["exec"]
     if needs_model:
+        # Set the actual Codex command-line override, including exec resume and reviewers.
+        arguments[1:1] = ["-c", DISABLE_SEARCH]
         mounts.append((spec["auth"], Path(spec["home"]) / ".codex/auth.json", True))
     return docker_command(spec, spec["codex"], arguments, use_npu=train, mounts=mounts,
                           train_pythonpath=train, review=review, name=name, model_access=needs_model)
@@ -145,13 +150,9 @@ def candidate_runtime(wrapper, attempt, workflow):
             trace = attempt / "codex-trace"
             trace.mkdir(exist_ok=True)
 
-            def wrap(command, cwd, *, installing=False):
+            def wrap(command, cwd):
                 override = {**spec, "cwd": str(cwd)}
                 mounts = [(tools, TOOL_DIR, True), (trace, trace, False)]
-                if installing:
-                    source = spec["workflow_source"]
-                    override["readonly"] = [(src, dst) for src, dst in spec["readonly"] if dst != source]
-                    mounts.append((source, source, False))
                 return docker_command(
                     override, command[0], command[1:], use_npu=False, name="capeval-fsdp-" + uuid4().hex,
                     mounts=mounts, extra_env={"PATH": TOOL_DIR + ":/usr/local/bin:/usr/bin:/bin",
@@ -180,6 +181,29 @@ def device_groups(nodes):
     return list(dict.fromkeys(Path(node).stat().st_gid for node in nodes))
 
 
+def codex_binary(command):
+    executable = Path(command).resolve(strict=True)
+    if executable.suffix != ".js":
+        return executable
+    # npm's JavaScript launcher delegates to a platform package. Mount and run that binary directly.
+    arch = {"aarch64": "aarch64", "arm64": "aarch64", "x86_64": "x86_64"}[platform.machine().lower()]
+    package = executable.parent.parent
+    native = "codex-linux-" + ("arm64" if arch == "aarch64" else "x64")
+    for root in (package, package / "node_modules/@openai" / native, package.parent / native):
+        for folder in ("bin", "codex"):
+            binary = root / f"vendor/{arch}-unknown-linux-musl/{folder}/codex"
+            if binary.is_file():
+                return binary.resolve(strict=True)
+    raise OSError("Cannot locate the installed Codex native Linux binary")
+
+
+def codex_runtime(binary):
+    bundle = binary.parent.parent
+    if binary.parent.name in {"codex", "bin"} and bundle.parent.name == "vendor":
+        return bundle
+    return binary
+
+
 def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_paths, physical_devices):
     docker = shutil.which("docker")
     codex = shutil.which("codex")
@@ -188,7 +212,7 @@ def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_pa
     if not Path(auth).is_file():
         raise OSError("A Codex authentication file is required on the A2 host")
 
-    executable = Path(codex).resolve(strict=True)
+    executable = codex_binary(codex)
     python = Path(task["python"])
     home = attempt / "home"
     work = attempt / "candidate"
@@ -196,8 +220,8 @@ def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_pa
     wrapper_dir.mkdir()
     private = tuple(Path(path).resolve() for path in private_paths)
     readonly = {
-        executable.parent, task_path, CANN_ROOT, CANN_INSTALL_INFO,
-        *python_prefixes(python),
+        codex_runtime(executable), task_path, CANN_ROOT, CANN_INSTALL_INFO,
+        *python_prefixes(python), python.resolve(strict=True),
         Path(task["weights"]), Path(task["data"]).parent, Path(task["turbo"]),
     }
     readonly.update(path for path in (Path("/etc/passwd"), Path("/etc/group")) if path.is_absolute())
@@ -207,6 +231,8 @@ def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_pa
         readonly.add(workflow_source)
         runner_python = Path(sys.executable)
         readonly.update(python_prefixes(runner_python))
+    if (home / ".agents/skills").is_dir():
+        readonly.add(home / ".agents/skills")
     mounts = []
     for path in sorted(readonly):
         if not path.is_absolute():
@@ -220,9 +246,12 @@ def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_pa
 
     nodes = npu_devices(physical_devices)
     image = image_id(docker)
+    # Docker 18 accepts the local image ID returned by inspect but lacks the pull option.
+    help_text = subprocess.check_output([docker, "run", "--help"], encoding="utf-8", timeout=15)
+    pull = ["--pull=never"] if "--pull " in help_text else []
     config = wrapper_dir / "mounts.json"
     config.write_text(json.dumps({
-        "docker": docker, "image": image, "readonly": mounts, "device_nodes": nodes, "groups": device_groups(nodes),
+        "docker": docker, "image": image, "pull_args": pull, "readonly": mounts, "device_nodes": nodes, "groups": device_groups(nodes),
         "auth": str(auth), "review_homes": str(attempt / "review-homes"),
         "workflow_source": str(workflow_source) if workflow_source else None,
         "home": str(home), "work": str(work), "codex": str(executable),
@@ -233,7 +262,8 @@ def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_pa
     (attempt / "sandbox-runtime.json").write_text(json.dumps({
         "engine": "docker", "image": image, "physical_devices": physical_devices, "logical_devices": task["devices"],
         "network": "codex-connect-allowlist", "model_hosts": list(sandbox_network.CODEX_HOSTS),
-        "verifier": "separate-container",
+        "verifier": "separate-container", "web_search": "disabled",
+        "hccl_connect_timeout": os.environ.get("HCCL_CONNECT_TIMEOUT", "120"),
     }), encoding="utf-8")
     names = ("codex", "git", "train") if workflow_source is not None else ("codex", "git")
     for name in names:
@@ -244,29 +274,34 @@ def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_pa
     return wrapper_dir
 
 
-def verifier_command(command, task_path, attempt, out):
-    task = json.loads(task_path.read_text(encoding="utf-8"))
+def verifier_command(task, repo, attempt, script, arguments, *, controls=(), ranks=None):
+    """Both preflight and final torchrun use the same image, training Python and observer files."""
     image = json.loads((attempt / "sandbox-runtime.json").read_text(encoding="utf-8"))["image"]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise OSError("No immutable verifier image in the runtime receipt")
     docker = shutil.which("docker")
     if not docker:
         raise OSError("The FSDP verifier requires Docker")
-    repo = attempt / "independent-training"
     here = Path(__file__).resolve().parent
     nodes = npu_devices(task["devices"])
     groups = device_groups(nodes)
     name = "capeval-fsdp-verify-" + uuid4().hex
-    argv = [docker, "run", "--pull=never", "--rm", "--init", "--name", name, "--network", "none",
+    mounts_file = attempt / "sandbox-bin/mounts.json"
+    pull = ["--pull=never"]
+    if mounts_file.is_file():
+        pull = json.loads(mounts_file.read_text(encoding="utf-8")).get("pull_args", pull)
+    argv = [docker, "run", *pull, "--rm", "--name", name, "--network", "none",
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
             "--tmpfs", "/tmp:exec,mode=1777", "--shm-size", "1g", "--workdir", str(repo),
             "--user", f"{os.geteuid()}:{groups[0]}", "--env", "HOME=/tmp", "--env", "HF_HOME=/tmp/hf",
-            "--env", "CAP_EVAL_NPU_RENUMBERED=1", "--env", "PYTHONDONTWRITEBYTECODE=1"]
-    readonly = {repo, task_path, Path(task["weights"]), Path(task["data"]).parent, Path(task["probe"]).parent,
-                Path(task["turbo"]), CANN_ROOT, CANN_INSTALL_INFO, here / "verify.py", here / "observe.py",
-                here / "weights.py"}
-    for executable in (Path(sys.executable), Path(task["python"])):
-        readonly.update(python_prefixes(executable))
+            "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "HF_HUB_OFFLINE=1", "--env", "HF_DATASETS_OFFLINE=1",
+            "--env", "ASCEND_PROCESS_LOG_PATH=/tmp", "--env", f"HCCL_CONNECT_TIMEOUT={os.environ.get('HCCL_CONNECT_TIMEOUT', '120')}",
+            "--env", "ASCEND_RT_VISIBLE_DEVICES=" + ",".join(str(i) for i in range(task["ranks"])),
+            "--env", "PYTHONPATH=" + os.pathsep.join((str(repo), task["turbo"]))]
+    python = Path(task["python"])
+    readonly = {repo, Path(task["weights"]), Path(task["data"]).parent, Path(task["probe"]).parent, Path(task["turbo"]),
+                CANN_ROOT, CANN_INSTALL_INFO, *(here / name for name in OBSERVER_FILES), *controls,
+                *python_prefixes(python), python.resolve(strict=True)}
     for path in sorted(readonly):
         # No broad staging/runtime directory may also expose peer trials or the orchestration state.
         if path != repo and attempt.is_relative_to(path.resolve(strict=True)):
@@ -276,8 +311,14 @@ def verifier_command(command, task_path, attempt, out):
         argv.extend(("--device", node))
     for group in groups[1:]:
         argv.extend(("--group-add", str(group)))
-    argv.extend(bind(out, out))
-    argv += ["--entrypoint", "/bin/bash", image, "-c", CANN_ENV, "verify", *command]
+    if ranks is not None:
+        argv.extend(bind(ranks, ranks))
+        for key, value in {"DIR": str(ranks), "WEIGHTS": task["weights"], "TRAIN_DATA": task["data"],
+                           "PROBE_DATA": task["probe"]}.items():
+            argv.extend(("--env", f"FSDP_OBSERVE_{key}={value}"))
+    argv += ["--entrypoint", "/bin/bash", image, "-c", CANN_ENV, "verify", str(python),
+             "-m", "torch.distributed.run", "--standalone", "--nnodes=1", f"--nproc-per-node={task['ranks']}",
+             str(here / script), *arguments]
     return docker, name, argv
 
 
@@ -296,19 +337,20 @@ def cleanup_containers(wrapper_dir):
             removed.check_returncode()
 
 
-def run_container(command, docker, name):
+def run_container(command, docker, name, *, log=None, timeout=None):
     def stop(signum, _frame):
         raise SystemExit(128 + signum)
 
-    for signum in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(signum, stop)
-    process = subprocess.Popen(command)
+    handlers = {signum: signal.signal(signum, stop) for signum in (signal.SIGTERM, signal.SIGINT)}
+    process = None
     try:
-        result = process.wait()
-        # Docker reserves 125 for daemon and container startup failures.
-        return 70 if result == 125 else result
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT if log is not None else None)
+        result = process.wait(timeout=timeout)
+        return 70 if result in {125, 126, 127} else result
     finally:
-        if process.poll() is None:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+        if process is not None and process.poll() is None:
             try:
                 subprocess.run([docker, "rm", "-f", name], timeout=10, check=False,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

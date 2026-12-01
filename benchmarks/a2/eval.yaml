@@ -3,17 +3,23 @@ model: deepseek-v4-flash[1m]
 pricing: litellm
 usage: {billing: gateway}
 timeout_seconds: 1800
-verifier_timeout_seconds: 300
+adapter: a2
+adapter_overhead_seconds: 300
+verifier_timeout_seconds: 420
 repeats: 1
 infra_retries: 0
+pass_env: [CAP_EVAL_A2_TARGET, CAP_EVAL_A2_ROOT, CAP_EVAL_A2_DEVICE, CAP_EVAL_A2_SSH_PORT, CAP_EVAL_A2_RELAY_PORT, CAP_EVAL_A2_IMAGE, CAP_EVAL_A2_CODEX_AUTH, SSH_AUTH_SOCK, ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN]
 pinned_files:
   - verify.py
+  - submission_worker.py
   - workflow.sh
   - ../../scripts/a2-host.sh
   - ../../scripts/a2_container.py
+  - ../../scripts/a2_runtime.py
   - ../../cap_eval/__init__.py
   - ../../cap_eval/sandbox_network.py
   - ../../cap_eval/metering.py
+  - ../../cap_eval/relay_protocols.py
   - ../../cap_eval/usage.py
 environment:
   device: Ascend 910B3

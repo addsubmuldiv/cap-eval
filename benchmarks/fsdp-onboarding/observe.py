@@ -7,8 +7,15 @@ from pathlib import Path
 import sys
 
 import torch
+from torch.distributed.fsdp import FSDPModule
+from transformers import AutoTokenizer
 
-from verify import check_sft_labels, json_read, json_write, sft_text
+from reduce_checkpoint import decoder_config
+from observer_support import check_sft_labels, json_read, json_write, sft_text
+from fsdp_training.checkpoint.hf_checkpointer import HuggingFaceCheckpointer
+from fsdp_training.data import build_mm_dataset
+from fsdp_training.data.dataloader.dataloader import prepare_base_dataloader
+from fsdp_training.train.trainer import Arguments, ConfigManager, Trainer
 
 
 def number(value):
@@ -98,14 +105,6 @@ def announce_stage(stage):
 
 def main():
     announce_stage("initialization")
-    from torch.distributed.fsdp import FSDPModule
-    from transformers import AutoTokenizer
-
-    from reduce_checkpoint import decoder_config
-    from fsdp_training.checkpoint.hf_checkpointer import HuggingFaceCheckpointer
-    from fsdp_training.data import build_mm_dataset
-    from fsdp_training.data.dataloader.dataloader import prepare_base_dataloader
-    from fsdp_training.train.trainer import Arguments, ConfigManager, Trainer
 
     official = Path(os.environ["FSDP_OBSERVE_WEIGHTS"]).resolve(strict=True)
     tokenizer = AutoTokenizer.from_pretrained(str(official), local_files_only=True)

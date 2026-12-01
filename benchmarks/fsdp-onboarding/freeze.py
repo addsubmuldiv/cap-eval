@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -10,44 +11,55 @@ import shutil
 import yaml
 
 
-WORKFLOW_INPUTS = ("catalog", "core", "plugins", "skills", "knowledge", "tools",
-                   "benchmark/veomni/schemas", "benchmark/veomni/quick_migration", "benchmark/agents/ops",
-                   "docs/migration/v0_7-layout.json", "docs/repo-instructions.template.md", "install.sh",
-                   "README.md", "LICENSE", "CLAUDE.md", "AGENTS.md")
-GENERATED = {".git", "__pycache__", ".pytest_cache", "node_modules", ".runtime", ".skills-install-backup"}
+PLUGIN = Path("plugins/model-migration")
+SKILL = Path("skills/model-migration/llm-mm/fsdp-training-onboarding")
+MARKETPLACE = Path(".agents/plugins/marketplace.json")
+RUNNER_MODULES = (
+    "runner/cli", "runner/supervisor", "runner/backends/base", "runner/backends/claude_cli",
+    "runner/backends/codex_cli", "runner/backends/dsh_cli", "workflow/campaign", "workflow/gates",
+    "workflow/ledger", "workflow/paths", "workflow/recovery", "workflow/state_machine", "workflow/yamlite",
+)
+PLUGIN_FILES = (
+    ".codex-plugin/plugin.json", "workflows/fsdp-training-onboarding.yaml", "agents/fsdp-training-developer/AGENT.md",
+    "gates/fsdp_training_onboarding.py", "gates/fsdp_training_development.py", "gates/fsdp_training_development_observe.py",
+)
 
 
 def workflow_digest(source, destination=None):
-    """Fingerprint the same runtime files that the trial stages, including local edits."""
-    for required in ("tools/install-unit.py", "core/runner/cli.py",
-                     "plugins/model-migration/workflows/fsdp-training-onboarding.yaml"):
-        if not (source / required).is_file():
-            raise OSError(f"Missing workflow artifact: {required}")
+    """Stage only this workflow's runner, gate, developer and installed skill."""
+    source = source.resolve(strict=True)
     checksum = hashlib.sha256()
-    for name in WORKFLOW_INPUTS:
-        root = source / name
-        if not root.exists() or root.is_symlink():
-            continue
-        files = [root] if root.is_file() else []
-        if root.is_dir():
-            for directory, dirs, names in os.walk(root):
-                dirs[:] = sorted(d for d in dirs if d not in GENERATED and not d.startswith(".env")
-                                 and not (Path(directory) / d).is_symlink())
-                files.extend(Path(directory) / n for n in sorted(names) if not n.startswith(".env"))
-        for path in files:
-            # The installer regenerates plugin links inside the staged copy.
-            if path.is_symlink() or not path.is_file() or path.suffix == ".pyc":
-                continue
-            relative = path.relative_to(source)
-            contents = path.read_bytes()
-            checksum.update(relative.as_posix().encode("utf-8") + b"\0")
-            checksum.update(bytes([bool(path.stat().st_mode & 0o111)]))
-            checksum.update(hashlib.sha256(contents).digest())
-            if destination is not None:
-                target = destination / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(contents)
-                shutil.copymode(path, target)
+    files = {Path(f"core/{module}.py"): Path(f"core/{module}.py") for module in RUNNER_MODULES}
+    files.update((PLUGIN / name, PLUGIN / name) for name in PLUGIN_FILES)
+    for name in ("SKILL.md", "references/development.md", "references/review.md", "references/loop-review.md"):
+        if name == "references/loop-review.md" and not (source / SKILL / name).exists():
+            continue  # Earlier workflow versions had a single reviewer.
+        files[PLUGIN / "skills/fsdp-training-onboarding" / name] = SKILL / name
+    for parent in ("core", "core/runner", "core/runner/backends", "core/workflow"):
+        init = Path(parent) / "__init__.py"
+        if (source / init).is_file():
+            files[init] = init
+    files[MARKETPLACE] = MARKETPLACE
+    for target_name, source_name in sorted(files.items()):
+        path = source / source_name
+        if not path.is_file() or path.resolve() != path:
+            raise OSError(f"Missing or indirect workflow dependency: {source_name}")
+        contents = path.read_bytes()
+        if target_name == MARKETPLACE:
+            market = json.loads(contents)
+            entries = [entry for entry in market["plugins"] if entry["name"] == "model-migration"]
+            if market["name"] != "MindSpeed-Agent" or len(entries) != 1:
+                raise ValueError("The FSDP workflow requires the MindSpeed-Agent model-migration plugin")
+            market["plugins"] = [{**entries[0], "source": {"source": "local", "path": "./" + PLUGIN.as_posix()}}]
+            contents = json.dumps(market, sort_keys=True).encode()
+        checksum.update(target_name.as_posix().encode() + b"\0")
+        checksum.update(bytes([bool(path.stat().st_mode & 0o111)]))
+        checksum.update(hashlib.sha256(contents).digest())
+        if destination is not None:
+            target = destination / target_name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(contents)
+            shutil.copymode(path, target)
     return checksum.hexdigest()
 
 
@@ -76,16 +88,19 @@ def main():
             parser.error("Freeze MoE tasks separately with their calibrated time budget")
         suite["timeout_seconds"] = args.moe_timeout
     suite["repeats"] = args.repeats
-    if args.candidate_image:
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.candidate_image):
-            parser.error("Candidate runtime image must be an immutable Docker image ID")
-        suite["environment"]["candidate_runtime_image"] = args.candidate_image
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.candidate_image or ""):
+        parser.error("Supply the immutable Docker image ID in --candidate-image or FSDP_CANDIDATE_DOCKER_IMAGE")
+    suite["environment"]["candidate_runtime_image"] = args.candidate_image
     version = workflow_digest(args.workflow_source.resolve(strict=True))
     for item in suite["candidates"]:
         if item["id"] == "mindspeed-workflow":
             item["artifact_ref"] = f"MindSpeed-Agent:sha256:{version}"
     for task in suite["tasks"]:
         case = (args.assets / "cases" / f"{task['id']}.json").resolve(strict=True)
+        devices = json.loads(case.read_text(encoding="utf-8"))["devices"]
+        if not devices or any(type(index) is not int or index < 0 for index in devices) or len(set(devices)) != len(devices):
+            parser.error(f"Invalid physical NPU allocation in {case}")
+        task["resources"] = [f"npu-{index}" for index in devices]
         task["pinned_files"] = [Path(os.path.relpath(case, here)).as_posix()]
     path = here / args.output_name
     path.write_text(yaml.safe_dump(suite, sort_keys=False, allow_unicode=True), encoding="utf-8")

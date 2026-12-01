@@ -1,11 +1,14 @@
 schema_version: 1
+adapter: fsdp-onboarding
+adapter_overhead_seconds: 1800
 model: gpt-6-luna
 pricing: litellm
 usage: {provider: openai, billing: subscription}
 timeout_seconds: 3600
-verifier_timeout_seconds: 1200
+verifier_timeout_seconds: 3000
 repeats: 1
 infra_retries: 0
+pass_env: [FSDP_EVAL_ROOT, FSDP_MINDSPEED_SOURCE, FSDP_CODEX_AUTH, FSDP_CANDIDATE_DOCKER_IMAGE, CAP_EVAL_HTTPS_PROXY, HCCL_CONNECT_TIMEOUT]
 environment:
   device: Ascend 910B3
   training_source: Ascend/FSDPTraining@4215798dea9e01a45d5ff9b4d0e077a300cd063a
@@ -20,6 +23,8 @@ pinned_files:
   - inputs.py
   - verify.py
   - observe.py
+  - observer_support.py
+  - preflight.py
   - prepare_cases.py
   - freeze.py
   - weights.py
@@ -29,6 +34,7 @@ candidates:
     kind: skill
     harness: codex
     trigger_mode: explicit
+    prompt_suffix: '使用 $fsdp-training-model-integration 完成本题。'
     artifact_ref: Ascend/FSDPTraining@09a55c6091bb5ffea14c6de66a713b971c8f927f
     entry: ['{python}', '{root}/run_trial.py', candidate, skill]
     usage: {format: codex, billing: subscription}

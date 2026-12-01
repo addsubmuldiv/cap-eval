@@ -5,7 +5,7 @@ import re
 import sys
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import yaml
 
@@ -23,6 +23,7 @@ class Plan:
     config_dir: Path
     manifest: dict
     sources: dict[Path, tuple[Path, str]]
+    schedule_defaulted: bool = False
 
 
 class ConfigLoader(yaml.SafeLoader):
@@ -153,6 +154,42 @@ def task_documents(config: dict, config_dir: Path) -> tuple[dict, Path]:
     return suite, suite_path.parent
 
 
+def checked_verifier_entry(argv: list[str] | None) -> list[str] | None:
+    """A grader may read submissions as data. Its entry point must survive candidate writes."""
+    if not argv:
+        return argv
+    program, *args = argv
+
+    def workspace_path(value):
+        return value in ("/workspace", "{workspace}") or value.startswith(("/workspace/", "{workspace}/"))
+    if workspace_path(program) or ("/" in program and not program.startswith(("/", "{root}/", "{config_dir}/"))):
+        raise EvalError("The Docker verifier executable must come from its image or a private pinned file")
+    name = PurePosixPath(program).name.lower()
+    if name == "env":
+        for index, word in enumerate(args):
+            if word.startswith("-") or "=" in word or index and args[index - 1] in ("-u", "--unset"):
+                continue
+            return [program, *args[:index], *checked_verifier_entry(args[index:])]
+        return argv
+    python = name == "{python}" or re.fullmatch(r"python[0-9.]*", name)
+    if not python and name not in ("sh", "bash", "dash", "node", "nodejs", "perl", "ruby"):
+        return argv
+    options = iter(args)
+    for word in options:
+        if word in ("-W", "-X", "--require"):
+            next(options, None)
+        elif python and (word.startswith("-m") or word.startswith("-c")):
+            # Image modules and inline checks must not import from the submitted workspace.
+            return argv if "-I" in args[:args.index(word)] else [program, "-I", *args]
+        elif word in ("-c", "-e", "--eval", "-m") or (name in ("sh", "bash", "dash") and word.startswith("-") and "c" in word):
+            return argv
+        elif word != "--" and not word.startswith("-"):
+            if workspace_path(word) or not (word.startswith(("/", "{root}/", "{config_dir}/")) or Path(word).is_absolute()):
+                raise EvalError("The Docker verifier script must come from its image or a private pinned file outside the workspace")
+            return argv
+    return argv
+
+
 def load_tasks(config: dict, config_dir: Path, sources: dict) -> list[dict]:
     suite, base = task_documents(config, config_dir)
     shared_verifier = suite.get("verifier", config.get("verifier"))
@@ -172,6 +209,39 @@ def load_tasks(config: dict, config_dir: Path, sources: dict) -> list[dict]:
             "verifier_files": command_files(verifier, config_dir),
             "environment": metadata(entry.get("environment", {}), f"{prefix} environment"),
         }
+        metric_rules = entry.get("metrics", suite.get("metrics", config.get("metrics")))
+        if metric_rules is not None:
+            if (not isinstance(metric_rules, dict) or any(not isinstance(key, str) or not key.strip()
+                    or direction not in ("higher", "lower") for key, direction in metric_rules.items())):
+                raise EvalError(f"{prefix} metrics must map verifier metric names to higher or lower")
+            task["metrics"] = metric_rules
+        sandbox = entry.get("sandbox", suite.get("sandbox", config.get("sandbox")))
+        if sandbox is not None:
+            if (backend != "command" or not isinstance(sandbox, dict) or sandbox.keys() - {"image", "network"}
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(sandbox.get("image", "")))
+                    or sandbox.get("network", "none") not in ("none", "codex", "relay")):
+                raise EvalError(f"{prefix} sandbox needs an immutable Docker image and a supported network mode")
+            task["sandbox"] = {"image": sandbox["image"], "network": sandbox.get("network", "none")}
+            task["verifier"] = checked_verifier_entry(verifier)
+        verifier_inputs = entry.get("verifier_inputs", suite.get("verifier_inputs", config.get("verifier_inputs")))
+        if verifier_inputs is not None:
+            if not sandbox or verifier is None:
+                raise EvalError("verifier_inputs requires a Docker command verifier")
+            extra = pinned_files(verifier_inputs, config_dir, sources, prefix / "verifier-inputs")
+            files = {f["path"]: f for f in task["verifier_files"]}
+            for item in extra:
+                files[item["path"]] = {"path": item["path"], "sha256": item["sha256"]}
+            task["verifier_files"] = list(files.values())
+        if "resources" in entry:
+            names = entry["resources"]
+            if not isinstance(names, list) or any(not isinstance(n, str) or not SAFE_ID.fullmatch(n) for n in names):
+                raise EvalError(f"{prefix} resources must list resource IDs")
+            task["resources"] = sorted(set(names))
+        adapter = entry.get("adapter", suite.get("adapter", config.get("adapter")))
+        if adapter is not None:
+            if adapter not in ("a2", "fsdp-onboarding") or sandbox or backend != "command":
+                raise EvalError(f"Unsupported {prefix} host adapter")
+            task["adapter"] = adapter
         if "pinned_files" in entry:
             task["pinned_files"] = pinned_files(entry["pinned_files"], config_dir, sources, prefix / "controls")
         if backend == "benchflow":
@@ -184,7 +254,7 @@ def load_tasks(config: dict, config_dir: Path, sources: dict) -> list[dict]:
     return tasks
 
 
-def load_candidates(config: dict, config_dir: Path, backends: set[str]) -> list[dict]:
+def load_candidates(config: dict, config_dir: Path, backends: set[str], sources: dict) -> list[dict]:
     candidates = []
     default_usage = usage_settings(config.get("usage", {}))
     for entry in entries(config.get("candidates"), "candidates"):
@@ -206,6 +276,18 @@ def load_candidates(config: dict, config_dir: Path, backends: set[str]) -> list[
                 candidate[field] = entry[field]
         if "harness" in entry:
             candidate["harness"] = nonempty(entry["harness"], f"{candidate_id} harness")
+        if "model" in entry:
+            candidate["model"] = nonempty(entry["model"], f"{candidate_id} model")
+        if "artifact" in entry:
+            path = nonempty(entry["artifact"], f"{candidate_id} artifact")
+            candidate["artifact"] = register_input(sources, path, config_dir, Path("artifacts") / candidate_id,
+                                                   directory=(config_dir / path).is_dir())
+        if "prompt_suffix" in entry:
+            if candidate.get("trigger_mode") != "explicit":
+                raise EvalError(f"{candidate_id} needs trigger_mode: explicit to add a prompt suffix")
+            candidate["prompt_suffix"] = nonempty(entry["prompt_suffix"], f"{candidate_id} prompt_suffix")
+        if "trigger" in entry:
+            candidate["trigger"] = nonempty(entry["trigger"], f"{candidate_id} trigger")
         if "benchflow" in backends:
             candidate["benchflow_agent"] = nonempty(entry.get("benchflow_agent"), f"{candidate_id} benchflow_agent")
         usage = {**default_usage, **usage_settings(entry.get("usage", {}))}
@@ -222,7 +304,29 @@ def load_plan(path: Path) -> Plan:
         raise EvalError(f"schema_version must be {SCHEMA_VERSION}")
     sources = {}
     tasks = load_tasks(config, path.parent, sources)
-    candidates = load_candidates(config, path.parent, {task["backend"] for task in tasks})
+    candidates = load_candidates(config, path.parent, {task["backend"] for task in tasks}, sources)
+    for candidate in candidates:
+        if any(t["backend"] == "benchflow" for t in tasks) and (
+                candidate.get("artifact") or candidate.get("prompt_suffix") or config.get("cache_policy") == "trial_prefix"):
+            raise EvalError("BenchFlow reads its native task and agent package. Configure skills and prompts there.")
+        triggers = [candidate["trigger"]] if candidate.get("trigger") else []
+        if candidate.get("trigger_mode") == "implicit" and candidate.get("kind") == "skill" and candidate.get("artifact"):
+            from .harness import skill_installation
+            artifact = sources[Path(candidate["artifact"]["path"])][0]
+            install = skill_installation(candidate, artifact, PurePosixPath("/home/candidate"))
+            if install is not None:
+                triggers.extend(("$" + install.name, "/" + install.name))
+        if candidate.get("trigger_mode") == "implicit" and triggers:
+            for task in tasks:
+                if task["backend"] == "benchflow":
+                    prompt_path = sources[Path(task["benchflow_target"]["path"])][0] / "task.md"
+                    if not prompt_path.is_file():
+                        raise EvalError(f"Cannot check the implicit trigger without the native BenchFlow task.md: {task['id']}")
+                else:
+                    prompt_path = sources[Path(task["prompt"]["path"])][0]
+                prompt = prompt_path.read_text(encoding="utf-8-sig")
+                if any(marker in prompt for marker in triggers):
+                    raise EvalError(f"Implicit trigger for {candidate['id']} occurs in public prompt {task['id']}")
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "model": nonempty(config.get("model"), "model"),
@@ -239,12 +343,48 @@ def load_plan(path: Path) -> Plan:
         "tasks": tasks,
         "candidates": candidates,
     }
+    if "pass_env" in config:
+        names = config["pass_env"]
+        if not isinstance(names, list) or any(not isinstance(name, str) or not re.fullmatch(
+                r"[A-Za-z_][A-Za-z_0-9]*", name) for name in names):
+            raise EvalError("pass_env must list individual environment variable names")
+        manifest["pass_env"] = sorted(set(names))
+    schedule = config.get("schedule", "balanced")
+    if schedule not in ("balanced", "listed"):
+        raise EvalError("schedule must be balanced or listed")
+    manifest["schedule"] = schedule
+    if "cache_policy" in config:
+        if config["cache_policy"] not in ("observed", "trial_prefix"):
+            raise EvalError("cache_policy must be observed or trial_prefix")
+        manifest["cache_policy"] = config["cache_policy"]
+    if "adapter_overhead_seconds" in config:
+        manifest["adapter_overhead_seconds"] = bounded_int(config["adapter_overhead_seconds"], "adapter_overhead_seconds", 0)
     if "pinned_files" in config:
         manifest["pinned_files"] = pinned_files(config["pinned_files"], path.parent, sources)
+    private_entries = {(path.parent / f["path"]).resolve() for t in tasks for f in t["verifier_files"]}
+    for task in tasks:
+        if not task.get("sandbox"):
+            continue
+        controls = [*manifest.get("pinned_files", []), *task.get("pinned_files", [])]
+        private = private_entries | {(path.parent / item["path"]).resolve() for item in controls}
+        public = [task["workspace"], task["prompt"], *(c["artifact"] for c in candidates if c.get("artifact"))]
+        for pin in public:
+            location = sources[Path(pin["path"])][0]
+            if any(item.is_relative_to(location) for item in private):
+                raise EvalError(f"Public input {location} contains a verifier file or a private control; keep it outside candidate inputs")
+        for candidate in candidates:
+            if any((path.parent / f["path"]).resolve() in private_entries and
+                   (path.parent / f["path"]).resolve() != Path(sys.executable).resolve() for f in candidate["entry_files"]):
+                raise EvalError(f"Candidate {candidate['id']} exposes a private verifier file")
     if "pricing" in config:
         manifest["pricing"] = load_prices(nonempty(config["pricing"], "pricing"), path.parent)
+    for task in tasks:
+        if adapter := task.get("adapter"):
+            from .adapter_contract import validate_adapter
+            validate_adapter(adapter, candidates, {**task, "pass_env": manifest.get("pass_env", []),
+                             "pinned_files": [*manifest.get("pinned_files", []), *task.get("pinned_files", [])]}, path.parent)
     manifest["fingerprint"] = json_digest(manifest)
-    return Plan(path.parent, manifest, sources)
+    return Plan(path.parent, manifest, sources, "schedule" not in config)
 
 
 def load_manifest(run_dir: Path) -> dict:
@@ -265,6 +405,11 @@ def prepare_run(plan: Plan, run_dir: Path) -> None:
     manifest_path = run_dir / "manifest.json"
     if manifest_path.exists():
         existing = load_manifest(run_dir)
+        if plan.schedule_defaulted and "schedule" not in existing:
+            legacy = {k: v for k, v in plan.manifest.items() if k not in ("fingerprint", "schedule")}
+            if json_digest(legacy) == existing["fingerprint"]:
+                plan.manifest.clear()
+                plan.manifest.update(existing)
         if existing["fingerprint"] != plan.manifest["fingerprint"]:
             raise EvalError("Run manifest differs from the current configuration or pinned inputs")
     else:

@@ -76,6 +76,29 @@ def record_dir(output, candidate, attempt=1):
     return output / "trials" / "file" / candidate / "1" / f"attempt-{attempt:04}"
 
 
+@pytest.mark.parametrize("adapter,meter,source", [
+    ("a2", "anthropic-relay", "anthropic_gateway"), ("fsdp-onboarding", "openai-relay", "codex_rollouts"),
+])
+def test_adapter_usage_survives_post_dispatch_failure(tmp_path, monkeypatch, adapter, meter, source):
+    from types import SimpleNamespace
+    from cap_eval import adapter_contract, runner
+
+    receipt = {"coverage": "complete", "source": source, "requests": 1,
+               "by_model": {"model": {"input_tokens": 100, "output_tokens": 8}}}
+    script = tmp_path / "controller.py"
+    write(script, "import os, pathlib, sys\npathlib.Path(os.environ['CAP_EVAL_USAGE_FILE']).write_text("
+          + repr(json.dumps(receipt)) + ")\nsys.exit(70)\n")
+    monkeypatch.setattr(adapter_contract, "trusted_adapter_argv", lambda name, argv: argv)
+    monkeypatch.setattr(runner, "local_metering", lambda *a, **k: pytest.fail("controller owns the model channel"))
+    context = runner.ExecutionContext(tmp_path, tmp_path, tmp_path, tmp_path / "prompt", "model",
+                                      SimpleNamespace(task_id="task", candidate_id="test", repeat=1))
+    candidate = {"entry": ["{python}", str(script)], "entry_files": [], "usage": {"metering": meter}}
+    record = runner.command_trial({"timeout_seconds": 5}, {"adapter": adapter}, candidate, context)
+    assert record["verdict"] == "infra_error" and record["usage"]["by_model"] == receipt["by_model"]
+    assert record["usage"]["source"] == source and record["usage"]["requests"] == 1
+    assert read(tmp_path / "usage.json") == receipt
+
+
 def test_isolates_inputs_and_pairs_independent_verdicts(fixture):
     output = fixture / "out"
     config = configure(fixture, ["old", "next"])
@@ -83,6 +106,9 @@ def test_isolates_inputs_and_pairs_independent_verdicts(fixture):
     assert (fixture / "start/seed.txt").read_text() == "pristine"
     assert read(record_dir(output, "old") / "record.json")["verdict"] == "fail"
     assert read(record_dir(output, "next") / "record.json")["verdict"] == "pass"
+    assert read(output / "report.json")["comparisons"][0]["evidence_grade"] == "exploratory"
+    assert read(output / "report.json")["comparisons"][0]["token_delta"] is None
+    assert main(["report", str(output), "--exploratory"]) == 0
     report = read(output / "report.json")
     assert report["comparisons"][0]["improved"] == 1
     assert report["comparisons"][0]["token_savings_percent"] == 60
@@ -283,6 +309,7 @@ def test_reports_paired_wall_time_from_imported_trials(fixture):
     ]
     write(envelope, json.dumps({"manifest_fingerprint": fingerprint, "records": records}))
     assert main(["import", str(output), str(envelope)]) == 0
+    assert main(["report", str(output), "--exploratory"]) == 0
     report = read(output / "report.json")
     assert report["comparisons"][0]["timing"] == {
         "measured_pairs": 1, "baseline_seconds": 20, "candidate_seconds": 15,
@@ -302,10 +329,12 @@ def test_compare_reuses_baseline_and_reports_changed_protocol(fixture):
     assert not record_dir(first, "next").exists()
     assert main(["run", str(config), "-o", str(second), "--only", "next"]) == 0
     compare = ["compare", "--arm", f"base={first}:old", "--arm", f"test={second}:next", "-o", str(destination)]
-    assert main(compare) == 0
+    assert main(compare) == 2
+    assert read(destination / "comparison.json")["comparisons"][0]["tasks"][0]["token_delta"] is None
+    assert main([*compare, "--exploratory"]) == 0
     result = read(destination / "comparison.json")
     task, = result["comparisons"][0]["tasks"]
-    assert (result["status"], task["pass_delta_pp"], task["token_delta"], task["cost_delta"]) == ("compatible", 100, -6, None)
+    assert (result["status"], task["pass_delta_pp"], task["token_delta"], task["cost_delta"]) == ("exploratory", 100, -6, None)
     previous = (second / "report.json").read_bytes()
     reprice = fixture / "reprice"
     assert main(["report", str(second), "--prices", "litellm", "-o", str(reprice)]) == 0

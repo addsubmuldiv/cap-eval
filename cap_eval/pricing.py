@@ -136,6 +136,8 @@ def bound_matches(sample: dict, rule: dict) -> bool | None:
 
 def select_rule(book: dict, sample: dict) -> tuple[str, dict] | str:
     model = sample["model"].strip().lower()
+    if model == "unknown-model" or sample.get("model_source") in ("request", "unreported"):
+        return "unconfirmed_model"
     base_model = re.sub(r"\[(?:\d+(?:k|m))\]$", "", model)
     channel = sample.get("provider")
     if channel is None and sample.get("billing") != "gateway":
@@ -216,7 +218,16 @@ def estimate(book: dict, usages: list[dict], expected: int) -> dict:
     scopes, priced_scopes, assumptions = Counter(), Counter(), Counter()
     for usage in usages:
         samples = usage.get("observations", [])
-        if usage["coverage"] == "complete" and samples:
+        requests = usage.get("requests")
+        source, provenance = usage.get("source"), usage.get("provenance")
+        controller_zero = ((source == "a2:no_model_call" and provenance == "a2_controller") or
+                           (source == "fsdp:no_model_call" and provenance == "fsdp_controller"))
+        free = not usage["by_model"] and not usage.get("reported_amounts") and (
+            (source == "benchflow:no_model_call" and provenance != "command_reported")
+            or (controller_zero and type(requests) is int and requests == 0)
+            or (type(requests) is int and 0 < requests == usage.get("non_billable_requests")
+                and str(source).endswith("_gateway") and provenance != "command_reported"))
+        if usage["coverage"] == "complete" and (samples or free):
             covered += 1
         else:
             gaps["incomplete_usage" if samples else "missing_breakdown"] += 1
@@ -240,6 +251,9 @@ def estimate(book: dict, usages: list[dict], expected: int) -> dict:
         gaps["missing_trial"] += expected - len(usages)
     complete = expected > 0 and covered == expected and not gaps
     observed = {currency: decimal_text(amount) for currency, amount in sorted(totals.items())}
+    if complete and not observations:
+        # No model usage was chargeable in any included trial, regardless of the catalog currency.
+        observed = {p["currency"]: "0" for p in book["providers"].values()}
     return {
         "coverage": "complete" if complete else ("partial" if observed else "unknown"),
         "observed": observed, "total": observed if complete else None,

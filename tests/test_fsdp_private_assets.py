@@ -2,6 +2,7 @@ from importlib import import_module
 from io import BytesIO
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -86,3 +87,79 @@ def test_private_visual_probe_loads_with_explicit_public_image_root(tmp_path, mo
     assert row["messages"] == messages
     assert (image_root / row["images"][0]).read_bytes() == b"private image"
     assert verify.digest(probe) == original_probe
+
+
+def test_weights_are_verified_by_file_contents_and_bound_to_receipt(tmp_path, monkeypatch):
+    benchmark = Path(__file__).resolve().parents[1] / "benchmarks/fsdp-onboarding"
+    monkeypatch.syspath_prepend(str(benchmark))
+    verify = import_module("verify")
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    verify.json_write(weights / "config.json", {"model_type": "test"})
+    shard = weights / "model.safetensors"
+    shard.write_bytes(b"one")
+    files = [{"path": p.name, "sha256": verify.digest(p), "size": p.stat().st_size} for p in sorted(weights.iterdir())]
+    manifest = weights / "manifest.json"
+    verify.json_write(manifest, {"model": "model", "revision": "abc123", "files": files})
+    task = {"model": "model", "model_type": "test", "revision": "abc123", "weights": str(weights),
+            "weights_sha256": verify.digest(manifest)}
+    for index, (key, manifest_key) in enumerate((("data", "dataset_manifest_sha256"), ("probe", "probe_manifest_sha256"))):
+        p = tmp_path / key / f"{key}.json"
+        p.parent.mkdir()
+        verify.json_write(p, [])
+        index_file = p.with_name("manifest.json")
+        verify.json_write(index_file, {"row_indices": [index], "files": {p.name: verify.digest(p)}})
+        task.update({key: str(p), f"{key}_sha256": verify.digest(p), manifest_key: verify.digest(index_file)})
+    assert verify.validate_assets(task) == {"weights_manifest_sha256": verify.digest(manifest), "weight_files_verified": 2}
+    shard.write_bytes(b"two")
+    with pytest.raises(OSError, match="altered weight file"):
+        verify.validate_assets(task)
+    shard.write_bytes(b"one")
+    (weights / "other.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(OSError, match="outside the frozen manifest"):
+        verify.validate_assets(task)
+
+
+def test_freeze_stages_only_execution_files_and_records_physical_npus(tmp_path, monkeypatch):
+    benchmark = Path(__file__).resolve().parents[1] / "benchmarks/fsdp-onboarding"
+    monkeypatch.syspath_prepend(str(benchmark))
+    freeze = import_module("freeze")
+    src, staged = tmp_path / "mindspeed", tmp_path / "snapshot"
+    names = [*(Path(f"core/{name}.py") for name in freeze.RUNNER_MODULES),
+             *(freeze.PLUGIN / name for name in freeze.PLUGIN_FILES),
+             *(freeze.SKILL / name for name in ("SKILL.md", "references/development.md", "references/review.md")),
+             Path("benchmark/veomni/quick_migration/past-trace.jsonl"), Path("core/tests/old-runs.jsonl"),
+             freeze.SKILL / "references/old-results.md", freeze.MARKETPLACE]
+    for name in names:
+        dest = src / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("source", encoding="utf-8")
+    (src / freeze.MARKETPLACE).write_text(json.dumps({
+        "name": "MindSpeed-Agent",
+        "plugins": [{"name": "unrelated"}, {"name": "model-migration", "source": {"source": "local", "path": "./old"}}],
+    }), encoding="utf-8")
+    version = freeze.workflow_digest(src, staged)
+    marketplace = json.loads((staged / freeze.MARKETPLACE).read_text(encoding="utf-8"))
+    assert marketplace["plugins"] == [{"name": "model-migration", "source": {"source": "local", "path": "./plugins/model-migration"}}]
+    assert (staged / freeze.PLUGIN / "skills/fsdp-training-onboarding/SKILL.md").is_file()
+    assert not (staged / "benchmark").exists() and not (staged / "core/tests").exists()
+    assert not list(staged.rglob("*.jsonl")) and not list(staged.rglob("old-results.md"))
+    (src / "benchmark/veomni/quick_migration/past-trace.jsonl").write_text("new history", encoding="utf-8")
+    assert freeze.workflow_digest(src) == version
+    (src / freeze.SKILL / "SKILL.md").write_text("new runtime", encoding="utf-8")
+    assert freeze.workflow_digest(src) != version
+
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    (suite / "eval.yaml").write_bytes((benchmark / "eval.yaml").read_bytes())
+    case = tmp_path / "assets/cases/minicpm5-full.json"
+    case.parent.mkdir(parents=True)
+    case.write_text('{"devices":[4,5]}', encoding="utf-8")
+    image = "sha256:" + "a" * 64
+    monkeypatch.setattr(freeze, "__file__", str(suite / "freeze.py"))
+    monkeypatch.setattr(sys, "argv", ["freeze.py", "--assets", str(case.parents[1]), "--workflow-source", str(src),
+                                      "--candidate-image", image, "minicpm5-full"])
+    freeze.main()
+    config = freeze.yaml.safe_load((suite / "eval.local.yaml").read_text(encoding="utf-8"))
+    assert config["environment"]["candidate_runtime_image"] == image and config["adapter"] == "fsdp-onboarding"
+    assert config["tasks"][0]["resources"] == ["npu-4", "npu-5"] and config["adapter_overhead_seconds"] == 1800

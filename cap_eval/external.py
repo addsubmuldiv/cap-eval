@@ -67,7 +67,7 @@ def prepare_import(records: list, manifest: dict, run_dir: Path, envelope_dir: P
             if not log.is_file():
                 raise EvalError("native_usage.file must refer to a file")
             usage = read_native_usage(
-                log, {"model": manifest["model"], **route, **native}, partial=native.get("partial", False),
+                log, {"model": candidate.get("model", manifest["model"]), **route, **native}, partial=native.get("partial", False),
             )
         elif "usage" in result:
             usage = route_usage(validate_usage(result["usage"]), route)
@@ -91,7 +91,9 @@ def prepare_import(records: list, manifest: dict, run_dir: Path, envelope_dir: P
             "verifier_usage": verifier_usage,
             "evidence": ["source-record.json", *(f"imported/{name}" for name, _, _ in sources)],
         }
-        for key in ("execution", "verification", "verifier_execution", "started_at", "finished_at"):
+        if "isolation" in result and not isinstance(result["isolation"], dict):
+            raise EvalError("Imported isolation must be a receipt mapping")
+        for key in ("execution", "verification", "isolation", "verifier_execution", "started_at", "finished_at"):
             if key in result:
                 record[key] = result[key]
         attempts.append(Attempt(path, record))

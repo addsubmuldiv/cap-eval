@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal, InvalidOperation
 
 from .storage import EvalError
@@ -13,7 +14,8 @@ NATIVE_FORMATS = (
 )
 INPUT_COMPONENTS = ("uncached_input_tokens", "cache_read_input_tokens", "cache_write_input_tokens")
 TOKEN_COMPONENTS = (*INPUT_COMPONENTS, "output_tokens")
-AMOUNT_KINDS = ("client_estimate", "provider_reported", "billed", "credits")
+AMOUNT_KINDS = ("client_estimate", "provider_reported", "reported_unspecified", "billed", "credits")
+RELAY_MODES = ("anthropic-relay", "openai-relay", "gemini-relay")
 
 
 def count(value) -> int | None:
@@ -85,17 +87,72 @@ def observation(
     return {**item, **{key: value for key, value in metadata.items() if value is not None}}
 
 
-def anthropic_sample(model: str, usage: dict, *, output_known=True, **metadata) -> dict:
+def known_no_write_charge(model: str, settings: dict) -> bool:
+    """Only infer a missing write counter on a known billing channel and model family."""
+    provider = settings.get("provider")
+    model = settings.get("model_aliases", {}).get(model, model).lower()
+    # These channels report cache hits and ordinary input. DeepSeek also accepts Claude model aliases.
+    if provider in ("deepseek", "deepseek-usd", "zhipu", "zai"):
+        return True
+    if provider in ("kimi", "kimi-usd"):
+        return model.startswith(("kimi-k2", "moonshot-v1"))
+    # The OpenAI prompt caching guide distinguishes GPT-5.6+ write charges from older models.
+    return provider == "openai" and re.fullmatch(
+        r"(?:gpt-4(?:o|\.\d+)?|gpt-5(?:\.[0-5])?)(?:-[a-z0-9-]+)?", model,
+    ) is not None
+
+
+def write_count(model: str, value, settings: dict | None, split=None):
+    if value is None and split:
+        if len(split) == 2:
+            return sum(split.values())
+        if any(split.values()):
+            return None
+    if value is None and settings and known_no_write_charge(model, settings):
+        return 0
+    return value
+
+
+def anthropic_sample(model: str, usage: dict, *, output_known=True, settings=None, **metadata) -> dict:
+    split = cache_ttl(mapping(usage.get("cache_creation")), {
+        "5m": "ephemeral_5m_input_tokens", "1h": "ephemeral_1h_input_tokens",
+    })
     return observation(
         model, input_value=usage.get("input_tokens"),
         output=usage.get("output_tokens") if output_known else None,
-        cache_read=usage.get("cache_read_input_tokens"), cache_write=usage.get("cache_creation_input_tokens"),
+        cache_read=usage.get("cache_read_input_tokens"),
+        cache_write=write_count(model, usage.get("cache_creation_input_tokens"), settings, split),
         reasoning=mapping(usage.get("output_tokens_details")).get("thinking_tokens"),
-        cache_write_by_ttl=cache_ttl(mapping(usage.get("cache_creation")), {
-            "5m": "ephemeral_5m_input_tokens", "1h": "ephemeral_1h_input_tokens",
-        }),
+        cache_write_by_ttl=split,
         inclusive=False, raw_usage=usage,
         **{**metadata, "service_tier": usage.get("speed") or usage.get("service_tier") or metadata.get("service_tier")},
+    )
+
+
+def openai_sample(model: str, usage: dict, *, settings: dict, headers=None, **metadata) -> dict:
+    details = mapping(usage.get("prompt_tokens_details") or usage.get("input_tokens_details"))
+    outputs = mapping(usage.get("completion_tokens_details") or usage.get("output_tokens_details"))
+    total = count(usage.get("prompt_tokens", usage.get("input_tokens")))
+    read = usage.get("prompt_cache_hit_tokens", details.get("cached_tokens"))
+    write = details.get("cache_write_tokens")
+    split = cache_ttl(mapping(details.get("cache_write_tokens_details")), {
+        "30m": "ttl_30m_tokens", "12h": "ttl_12h_tokens",
+    })
+    headers = {key.lower(): value for key, value in (headers or {}).items()}
+    kimi_split = {}
+    for ttl in ("5m", "1h"):
+        value = str(headers.get(f"msh-usage-cache-write-tokens-{ttl}", ""))
+        if value.isascii() and value.isdigit() and len(value) <= 18:
+            kimi_split[ttl] = int(value)
+    if kimi_split:
+        split = kimi_split
+    if (total is not None and count(read) is not None and count(usage.get("prompt_cache_miss_tokens")) is not None
+            and total != read + usage["prompt_cache_miss_tokens"]):
+        raise EvalError(f"Inconsistent cache hit and miss counts for {model}")
+    return observation(
+        model, input_value=total, output=usage.get("completion_tokens", usage.get("output_tokens")),
+        cache_read=read, cache_write=write_count(model, write, settings, split), reasoning=outputs.get("reasoning_tokens"),
+        inclusive=True, raw_usage=usage, scope="request", cache_write_by_ttl=split, **metadata,
     )
 
 
@@ -148,8 +205,8 @@ def usage_settings(value, *, input_file: bool = False) -> dict:
         raise EvalError(f"Unsupported usage format: {value['format']}")
     if "billing" in value and value["billing"] not in ("api", "subscription", "gateway"):
         raise EvalError("usage.billing must be api, subscription, or gateway")
-    if "metering" in value and value["metering"] != "anthropic-relay":
-        raise EvalError("usage.metering must be anthropic-relay")
+    if "metering" in value and value["metering"] not in RELAY_MODES:
+        raise EvalError(f"usage.metering must be one of {', '.join(RELAY_MODES)}")
     for key in allowed - {"format", "model_aliases", "partial"}:
         if key in value and (not isinstance(value[key], str) or not value[key].strip()):
             raise EvalError(f"usage.{key} must be a nonempty string")
@@ -172,6 +229,16 @@ def route_observation(sample: dict, settings: dict) -> dict:
     for key in ("provider", "price_tier", "cache_write_ttl", "billing"):
         if key in settings:
             result[key] = settings[key]
+    inferred = (write_count(result["model"], None, result, result.get("cache_write_by_ttl"))
+                if result.get("model_source") not in ("request", "unreported") else None)
+    if result["cache_write_input_tokens"] is None and inferred is not None:
+        result["cache_write_input_tokens"] = inferred
+        read = result["cache_read_input_tokens"]
+        if read is not None:
+            if result["input_tokens"] is not None:
+                result["uncached_input_tokens"] = result["input_tokens"] - read - inferred
+            elif result["uncached_input_tokens"] is not None:
+                result["input_tokens"] = result["uncached_input_tokens"] + read + inferred
     return result
 
 
@@ -179,7 +246,15 @@ def route_usage(usage: dict, settings: dict) -> dict:
     if not settings or not usage.get("observations"):
         return usage
     observations = [route_observation(sample, settings) for sample in usage["observations"]]
-    return {**usage, "observations": observations, "by_model": by_model(observations)}
+    result = {**usage, "observations": observations, "by_model": by_model(observations)}
+    # A2's host relay predates provider settings. Recover a missing input total only when
+    # its per-request ledger independently proves all generation requests were accounted for.
+    if (usage["source"] == "anthropic_gateway" and usage.get("requests")
+            and usage.get("complete_requests", 0) + usage.get("non_billable_requests", 0) == usage["requests"]
+            and any(sample["input_tokens"] is None for sample in usage["observations"])
+            and all(None not in (sample["input_tokens"], sample["output_tokens"]) for sample in observations)):
+        result["coverage"] = "complete"
+    return result
 
 
 def validate_usage_details(usage: dict) -> None:

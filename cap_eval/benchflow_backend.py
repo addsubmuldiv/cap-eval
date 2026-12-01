@@ -11,6 +11,7 @@ import subprocess
 import time
 
 from .trials import unknown_usage
+from .usage import cache_ttl, count, mapping, observation, reported_amount, route_usage, usage_result
 
 
 BENCHFLOW_VERSION = "0.9.3"
@@ -115,7 +116,7 @@ def run_benchflow(
         return outcome | {"reason": f"BenchFlow launch failed: {exc}"}
 
     execution["backend_wall_seconds"] = round(time.monotonic() - started, 3)
-    execution["returncode"] = completed.returncode
+    execution["backend_returncode"] = completed.returncode
     job_dir = jobs_dir / _JOB_NAME
     outcome["evidence"] = _evidence_paths(
         attempt_dir, stdout_path, stderr_path, job_dir / "evaluation.json", job_dir / "summary.json"
@@ -138,14 +139,13 @@ def run_benchflow(
         verifier_error_category=result.get("verifier_error_category"),
         verifier_isolation=result.get("verifier_isolation"),
     )
-    timing = result.get("timing") or {}
-    if isinstance(timing, dict):
-        for key, target in (("agent_execution", execution), ("verifier", outcome.setdefault("verifier_execution", {}))):
-            value = timing.get(key)
-            if type(value) in (float, int) and isfinite(value) and value >= 0:
-                target["duration_seconds"] = value
+    _native_timing(result, outcome)
+    execution.update(_delivery(result))
+    if count(result.get("n_skill_invocations")) is not None:
+        outcome["activation"] = {"invocations": result["n_skill_invocations"], "source": "benchflow"}
     if result.get("verifier_isolation") == "separate":
-        outcome["isolation"] = {"engine": "benchflow-docker", "verifier": "separate"}
+        outcome["isolation"] = {"engine": "benchflow-docker", "verifier": "separate",
+                                "benchflow": BENCHFLOW_VERSION, "task_digest": result.get("task_digest")}
     verdict, reason = _trial_verdict(result, trial_dir)
     return outcome | {"verdict": verdict, "reason": reason}
 
@@ -164,6 +164,50 @@ def _read_mapping(path: Path) -> dict:
     except (OSError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def _delivery(result: dict) -> dict:
+    if result.get("agent_timeout_info") or result.get("idle_timeout_info") or result.get("error_category") == "timeout":
+        return {"status": "timeout", "returncode": None}
+    if result.get("interrupted") or result.get("error") or result.get("error_category"):
+        return {"status": "interrupted" if result.get("interrupted") else "agent_error", "returncode": None}
+    if (result.get("agent_result") and "error" in result and result["error"] is None
+            and mapping(result.get("timing")).get("agent_execution") is not None):
+        return {"status": "completed", "returncode": None}
+    return {"status": "unknown", "returncode": None}
+
+
+def _native_timing(result: dict, record: dict) -> None:
+    timing = mapping(result.get("timing"))
+    for source, phase in (("agent_execution", "execution"), ("verifier", "verifier_execution")):
+        value = timing.get(source)
+        if type(value) in (float, int) and isfinite(value) and value >= 0:
+            if not isinstance(record.get(phase), dict):
+                record[phase] = {}
+            record[phase]["duration_seconds"] = value
+
+
+def restore_native_record(record: dict, directory: Path, settings: dict) -> None:
+    execution = record.get("execution") or {}
+    if execution.get("backend") != "benchflow" or "backend_returncode" in execution:
+        return
+    record["execution"] = {**execution, "backend_returncode": execution.get("returncode"), "status": "unknown", "returncode": None}
+    results = list((directory / "benchflow" / _JOB_NAME).glob("*/result.json"))
+    if len(results) != 1 or not results[0].resolve().is_relative_to(directory.resolve()):
+        return
+    native = _read_mapping(results[0])
+    if not native or native.get("agent") != execution.get("agent"):
+        return
+    record["execution"] = {**execution, "backend_returncode": execution.get("returncode"), **_delivery(native)}
+    _native_timing(native, record)
+    if native.get("verifier_isolation") == "separate" and not record.get("isolation"):
+        record["isolation"] = {"engine": "benchflow-docker", "verifier": "separate",
+                               "benchflow": execution.get("benchflow_version"), "task_digest": native.get("task_digest")}
+    if count(native.get("n_skill_invocations")) is not None:
+        record["activation"] = {"invocations": native["n_skill_invocations"], "source": "benchflow"}
+    usage = _trial_usage(native, _read_mapping(results[0].with_name("config.json")), execution["agent"])
+    if usage["coverage"] != "unknown":
+        record["usage"] = route_usage(usage, settings)
 
 
 def _trial_verdict(result: dict, trial_dir: Path) -> tuple[str, str]:
@@ -203,32 +247,41 @@ def _trial_usage(result: dict, config: dict, agent: str) -> dict:
     ):
         return {"coverage": "complete", "source": "benchflow:no_model_call", "by_model": {}}
 
-    metrics = result.get("final_metrics")
-    if not isinstance(metrics, dict):
-        return unknown_usage("BenchFlow did not report final metrics")
-    # The ATIF prompt total already includes cache reads and writes.
-    tokens = {
-        "input_tokens": metrics.get("total_prompt_tokens"),
-        "output_tokens": metrics.get("total_completion_tokens"),
-    }
-    if any(type(count) is not int or count < 0 for count in tokens.values()):
-        return unknown_usage("BenchFlow did not report both token counts")
-
+    metrics = mapping(result.get("final_metrics"))
     source = agent_result.get("usage_source")
-    if source in ("none", "unavailable", None):
-        return unknown_usage("BenchFlow did not identify a token usage source")
-
+    cost_source = agent_result.get("cost_source")
+    kinds = {"billed": "billed", "provider_reported": "provider_reported", "provider": "provider_reported",
+             "client_estimate": "client_estimate", "estimated": "client_estimate", "price_table": "client_estimate"}
+    amounts = reported_amount(agent_result.get("cost_usd"), kinds.get(cost_source, "reported_unspecified"),
+                              "USD", f"benchflow:{cost_source or 'unspecified'}")
     reported_models = config.get("reported_models")
-    if isinstance(reported_models, list) and len(reported_models) > 1:
-        return unknown_usage("BenchFlow reported aggregate tokens for multiple models")
     model = reported_models[0] if isinstance(reported_models, list) and reported_models else result.get("model")
-    if not isinstance(model, str) or not model.strip():
-        return unknown_usage("BenchFlow did not identify the model for the token counts")
-    return {
-        "coverage": "partial",
-        "source": f"benchflow:{source}",
-        "by_model": {model: tokens},
-        "reason": agent_result.get("usage_incomplete_reason") or (
-            "BenchFlow trial totals do not establish coverage of every model invocation"
-        ),
-    }
+    if (source in ("none", "unavailable", None) or not isinstance(model, str) or not model.strip()
+            or isinstance(reported_models, list) and len(reported_models) > 1):
+        usage = unknown_usage("BenchFlow did not attribute the observed tokens to a single model and source")
+        return {**usage, **({"reported_amounts": amounts} if amounts else {})}
+    total = count(metrics.get("total_prompt_tokens"))
+    output = count(metrics.get("total_completion_tokens"))
+    uncached = count(agent_result.get("n_input_tokens"))
+    read = count(agent_result.get("n_cache_read_tokens"))
+    write = count(agent_result.get("n_cache_write_tokens"))
+    if write is None:
+        write = count(agent_result.get("n_cache_creation_tokens"))
+    parts = (uncached, read, write)
+    native_output = count(agent_result.get("n_output_tokens"))
+    conflict = (total is not None and (sum(n or 0 for n in parts) > total or
+                None not in parts and sum(parts) != total)) or (
+                None not in (output, native_output) and output != native_output)
+    if conflict:
+        uncached = read = write = None
+    sample = observation(model, input_value=total if total is not None else uncached, inclusive=total is not None,
+                         output=output if output is not None else native_output, cache_read=read, cache_write=write,
+                         model_source="response" if reported_models else "request",
+                         scope="session", cache_write_by_ttl=None if conflict else cache_ttl(
+                             agent_result, {"5m": "n_cache_write_5m_tokens", "1h": "n_cache_write_1h_tokens"}))
+    if total is not None and sample["uncached_input_tokens"] is None:
+        sample["uncached_input_tokens"] = uncached
+    return usage_result(f"benchflow:{source}", [sample], amounts=amounts,
+                        complete=agent_result.get("usage_incomplete") is False and not conflict,
+                        reason=agent_result.get("usage_incomplete_reason") or
+                        "BenchFlow did not establish consistent coverage of every invocation")

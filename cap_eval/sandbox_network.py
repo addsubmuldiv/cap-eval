@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import http.client
 import os
 from pathlib import Path
+import re
 import select
 import socket
 import socketserver
@@ -17,6 +18,49 @@ from urllib.parse import urlsplit
 CODEX_HOSTS = ("api.openai.com", "auth.openai.com", "chatgpt.com")
 SOCKET = "/run/capeval-model.sock"
 SCRIPT = "/opt/capeval/model_network.py"
+
+
+def fixed_cli_argv(argv):
+    """Apply the fixed native CLI options. A wrapper or an upstream service is outside this observation."""
+    args = list(argv)
+    executable = Path(args[0]).name if args else ""
+    if executable == "codex" and any(word in ("exec", "e") for word in args[1:]):
+        for index, arg in enumerate(args[1:], 1):
+            if arg == "--":
+                break
+            if arg == "--search" or arg.startswith("--search="):
+                raise ValueError("The fixed Codex launch requires web_search disabled")
+            option, sep, value = arg.partition("=")
+            if option in ("--config", "-c", "--enable"):
+                value = value if sep else (args[index + 1] if index + 1 < len(args) else "")
+            elif arg.startswith("-c") and not arg.startswith("--"):
+                value = arg[2:]
+            else:
+                continue
+            if re.search(r"web[_-]search", value, re.IGNORECASE):
+                setting = re.sub(r"""[\s"']""", "", value)
+                if setting != "web_search=disabled":
+                    raise ValueError("The fixed Codex launch requires web_search disabled")
+        return [args[0], "-c", 'web_search="disabled"', *args[1:]], "disabled-by-codex-cli"
+    if executable == "claude":
+        denied = "WebSearch,WebFetch"
+        fixed = [args[0], "--disallowedTools=" + denied]
+        # Commander accepts both spellings and uses the last occurrence of the option.
+        # Keep any additional user restrictions while ensuring every occurrence includes both tools.
+        for index, arg in enumerate(args[1:], 1):
+            if arg == "--":
+                fixed.extend(args[index:])
+                break
+            option, sep, value = arg.partition("=")
+            if option in ("--disallowedTools", "--disallowed-tools"):
+                if sep:
+                    fixed.append(option + "=" + denied + ("," + value if value else ""))
+                else:
+                    fixed.extend((option, denied))
+            else:
+                fixed.append(arg)
+        return fixed, "disabled-by-claude-cli"
+    return args, "unverified-custom-command"
 
 
 def transfer(left, right):
@@ -114,8 +158,12 @@ def launch(mode, argv):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         endpoint = f"http://127.0.0.1:{server.server_address[1]}"
         env = dict(os.environ)
-        if mode == "relay":
+        if mode in ("relay", "anthropic-relay"):
             env["ANTHROPIC_BASE_URL"] = endpoint
+        elif mode == "openai-relay":
+            env["OPENAI_BASE_URL"] = endpoint + "/v1"
+        elif mode == "gemini-relay":
+            env["GOOGLE_GEMINI_BASE_URL"] = env["GEMINI_BASE_URL"] = endpoint
         elif mode == "codex":
             for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
                 env[name] = env[name.lower()] = endpoint
@@ -126,4 +174,7 @@ def launch(mode, argv):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "fixed-cli":
+        command, _ = fixed_cli_argv(sys.argv[2:])
+        os.execvp(command[0], command)
     sys.exit(launch(sys.argv[1], sys.argv[2:]))

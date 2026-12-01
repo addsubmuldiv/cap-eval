@@ -1,8 +1,11 @@
 from contextlib import nullcontext
 from importlib import import_module
+import json
+import os
 from pathlib import Path
 import sys
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,11 +20,11 @@ def trial(mode):
     task = {"ranks": 1, "steps": 2, "mode": mode, "model_type": "llama", "layers": 42,
             "modality": "text", "min_relative_drop": 0.01}
     rank = {"rank": 0, "world_size": 1, "model_type": "llama", "layers": 42,
-            "official_weights": True, "optimizer_steps": 2,
+            "official_weights": True, "optimizer_steps": 2, "sharded_modules": 2,
             "metrics": [{"step": 1, "loss": 5.0, "grad_norm": 1.4},
                         {"step": 2, "loss": 4.9, "grad_norm": 1.1}],
-            "loss_before": 5.0, "loss_after": 4.8, "probe_batches": ["fixed"],
-            "probe_batches_after": ["fixed"], "vision_forward": False,
+            "loss_before": 5.0, "loss_after": 4.8, "probe_batches": ["a" * 64],
+            "probe_batches_after": ["a" * 64], "vision_forward": False,
             "sft_labels": {"probe_batches": 1, "training_batches": 2, "first_error": None},
             "base_trainable": 12 if mode == "full" else 0,
             "frozen_base": 0 if mode == "full" else 12,
@@ -217,10 +220,13 @@ def test_candidate_trains_with_public_inputs_without_final_verifier(
     mindspeed.mkdir()
     verifier.json_write(run / "manifest.json", {
         "environment": {"candidate_runtime_image": "sha256:frozen"},
-        "candidates": [{"id": "mindspeed-workflow", "artifact_ref": "MindSpeed-Agent:sha256:test"}],
+        "candidates": [{"id": "mindspeed-workflow", "artifact_ref": "MindSpeed-Agent:sha256:test"},
+                       {"id": "skill", "artifact_ref": "Ascend/FSDPTraining@" + "7" * 40}],
     })
     prompt_file = tmp_path / "prompt.md"
-    prompt_file.write_text("Ordinary SFT", encoding="utf-8")
+    template = verifier.yaml.safe_load((runner.HERE / "eval.yaml").read_text(encoding="utf-8"))
+    suffix = next(c["prompt_suffix"] for c in template["candidates"] if c["kind"] == "skill")
+    prompt_file.write_text("Ordinary SFT" + ("\n" + suffix if kind == "skill" else ""), encoding="utf-8")
     auth_file = tmp_path / "auth.json"
     auth_file.touch()
     for key, value in {
@@ -261,7 +267,10 @@ def test_candidate_trains_with_public_inputs_without_final_verifier(
 
     def launch(argv, cwd, env, prompt, timeout):
         assert runtime_image_matches
-        assert timeout == 1170
+        assert events == (["preflight", "marketplace", "plugin", "runner-check"] if kind == "workflow" else ["preflight"])
+        events.append("agent")
+        clock[0] += 9
+        assert timeout == 1200
         assert "CAP_EVAL_VERDICT_FILE" not in env and "FSDP_EVAL_ROOT" not in env
         if kind == "workflow":
             assert cwd == work
@@ -276,39 +285,90 @@ def test_candidate_trains_with_public_inputs_without_final_verifier(
             assert "FSDP_EVAL_REQUIRE_TRAIN_SANDBOX" not in env
         assert str(task_path) not in prompt and str(probe) not in prompt
         assert "原生训练命令" in prompt and ".cap-eval-self-check" not in prompt
+        assert prompt.count("$fsdp-training-model-integration") == int(kind == "skill")
         return 0
 
     extracted = []
-    monkeypatch.setattr(runner, "validate_assets", lambda actual: actual == private_task)
-    monkeypatch.setattr(runner, "verification_command", lambda *args: pytest.fail("final verifier ran before delivery"))
+    events = []
+    clock = [0]
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    def preflight(actual, repo, directory, phase):
+        assert actual == private_task and repo == work / "training" and phase == "candidate"
+        events.append("preflight")
+        clock[0] += 13
+        return {"training_python_sha256": "1" * 64}
+
+    monkeypatch.setattr(runner, "runtime_preflight", preflight)
+    monkeypatch.setattr(runner, "host_verdict", lambda *args: pytest.fail("final verifier ran before delivery"))
     monkeypatch.setattr(runner, "checkout", checkout)
     monkeypatch.setattr(runner, "isolated_home", home)
     monkeypatch.setattr(runner, "codex_wrapper", sandbox)
     monkeypatch.setattr(runner, "cleanup_containers", lambda *_: None)
     monkeypatch.setattr(runner, "extract_skill", lambda *args: extracted.append(args))
     monkeypatch.setattr(runner, "workflow_digest", lambda src, dest: "test")
-    def wrap(argv, cwd, *, installing=False):
+    def wrap(argv, cwd):
         assert cwd == work
-        return ["install-in-container" if installing else "contained", *argv]
+        return ["contained", *argv]
 
     def install(argv, **kw):
-        assert argv[0] == "install-in-container" and kw["cwd"] == work
+        assert kw["cwd"] == work
+        if argv[0] == "contained":
+            assert argv[1:3] == [sys.executable, "-c"] and "require_installed" in argv[3]
+            events.append("runner-check")
+        else:
+            assert argv[:2] == [str(attempt / "sandbox-bin/codex"), "plugin"]
+            events.append("marketplace" if argv[2] == "marketplace" else "plugin")
+        clock[0] += 7
         return CompletedProcess(argv, 0)
 
     monkeypatch.setattr(runner, "candidate_runtime", lambda *a: nullcontext(wrap))
     monkeypatch.setattr(runner.subprocess, "run", install)
     monkeypatch.setattr(runner, "launch", launch)
     monkeypatch.setattr(runner, "save_usage", lambda *_: None)
-    monkeypatch.setattr(runner, "collect_patch", lambda *_: None)
+    monkeypatch.setattr(runner, "collect_patch", lambda *_: clock.__setitem__(0, clock[0] + 4))
 
     if not runtime_image_matches:
         with pytest.raises(ValueError, match="runtime image differs from the frozen experiment"):
             runner.candidate(kind, task_path, private_task, attempt, source)
+        assert not events and verifier.json_read(attempt / "candidate-timing.json")["agent_wall_seconds"] == 0
+        usage = verifier.json_read(attempt / "usage.json")
+        assert usage == verifier.json_read(attempt / "fsdp-no-model-call.json")
+        assert usage["source"] == "fsdp:no_model_call" and usage["requests"] == 0 and usage["by_model"] == {}
         return
     assert runner.candidate(kind, task_path, private_task, attempt, source) == 0
     assert bool(extracted) is (kind == "skill")
+    assert verifier.json_read(attempt / "sandbox-runtime.json")["host_dependencies"]["training_python_sha256"] == "1" * 64
+    phases = verifier.json_read(attempt / "candidate-timing.json")
+    assert phases == {"setup_seconds": 34 if kind == "workflow" else 13, "agent_wall_seconds": 9,
+                      "teardown_seconds": 4, "agent_dispatched": True}
     assert not (work / "training/.cap-eval-self-check").exists()
     assert not (attempt / "self-checks").exists()
+
+
+def test_fsdp_installs_the_manifest_skill_commit_or_frozen_directory(verifier, tmp_path, monkeypatch):
+    runner = import_module("run_trial")
+    repo = tmp_path / "repository"
+    repo.mkdir()
+    runner.git(repo, "init", "-q")
+    pkg = repo / runner.SKILL_PATH
+    pkg.mkdir(parents=True)
+    page = pkg / "SKILL.md"
+    commits = []
+    for version in ("first", "second"):
+        page.write_text("---\nname: fsdp-training-model-integration\n---\n" + version, encoding="utf-8")
+        runner.git(repo, "add", ".")
+        runner.git(repo, "-c", "user.name=CapEval", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", version)
+        commits.append(runner.git(repo, "rev-parse", "HEAD", capture_output=True, text=True).stdout.strip())
+    receipts = []
+    for version, sha in zip(("first", "second"), commits):
+        info = runner.extract_skill(repo, tmp_path / version, {"artifact_ref":"Ascend/FSDPTraining@" + sha})
+        assert info["source"] == sha and (Path(info["path"]) / "SKILL.md").read_text().endswith(version)
+        receipts.append(info["sha256"])
+    assert receipts[0] != receipts[1]
+    monkeypatch.setenv("CAP_EVAL_ARTIFACT", str(pkg))
+    pin = {"sha256": runner.path_digest(pkg)}
+    info = runner.extract_skill(repo, tmp_path / "local", {"kind":"skill", "harness":"codex", "artifact":pin})
+    assert info["sha256"] == pin["sha256"] and (Path(info["path"]) / "SKILL.md").read_bytes() == page.read_bytes()
 
 
 def test_candidate_and_gate_only_receive_assigned_npu_devices(verifier, tmp_path):
@@ -325,6 +385,7 @@ def test_candidate_and_gate_only_receive_assigned_npu_devices(verifier, tmp_path
     }
     coder = isolation.sandbox_command(spec, ["exec", "--sandbox", "workspace-write"])
     gate = isolation.training_command(spec, [sys.executable, "/internal-training.py", "check"])
+    resumed = isolation.sandbox_command(spec, ["exec", "--sandbox", "workspace-write", "resume", "--json"])
     review = isolation.sandbox_command(spec, ["exec", "--sandbox", "read-only",
                                                "--output-last-message", str(reviewed / "review.json")])
     for command in (coder, gate):
@@ -338,6 +399,9 @@ def test_candidate_and_gate_only_receive_assigned_npu_devices(verifier, tmp_path
     assert socket_mount in coder and socket_mount in review and socket_mount not in gate
     assert all(c[c.index("--network") + 1] == "none" for c in (coder, gate, review))
     assert isolation.bind(spec["auth"], reviewed.parents[2] / "reviewers/r1/.codex/auth.json", True)[1] in review
+    for command in (coder, resumed, review):
+        position = command.index("exec")
+        assert command[position + 1:position + 3] == ["-c", 'web_search="disabled"']
 
 
 def test_candidate_mount_rejects_private_probe_parent(verifier, tmp_path):
@@ -373,7 +437,7 @@ def test_verifier_receives_only_delivered_code_private_inputs_and_its_own_output
     case = tmp_path / "private.json"
     for name in ("weights", "turbo", "public", "private", "cann"):
         (tmp_path / name).mkdir()
-    verifier.json_write(case, {"devices": [4, 5], "weights": str(tmp_path / "weights"), "turbo": str(tmp_path / "turbo"),
+    verifier.json_write(case, {"devices": [4, 5], "ranks": 2, "weights": str(tmp_path / "weights"), "turbo": str(tmp_path / "turbo"),
                                "data": str(tmp_path / "public/train.json"), "probe": str(tmp_path / "private/probe.json"),
                                "python": sys.executable})
     info = tmp_path / "install.info"
@@ -383,13 +447,29 @@ def test_verifier_receives_only_delivered_code_private_inputs_and_its_own_output
     monkeypatch.setattr(isolation.shutil, "which", lambda _: "docker")
     monkeypatch.setattr(isolation, "device_groups", lambda _: [100])
     monkeypatch.setattr(isolation.os, "geteuid", lambda: 1000, raising=False)
-    _, _, cmd = isolation.verifier_command(["python", "verify.py"], case, attempt, out)
+    task = verifier.json_read(case)
+    ranks = out / "rank-output"
+    ranks.mkdir()
+    config = out / "effective.yaml"
+    config.touch()
+    _, _, cmd = isolation.verifier_command(task, repo, attempt, "observe.py", [str(config)], controls=[config], ranks=ranks)
     assert cmd[cmd.index("--network") + 1] == "none" and image in cmd
-    assert isolation.bind(repo, repo, True)[1] in cmd and isolation.bind(out, out)[1] in cmd
-    assert isolation.bind(case, case, True)[1] in cmd
+    assert isolation.bind(repo, repo, True)[1] in cmd and isolation.bind(config, config, True)[1] in cmd
+    assert isolation.bind(case, case, True)[1] not in cmd
     mounts = [arg for i, arg in enumerate(cmd) if i and cmd[i - 1] == "--mount"]
+    assert [arg for arg in mounts if not arg.endswith(",readonly")] == [isolation.bind(ranks, ranks)[1]]
     assert all("auth.json" not in arg and "model.sock" not in arg for arg in mounts)
     assert isolation.bind(attempt, attempt)[1] not in mounts
+    assert isolation.bind(out, out)[1] not in mounts
+    support = Path(isolation.__file__).parent
+    _, _, preflight = isolation.verifier_command(task, repo, attempt, "preflight.py", [])
+    for command in (preflight, cmd):
+        for name in ("observe.py", "observer_support.py", "reduce_checkpoint.py", "weights.py"):
+            assert isolation.bind(support / name, support / name, True)[1] in command
+        assert all("verdict.json" not in arg and "verify.py" not in arg for arg in command)
+        assert command[command.index("-m") - 1] == task["python"]
+        assert "--nproc-per-node=2" in command and "ASCEND_RT_VISIBLE_DEVICES=0,1" in command
+        assert "--read-only" in command and "--network" in command and image in command
 
 
 def test_candidate_mounts_public_data_and_hides_attempt_siblings(verifier, tmp_path, monkeypatch):
@@ -415,6 +495,7 @@ def test_candidate_mounts_public_data_and_hides_attempt_siblings(verifier, tmp_p
     monkeypatch.setattr(isolation, "CANN_ROOT", cann)
     monkeypatch.setattr(isolation, "CANN_INSTALL_INFO", info)
     monkeypatch.setattr(isolation, "image_id", lambda _: "sha256:test")
+    monkeypatch.setattr(isolation.subprocess, "check_output", lambda *args, **kwargs: "docker run [OPTIONS] IMAGE")
     monkeypatch.setattr(isolation, "device_groups", lambda _: [1000])
     monkeypatch.setattr(isolation.os, "geteuid", lambda: 1001, raising=False)
     monkeypatch.setattr(isolation.os, "getegid", lambda: 1001, raising=False)
@@ -426,6 +507,193 @@ def test_candidate_mounts_public_data_and_hides_attempt_siblings(verifier, tmp_p
     assert {str(public), str(train.parent)} <= destinations
     for path in (attempt, tmp_path / "data", *private_paths):
         assert str(path) not in destinations
+    assert str(codex) in destinations and str(codex.parent) not in destinations
+
+
+@pytest.mark.parametrize("exit_code,expected", [(0, "pass"), (1, "fail"), (70, "infra_error")])
+def test_host_judges_sealed_ranks_and_container_exit(verifier, tmp_path, monkeypatch, exit_code, expected):
+    task, rank = trial("full")
+    out = tmp_path / "verification"
+    repo = tmp_path / "training"
+    repo.mkdir()
+    monkeypatch.setattr(verifier, "pinned_config", lambda repo, task, out: out / "effective.yaml")
+    def train(repo, task, config, out):
+        ranks = out / "rank-output"
+        ranks.mkdir()
+        verifier.json_write(ranks / "rank-0.json", rank)
+        (out / "training.log").write_text("RuntimeError: training stopped", encoding="utf-8")
+        return exit_code
+
+    monkeypatch.setattr(verifier, "train", train)
+    verdict = verifier.host_verdict(task, repo, out)
+    assert verdict["verdict"] == expected and verdict["evidence_trust"] == "cooperative"
+    if exit_code == 0:
+        assert verdict["ranks"] == [rank]
+        sealed = out / "sealed-ranks/rank-0.json"
+        assert verifier.json_read(sealed) == rank and not (sealed.stat().st_mode & 0o200)
+        verifier.json_write(out / "rank-output/rank-0.json", {})
+        assert verifier.json_read(sealed) == rank
+
+
+@pytest.mark.parametrize("defect", ["missing", "foreign_receipt", "extra_rank", "directory", "hardlink", "malformed",
+                                     "duplicate_fields", "oversize", "nonfinite", "bad_metrics", "bad_vector", "bool_count",
+                                     "unexpected_field"])
+def test_invalid_rank_artifacts_are_submission_failures(verifier, tmp_path, monkeypatch, defect):
+    task, rank = trial("full")
+    out, repo = tmp_path / "verification", tmp_path / "training"
+    repo.mkdir()
+    monkeypatch.setattr(verifier, "pinned_config", lambda repo, task, out: out / "effective.yaml")
+    def train(repo, task, config, out):
+        ranks = out / "rank-output"
+        ranks.mkdir()
+        path = ranks / "rank-0.json"
+        if defect == "missing":
+            pass
+        elif defect == "directory":
+            path.mkdir()
+        elif defect == "hardlink":
+            source = tmp_path / "other.json"
+            verifier.json_write(source, rank)
+            os.link(source, path)
+        elif defect == "malformed":
+            path.write_bytes(b"{")
+        elif defect == "duplicate_fields":
+            path.write_text('{"rank":0,"rank":0}', encoding="utf-8")
+        elif defect == "oversize":
+            path.write_bytes(b" " * (verifier.MAX_RANK_BYTES + 1))
+        else:
+            if defect == "nonfinite":
+                rank["loss_after"] = float("nan")
+            if defect == "bad_metrics":
+                rank["metrics"] = ["unexpected"]
+            if defect == "bad_vector":
+                rank["probe_batches"] = {"not": "an array"}
+            if defect == "bool_count":
+                rank["optimizer_steps"] = True
+            if defect == "unexpected_field":
+                rank["verdict"] = "pass"
+            if defect == "foreign_receipt":
+                verifier.json_write(ranks / "verdict.json", {"verdict": "pass"})
+            if defect == "extra_rank":
+                verifier.json_write(ranks / "rank-1.json", rank)
+            path.write_text(json.dumps(rank), encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(verifier, "train", train)
+    verdict = verifier.host_verdict(task, repo, out)
+    assert (verdict["verdict"], verdict["diagnostic"]["code"]) == ("fail", "rank_evidence")
+    assert verdict["ranks"] == [] and verdict["evidence_trust"] == "cooperative"
+
+
+def test_rank_symlink_is_rejected_without_reading_target(verifier, tmp_path):
+    task, rank = trial("full")
+    outside = tmp_path / "outside.json"
+    verifier.json_write(outside, rank)
+    ranks = tmp_path / "rank-output"
+    ranks.mkdir()
+    try:
+        (ranks / "rank-0.json").symlink_to(outside)
+    except OSError as error:
+        pytest.skip(f"Creating filesystem links is unavailable: {error}")
+    with pytest.raises(verifier.InvalidRank, match="file type"):
+        verifier.sealed_reports(tmp_path, task)
+
+
+def test_dependency_failure_stops_before_agent_launch(verifier, tmp_path, monkeypatch):
+    runner = import_module("run_trial")
+    attempt = tmp_path / "runs/trials/task/native/1/attempt-0001"
+    attempt.mkdir(parents=True)
+    (tmp_path / "auth").touch()
+    private = tmp_path / "private"
+    private.mkdir()
+    case = private / "case.json"
+    task, _ = trial("full")
+    task.update(probe=str(private / "probe.json"), devices=[0], model="test", turbo="/turbo")
+    verifier.json_write(case, task)
+    verifier.json_write(attempt.parents[4] / "manifest.json", {"environment": {"candidate_runtime_image": "image"}})
+    for key, value in {"CAP_EVAL_ATTEMPT_DIR": attempt, "FSDP_EVAL_ROOT": tmp_path,
+                       "CAP_EVAL_TASK_ID": "task", "CAP_EVAL_MODEL": "test", "CAP_EVAL_TIMEOUT_SECONDS": "42",
+                       "FSDP_CODEX_AUTH": tmp_path / "auth"}.items():
+        monkeypatch.setenv(key, str(value))
+    monkeypatch.setattr(sys, "argv", ["run_trial.py", "candidate", "raw"])
+    monkeypatch.setattr(runner, "frozen_case", lambda *_: case)
+    monkeypatch.setattr(runner, "candidate_task", lambda t: t)
+    def checkout(_, repo):
+        repo.mkdir()
+        return "ab"
+    monkeypatch.setattr(runner, "checkout", checkout)
+    def sandbox(attempt, *args, **kwargs):
+        wrapper = attempt / "sandbox-bin"
+        wrapper.mkdir()
+        verifier.json_write(wrapper / "mounts.json", {"codex": "codex"})
+        verifier.json_write(attempt / "sandbox-runtime.json", {"image": "image"})
+        return wrapper
+
+    monkeypatch.setattr(runner, "codex_wrapper", sandbox)
+    monkeypatch.setattr(runner, "validate_assets", lambda _: {})
+    monkeypatch.setattr(runner, "verifier_command", lambda *a, **kw: ("docker", "preflight", []))
+    monkeypatch.setattr(runner, "run_container", lambda *a, **kw: 1)
+    monkeypatch.setattr(runner, "launch", lambda *a, **kw: pytest.fail("agent started after broken preflight"))
+    assert runner.main() == 70
+    assert verifier.json_read(attempt / "candidate-timing.json")["agent_wall_seconds"] == 0
+    assert (attempt / "candidate-preflight.log").is_file()
+
+
+@pytest.mark.parametrize("change", ["training_python_sha256", "fsdp_turbo_sha256", "weights_manifest_sha256",
+                                   "codex_sha256", "training_dependencies"])
+def test_verifier_rejects_mount_drift_before_applying_patch(verifier, tmp_path, monkeypatch, change):
+    runner = import_module("run_trial")
+    case = tmp_path / "case.json"
+    verifier.json_write(case, {})
+    identity = {"training_python_sha256": "1", "fsdp_turbo_sha256": "2", "weights_manifest_sha256": "3",
+                "codex_sha256": "4", "training_dependencies": {"torch": {"version": "2", "sha256": "5"}}}
+    verifier.json_write(tmp_path / "sandbox-runtime.json", {"engine": "docker", "verifier": "separate-container",
+                                                            "host_dependencies": identity})
+    monkeypatch.setenv("CAP_EVAL_VERDICT_FILE", str(tmp_path / "receipt.json"))
+    monkeypatch.setattr(runner, "checkout", lambda _, repo: repo.mkdir())
+    monkeypatch.setattr(runner, "runtime_preflight", lambda *args: {**identity, change: "different"})
+    monkeypatch.setattr(runner, "apply_delivery", lambda *a: pytest.fail("submitted code entered a drifting environment"))
+    assert runner.independent(case, tmp_path, tmp_path / "git") == 70
+    verdict = verifier.json_read(tmp_path / "receipt.json")
+    assert verdict["verdict"] == "infra_error" and verdict["diagnostic"]["attribution"] == "infrastructure"
+    assert verdict["isolation"]["host_dependencies"] == identity
+
+
+@pytest.mark.parametrize("problem", [None, "no_identity", "duplicate_identity", "missing_torch", "missing_sha",
+                                     "no_devices", "missing_codex_version"])
+def test_preflight_rejects_incomplete_runtime_receipts(verifier, tmp_path, monkeypatch, problem):
+    runner = import_module("run_trial")
+    (tmp_path / "sandbox-bin").mkdir()
+    verifier.json_write(tmp_path / "sandbox-bin/mounts.json", {"codex": str(tmp_path / "codex")})
+    digest = "b" * 64
+    record = dict.fromkeys(("codex_sha256", "codex_runtime_sha256", "training_python_sha256",
+                            "fsdp_turbo_sha256", "cann_install_info_sha256"), digest)
+    record.update(codex_version="codex-cli 1", training_python_version="3.12", npu_models=["910B3"],
+                  training_dependencies={k: {"version": "1", "sha256": digest} for k in runner.PACKAGES})
+    if problem == "missing_torch":
+        del record["training_dependencies"]["torch-npu"]
+    if problem == "missing_sha":
+        record["training_dependencies"]["torch"]["sha256"] = "unknown"
+    if problem == "no_devices":
+        record["npu_models"] = []
+    if problem == "missing_codex_version":
+        del record["codex_version"]
+    line = runner.RECEIPT_PREFIX + json.dumps(record) + "\n"
+    def container(*args, log, timeout):
+        count = 0 if problem == "no_identity" else 2 if problem == "duplicate_identity" else 1
+        log.write((line * count).encode())
+        return 0
+
+    weights = {"weights_manifest_sha256": digest, "weight_files_verified": 2}
+    monkeypatch.setattr(runner, "validate_assets", lambda _: weights)
+    monkeypatch.setattr(runner, "verifier_command", lambda *args, **kwargs: ("docker", "preflight-name", []))
+    monkeypatch.setattr(runner, "run_container", container)
+    task = {"turbo": "/turbo", "ranks": 1}
+    if problem:
+        with pytest.raises(OSError, match="runtime identity|fingerprints"):
+            runner.runtime_preflight(task, tmp_path / "baseline", tmp_path, "test")
+    else:
+        assert runner.runtime_preflight(task, tmp_path / "baseline", tmp_path, "test") == {**record, **weights}
 
 
 @pytest.mark.parametrize("spawns", [None, 0])

@@ -7,7 +7,7 @@ from typing import NamedTuple
 
 from .native_usage import read_native_usage
 from .storage import EvalError, now, read_json, write_json
-from .usage import route_usage, validate_usage_details
+from .usage import by_model, known_no_write_charge, route_usage, validate_usage_details
 
 
 VERDICTS = {"pass", "fail", "pending", "infra_error"}
@@ -41,6 +41,19 @@ def slots(manifest: dict):
                 yield Slot(task["id"], candidate["id"], repeat)
 
 
+def execution_order(manifest: dict):
+    if manifest.get("schedule", "listed") == "listed":
+        yield from slots(manifest)
+        return
+    candidates = [c["id"] for c in manifest["candidates"]]
+    tasks = manifest["tasks"]
+    for repeat in range(manifest["repeats"]):
+        for position in range(len(candidates)):
+            for index, task in enumerate(tasks):
+                candidate = candidates[(position + repeat + index) % len(candidates)]
+                yield Slot(task["id"], candidate, repeat + 1)
+
+
 def slot_path(run_dir: Path, slot: Slot) -> Path:
     return run_dir / "trials" / slot.task_id / slot.candidate_id / str(slot.repeat)
 
@@ -72,6 +85,20 @@ def validate_usage(value) -> dict:
             if not 0 <= cache["read_input_tokens"] <= cache["measured_input_tokens"] <= counts["input_tokens"]:
                 raise EvalError(f"Cache use for {model} exceeds the corresponding input count")
     validate_usage_details(value)
+    if value["source"] in ("codex", "codex_rollouts", "mindspeed_codex_native"):
+        samples = value.get("observations", [])
+        corrected = []
+        for sample in samples:
+            raw = sample.get("raw_usage")
+            if isinstance(raw, dict) and "input_tokens" in raw:
+                if raw.get("cached_input_tokens") is None and sample["cache_read_input_tokens"] == 0:
+                    sample = {**sample, "cache_read_input_tokens": None, "uncached_input_tokens": None}
+                if (raw.get("cache_write_input_tokens") is None and sample["cache_write_input_tokens"] == 0
+                        and not known_no_write_charge(sample["model"], sample)):
+                    sample = {**sample, "cache_write_input_tokens": None, "uncached_input_tokens": None}
+            corrected.append(sample)
+        if corrected != samples:
+            return {**value, "observations": corrected, "by_model": by_model(corrected)}
     return value
 
 
@@ -84,7 +111,7 @@ def read_usage(path: Path) -> dict:
         return unknown_usage(f"Invalid {path.name}: {exc}")
 
 
-def candidate_usage(directory: Path, model: str, settings: dict, *, partial: bool = False) -> dict:
+def candidate_usage(directory: Path, model: str, settings: dict, *, partial: bool = False, trusted_file=False) -> dict:
     usage = read_usage(directory / "usage.json")
     log = directory / "candidate.stdout.log"
     if "format" in settings and log.is_file():
@@ -92,17 +119,33 @@ def candidate_usage(directory: Path, model: str, settings: dict, *, partial: boo
             native = validate_usage(read_native_usage(log, {"model": model, **settings}, partial=partial))
         except (EvalError, OSError, ValueError) as exc:
             native = unknown_usage(f"Invalid native usage log: {exc}")
+        if not trusted_file and (native.get("observations") or native.get("reported_amounts")):
+            return {**native, "provenance": "native_cli"}
         if usage["coverage"] == "unknown" and (native["coverage"] != "unknown" or not usage.get("requests")):
             return native
         if native.get("reported_amounts") and not usage.get("reported_amounts"):
             usage = {**usage, "reported_amounts": native["reported_amounts"]}
     usage = route_usage(usage, settings)
-    if partial and usage["coverage"] == "complete":
-        usage = {
+    if usage["coverage"] != "unknown" and not trusted_file:
+        usage = {**usage, "provenance": "command_reported"}
+    return incomplete_usage(usage) if partial else usage
+
+
+def incomplete_usage(usage):
+    if usage["coverage"] == "complete":
+        return {
             **usage, "coverage": "partial" if usage["by_model"] else "unknown",
             "reason": "The candidate did not finish before usage coverage could be confirmed",
         }
     return usage
+
+
+def interrupted_usage(path, manifest, task, candidate):
+    settings = candidate.get("usage", {})
+    if task.get("sandbox"):
+        return incomplete_usage(route_usage(read_usage(path / "usage.json"), settings))
+    return candidate_usage(path, candidate.get("model", manifest["model"]), settings, partial=True,
+                           trusted_file=bool(task.get("adapter")))
 
 
 def evidence_path(value) -> PurePosixPath:
@@ -134,12 +177,13 @@ def record_identity(manifest: dict, slot: Slot, number: int) -> dict:
 def interrupted_record(path: Path, identity: dict, manifest: dict) -> dict:
     reason = "Attempt was interrupted before its record was written"
     candidate = next(entry for entry in manifest["candidates"] if entry["id"] == identity["candidate_id"])
+    task = next(entry for entry in manifest["tasks"] if entry["id"] == identity["task_id"])
     return {
         **identity,
         "source": "interrupted",
         "verdict": "infra_error",
         "reason": reason,
-        "usage": candidate_usage(path, manifest["model"], candidate.get("usage", {}), partial=True),
+        "usage": interrupted_usage(path, manifest, task, candidate),
         "verifier_usage": read_usage(path / "verifier-usage.json") if (path / "verifier-usage.json").exists() else None,
         "evidence": sorted(entry.name for entry in path.iterdir()),
     }
@@ -149,6 +193,7 @@ def read_attempts(run_dir: Path, manifest: dict, slot: Slot, *, finalize_interru
     path = slot_path(run_dir, slot)
     if not path.exists():
         return []
+    adapter = next((task.get("adapter") for task in manifest["tasks"] if task["id"] == slot.task_id), None)
     attempts = []
     for child in sorted(path.iterdir()):
         match = ATTEMPT_NAME.fullmatch(child.name)
@@ -165,15 +210,24 @@ def read_attempts(run_dir: Path, manifest: dict, slot: Slot, *, finalize_interru
                 raise EvalError(f"Attempt identity differs from the manifest: {record_path}")
             if not isinstance(record.get("verdict"), str) or record["verdict"] not in VERDICTS:
                 raise EvalError(f"Invalid attempt verdict: {record_path}")
-            validate_usage(record.get("usage"))
+            if isinstance(record.get("execution"), dict) and record["execution"].get("backend") == "benchflow":
+                from .benchflow_backend import restore_native_record
+                candidate = next(c for c in manifest["candidates"] if c["id"] == slot.candidate_id)
+                restore_native_record(record, child, candidate.get("usage", {}))
+            record["usage"] = validate_usage(record.get("usage"))
             if record.get("verifier_usage") is not None:
-                validate_usage(record["verifier_usage"])
+                record["verifier_usage"] = validate_usage(record["verifier_usage"])
             evidence_list(record.get("evidence", []))
         else:
             record = interrupted_record(child, identity, manifest)
             if finalize_interrupted:
                 record["finished_at"] = now()
                 write_json(record_path, record)
+        # Older runner records used duration_seconds for the whole adapter command. Its frozen
+        # task identifies the clock even when the remote phase receipt was lost.
+        if adapter in ("a2", "fsdp-onboarding") and record.get("source") in ("run", "interrupted"):
+            if isinstance(record.setdefault("execution", {}), dict):
+                record["execution"].setdefault("duration_scope", "adapter_wall")
         judgment_path = child / "judgment.json"
         if judgment_path.is_file():
             judgment = read_json(judgment_path)

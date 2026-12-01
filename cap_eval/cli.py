@@ -13,7 +13,7 @@ from .report import write_report
 from .runner import run_trials
 from .native_usage import read_native_usage
 from .pricing import load_prices, summarize_pricing, validate_prices
-from .storage import EvalError, json_digest, run_lock, write_json, write_text
+from .storage import EvalError, json_digest, read_json, run_lock, write_json, write_text
 from .crossrun import compare_runs, comparison_markdown
 from .litellm import import_catalog
 from .trials import validate_usage
@@ -27,6 +27,7 @@ def create_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="Create or resume a run")
     run.add_argument("config", type=Path, help="Evaluation YAML configuration")
     run.add_argument("--only", action="append", default=[], metavar="CANDIDATE", help="Execute only the named candidate (repeatable)")
+    run.add_argument("--jobs", type=int, default=1, help="Parallel slots with disjoint resources; default 1")
     run.add_argument("-o", "--output", "--run-dir", type=Path, help="Run directory")
     mode = run.add_mutually_exclusive_group()
     mode.add_argument("--prepare-only", action="store_true", help="Write the manifest and snapshots without executing trials")
@@ -41,6 +42,8 @@ def create_parser() -> argparse.ArgumentParser:
     compare.add_argument("--arm", action="append", required=True, metavar="LABEL=DIRECTORY:CANDIDATE")
     compare.add_argument("--baseline", help="Baseline label (defaults to the first arm)")
     compare.add_argument("--prices", help="Reprice every arm with the same snapshot")
+    for cmd in (report, compare):
+        cmd.add_argument("--exploratory", action="store_true", help="Show descriptive deltas with incomplete isolation evidence")
     compare.add_argument("-o", "--output", type=Path, help="Write comparison.json and comparison.md")
 
     freeze = commands.add_parser("freeze-prices", help="Freeze selected models from a local LiteLLM price catalog")
@@ -83,6 +86,8 @@ def new_run_path(config: Path) -> Path:
 
 
 def run_from_config(args: argparse.Namespace) -> Path:
+    if args.jobs < 1:
+        raise EvalError("--jobs must be at least 1")
     plan = load_plan(args.config)
     unknown = set(args.only) - {c["id"] for c in plan.manifest["candidates"]}
     if unknown:
@@ -95,7 +100,12 @@ def run_from_config(args: argparse.Namespace) -> Path:
     with run_lock(run_dir):
         prepare_run(plan, run_dir)
         if not args.prepare_only:
-            run_trials(run_dir, plan, retry_infra=args.retry_infra, only=set(args.only))
+            scope_path = run_dir / "execution-scope.json"
+            selected = set(args.only) or {c["id"] for c in plan.manifest["candidates"]}
+            if scope_path.is_file():
+                selected.update(read_json(scope_path)["selected"])
+            write_json(scope_path, {"manifest_fingerprint": plan.manifest["fingerprint"], "selected": sorted(selected)})
+            run_trials(run_dir, plan, retry_infra=args.retry_infra, only=set(args.only), jobs=args.jobs)
         write_report(run_dir, plan.manifest)
     return run_dir
 
@@ -108,7 +118,7 @@ def update_run(args: argparse.Namespace) -> Path:
             raise EvalError("Use a report output directory outside the source run")
         destination.mkdir(parents=True, exist_ok=True)
         prices = load_prices(args.prices) if args.prices else None
-        write_report(run_dir, load_manifest(run_dir), prices=prices, destination=destination)
+        write_report(run_dir, load_manifest(run_dir), prices=prices, destination=destination, exploratory=args.exploratory)
         return destination
     with run_lock(run_dir):
         manifest = load_manifest(run_dir)
@@ -119,7 +129,7 @@ def update_run(args: argparse.Namespace) -> Path:
             slot = known_slot(manifest, args.task, args.candidate, args.repeat)
             judge(run_dir, manifest, slot, args.verdict, args.reason, args.evidence)
         prices = load_prices(args.prices) if getattr(args, "prices", None) else None
-        write_report(run_dir, manifest, prices=prices)
+        write_report(run_dir, manifest, prices=prices, exploratory=getattr(args, "exploratory", False))
     return run_dir
 
 
@@ -152,7 +162,8 @@ def main(argv: list[str] | None = None) -> int:
     args = create_parser().parse_args(argv)
     try:
         if args.command == "compare":
-            result = compare_runs(args.arm, args.baseline, load_prices(args.prices) if args.prices else None)
+            result = compare_runs(args.arm, args.baseline, load_prices(args.prices) if args.prices else None,
+                                  exploratory=args.exploratory)
             output = comparison_markdown(result)
             if args.output:
                 destination = args.output.resolve()
@@ -164,7 +175,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(destination / "comparison.md")
             else:
                 print(output)
-            return 2 if result["status"] == "incompatible" else 0
+            return 2 if result["status"] == "incompatible" or (
+                not args.exploratory and result["status"] != "compatible") else 0
         if args.command == "freeze-prices":
             if args.catalog.resolve() == args.output.resolve():
                 raise EvalError("Output must be different from the source catalog")

@@ -1,19 +1,18 @@
-"""Run the native FSDPTraining trainer and judge independently collected evidence."""
+"""Judge cooperative rank observations on the host after the offline trainer exits."""
 
 import argparse
 import copy
-from itertools import groupby
 import json
 import math
 import os
 from pathlib import Path
 import re
-import signal
+import stat
 import subprocess
 import sys
-from unicodedata import normalize
 
 import yaml
+from observer_support import check_sft_labels, json_read, json_write
 
 from weights import digest
 
@@ -25,69 +24,16 @@ class InvalidSubmission(ValueError):
 
 
 OUTPUT_MARKER = ".fsdp-verifier-output"
-
-
-def json_read(path):
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def json_write(path, value):
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    temporary.replace(path)
+MAX_RANK_BYTES = 1024 * 1024
 
 
 def finite(number):
-    return type(number) in (int, float) and math.isfinite(number)
+    return (type(number) is int and -(2**63) <= number < 2**63
+            or type(number) is float and math.isfinite(number))
 
 
 def finding(code, message, *, rank=None, expected, observed):
     return {"code": code, "message": message, "rank": rank, "expected": expected, "observed": observed}
-
-
-def sft_text(text):
-    return " ".join(normalize("NFC", text).split())
-
-
-def check_sft_labels(input_ids, labels, attention_mask, *, decode, examples, stop_ids, context_ids):
-    """Check target spans in the unshifted labels consumed by the native trainer."""
-    if len(input_ids) != len(labels) or (attention_mask is not None and len(labels) != len(attention_mask)):
-        return "input_ids, labels, and attention_mask must have matching lengths"
-    if not all(type(token) is int and token >= 0 for token in input_ids) or not all(
-        type(token) is int and (token >= 0 or token == -100) for token in labels
-    ):
-        return "expected integer token IDs and -100 for ignored labels"
-    supervised = [index for index, label in enumerate(labels) if label != -100]
-    if not supervised:
-        return "no supervised assistant tokens"
-    if supervised[0] == 0:
-        return "assistant target needs a masked prompt"
-    if any(labels[index] != input_ids[index] for index in supervised):
-        return "supervised labels must match their input token IDs"
-    if attention_mask is not None and any(attention_mask[index] != 1 for index in supervised):
-        return "padding or an attention-masked position is supervised"
-    if any(labels[index] in context_ids for index in supervised):
-        return "an image or other special context token is supervised"
-
-    previous_end = 0
-    for value, positions in groupby(enumerate(labels), key=lambda item: item[1] != -100):
-        if not value:
-            continue
-        span = list(positions)
-        start, end = span[0][0], span[-1][0] + 1
-        target_ids = labels[start:end]
-        stop = next((index for index, token in enumerate(target_ids) if token in stop_ids), len(target_ids))
-        after_stop = target_ids[stop + 1:]
-        if any(token in stop_ids for token in after_stop):
-            return "multiple stop tokens are supervised for one assistant target"
-        if after_stop and sft_text(decode(after_stop)):
-            return "non-whitespace target tokens follow a supervised stop token"
-        answer = sft_text(decode(target_ids[:stop]))
-        context = sft_text(decode(input_ids[previous_end:start]))
-        if not answer or not any(question in context and answer == expected for question, expected in examples):
-            return "supervised tokens do not match the assistant target for the fixed prompt"
-        previous_end = end
-    return None
 
 
 def judge(task, reports):
@@ -141,7 +87,7 @@ def judge(task, reports):
                 break
         before, after = report.get("loss_before"), report.get("loss_after")
         drop = (before - after) / before if finite(before) and finite(after) and before > 0 else None
-        if drop is None or after >= before or drop < task["min_relative_drop"]:
+        if not finite(drop) or after < 0 or after >= before or drop < task["min_relative_drop"]:
             reject("probe_loss_drop", "fixed-batch loss did not decrease enough",
                    {"min_relative_drop": task["min_relative_drop"], "loss_must_decrease": True},
                    {"loss_before": before if finite(before) else None,
@@ -169,12 +115,12 @@ def judge(task, reports):
 
 
 def read_submission(path):
-    if not path.is_file() or path.is_symlink():
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 2_000_000:
         raise InvalidSubmission("Deliver onboarding.yaml at the FSDPTraining repository root",
                                 invalid_fields=["onboarding.yaml"])
     try:
         config = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (UnicodeError, yaml.YAMLError) as error:
+    except (UnicodeError, yaml.YAMLError, RecursionError) as error:
         raise InvalidSubmission(f"Invalid onboarding.yaml: {error}", invalid_fields=["onboarding.yaml"]) from error
     if not isinstance(config, dict):
         raise InvalidSubmission("onboarding.yaml must contain a configuration mapping",
@@ -254,7 +200,7 @@ def pinned_config(repo, task, out):
         ):
             basic = dataset.setdefault("basic_parameters", {})
             basic.update(dataset=samples, dataset_dir=str(source.parent),
-                         cutoff_len=task["sequence_length"], cache_dir=str(out / "data-cache" / source.stem),
+                         cutoff_len=task["sequence_length"], cache_dir=f"/tmp/capeval-data-cache/{source.stem}",
                          max_samples=None)
             dataset.setdefault("preprocess_parameters", {})["model_name_or_path"] = task["weights"]
         data["val_dataset_param"] = probe
@@ -280,6 +226,10 @@ def validate_dataset_manifest(manifest, expected):
         path = (manifest.parent / name).resolve()
         if not path.is_relative_to(manifest.parent.resolve()) or not path.is_file() or digest(path) != checksum:
             raise OSError(f"Fixed dataset file differs: {name}")
+    actual = {p.relative_to(manifest.parent).as_posix() for p in manifest.parent.rglob("*")
+              if p.is_file() or p.is_symlink()}
+    if actual != {*document["files"], manifest.name}:
+        raise OSError("Dataset directory contains files outside the frozen manifest")
     return document
 
 
@@ -292,10 +242,18 @@ def validate_assets(task):
         raise OSError("Weight manifest changed after task preparation")
     if manifest["model"] != task["model"] or not manifest["revision"].startswith(task["revision"]):
         raise OSError("Cached model revision differs from the task")
+    files = set()
     for row in manifest["files"]:
-        path = (weights / row["path"]).resolve()
-        if not path.is_relative_to(weights.resolve()) or not path.is_file() or path.stat().st_size != row["size"]:
-            raise OSError(f"Missing or incomplete weight file: {row['path']}")
+        relative = Path(row["path"])
+        path = weights / relative
+        if (relative.is_absolute() or ".." in relative.parts or relative in files or path.is_symlink()
+                or path.resolve() != weights.resolve() / relative or not path.is_file()
+                or path.stat().st_size != row["size"] or digest(path) != row["sha256"]):
+            raise OSError(f"Missing or altered weight file: {relative}")
+        files.add(relative)
+    actual = {p.relative_to(weights) for p in weights.rglob("*") if p.is_file() or p.is_symlink()}
+    if files | {Path("manifest.json")} != actual:
+        raise OSError("Weight directory contains files outside the frozen manifest")
     config = json_read(weights / "config.json")
     if config["model_type"] != task["model_type"]:
         raise OSError("Official config has a different architecture than the task")
@@ -312,40 +270,114 @@ def validate_assets(task):
         private = validate_dataset_manifest(probe.with_name("manifest.json"), task["probe_manifest_sha256"])
         if set(public["row_indices"]).intersection(private["row_indices"]):
             raise OSError("Final verification probe samples overlap candidate training samples")
+    return {"weights_manifest_sha256": task["weights_sha256"], "weight_files_verified": len(files)}
 
 
 def train(repo, task, config, out):
-    script = Path(__file__).with_name("observe.py")
-    argv = [task["python"], "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
-            f"--nproc-per-node={task['ranks']}", str(script), str(config)]
-    devices = range(task["ranks"]) if os.environ.get("CAP_EVAL_NPU_RENUMBERED") == "1" else task["devices"]
-    environment = {**os.environ, "ASCEND_RT_VISIBLE_DEVICES": ",".join(map(str, devices)),
-                   "FSDP_OBSERVE_DIR": str(out), "FSDP_OBSERVE_WEIGHTS": task["weights"],
-                   "FSDP_OBSERVE_TRAIN_DATA": task["data"], "FSDP_OBSERVE_PROBE_DATA": task["probe"],
-                   "PYTHONPATH": os.pathsep.join((str(repo), task["turbo"])), "PYTHONDONTWRITEBYTECODE": "1",
-                   "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"}
-    environment.setdefault("HCCL_CONNECT_TIMEOUT", "120")
-    def interrupted(signum, frame):
-        raise InterruptedError("Host stopped the training verifier")
+    from isolation import run_container, verifier_command
 
-    previous = signal.signal(signal.SIGTERM, interrupted)
+    ranks = out / "rank-output"
+    ranks.mkdir()
+    controls = [config]
+    if task["modality"] == "vision":
+        controls.append(out / "resolved-probe.json")
+    docker, name, argv = verifier_command(task, repo, out.parent, "observe.py", [str(config)],
+                                          controls=controls, ranks=ranks)
+    with (out / "training.log").open("xb") as log:
+        try:
+            return run_container(argv, docker, name, log=log, timeout=task["train_timeout"])
+        except subprocess.TimeoutExpired:
+            raise InvalidSubmission("Native short training ran out of time") from None
+
+
+class InvalidRank(ValueError):
+    pass
+
+
+def parse_rank(path, task):
+    """Open only small regular files from a stopped container, without following links."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_RANK_BYTES:
+        raise InvalidRank(f"Invalid rank file type, link count or size: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+            raise InvalidRank(f"Rank file changed before sealing: {path.name}")
+        raw = stream.read(MAX_RANK_BYTES + 1)
+    if len(raw) > MAX_RANK_BYTES:
+        raise InvalidRank(f"Rank file exceeds the size limit: {path.name}")
+
+    def unique(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise InvalidRank(f"Duplicate JSON fields: {path.name}")
+        return value
+
     try:
-        with (out / "training.log").open("w", encoding="utf-8") as log:
-            with subprocess.Popen(argv, cwd=repo, env=environment, stdout=log, stderr=subprocess.STDOUT,
-                                  start_new_session=True) as process:
-                try:
-                    return process.wait(timeout=task["train_timeout"])
-                except subprocess.TimeoutExpired:
-                    raise InvalidSubmission("Native short training ran out of time") from None
-                finally:
-                    if process.poll() is None:
-                        os.killpg(process.pid, signal.SIGTERM)
-                        try:
-                            process.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            os.killpg(process.pid, signal.SIGKILL)
-    finally:
-        signal.signal(signal.SIGTERM, previous)
+        report = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise InvalidRank(f"Malformed rank JSON: {path.name}") from error
+    counters = ("rank", "world_size", "layers", "sharded_modules", "optimizer_steps", "adapters",
+                "base_trainable", "frozen_base", "base_changed", "adapter_changed")
+    booleans = ("official_weights", "vision_forward")
+    scalars = ("loss_before", "loss_after")
+    vectors = ("probe_batches", "probe_batches_after")
+    expected = {*counters, *booleans, *scalars, *vectors, "metrics", "sft_labels", "model_type"}
+
+    def counter(value):
+        return type(value) is int and 0 <= value < 2**63
+
+    def scalar(value):
+        return value is None or finite(value)
+
+    if not isinstance(report, dict) or report.keys() != expected:
+        raise InvalidRank(f"Unexpected rank fields: {path.name}")
+    if (not all(counter(report[k]) for k in counters) or not all(type(report[k]) is bool for k in booleans)
+            or not all(scalar(report[k]) for k in scalars)
+            or not isinstance(report["model_type"], str) or len(report["model_type"]) > 200):
+        raise InvalidRank(f"Invalid scalar rank observation: {path.name}")
+    for key in vectors:
+        values = report[key]
+        if (not isinstance(values, list) or len(values) > 4096
+                or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in values)):
+            raise InvalidRank(f"Invalid fixed-probe digests: {path.name}")
+    metrics = report["metrics"]
+    if (not isinstance(metrics, list) or len(metrics) > task["steps"]
+            or not all(isinstance(s, dict) and s.keys() == {"step", "loss", "grad_norm"}
+                       and counter(s["step"]) and scalar(s["loss"]) and scalar(s["grad_norm"]) for s in metrics)):
+        raise InvalidRank(f"Invalid step metrics: {path.name}")
+    audit = report["sft_labels"]
+    if (not isinstance(audit, dict) or audit.keys() != {"probe_batches", "training_batches", "first_error"}
+            or not counter(audit["probe_batches"]) or not counter(audit["training_batches"])
+            or (audit["first_error"] is not None
+                and not (isinstance(audit["first_error"], str) and len(audit["first_error"]) <= 2048))):
+        raise InvalidRank(f"Invalid SFT label observations: {path.name}")
+    return report
+
+
+def sealed_reports(out, task):
+    supplied = out / "rank-output"
+    expected = [f"rank-{rank}.json" for rank in range(task["ranks"])]
+    if supplied.is_symlink() or not supplied.is_dir():
+        raise InvalidRank("Missing rank output directory")
+    with os.scandir(supplied) as entries:
+        for entry in entries:
+            if entry.name not in expected:
+                raise InvalidRank("Unexpected file in rank output")
+    sealed = out / "sealed-ranks"
+    sealed.mkdir(mode=0o700)
+    reports = []
+    for name in expected:
+        try:
+            report = parse_rank(supplied / name, task)
+        except FileNotFoundError:
+            raise InvalidRank(f"Missing rank output: {name}") from None
+        path = sealed / name
+        json_write(path, report)
+        path.chmod(0o444)
+        reports.append(json_read(path))
+    return reports
 
 
 def training_failure(log, returncode):
@@ -398,14 +430,20 @@ def training_failure(log, returncode):
             expected={"returncode": 0}, observed={"returncode": returncode})}
 
 
-def receipt(verdict, reason, *, diagnostic=None, errors=(), ranks=()):
+def receipt(verdict, reason, *, diagnostic=None, errors=(), ranks=(), trainer_returncode=None):
     return {"schema_version": 1, "verdict": verdict, "reason": reason,
-            "diagnostic": diagnostic, "errors": list(errors), "ranks": list(ranks)}
+            "trainer_returncode": trainer_returncode,
+            "evidence_trust": "cooperative", "diagnostic": diagnostic, "errors": list(errors), "ranks": list(ranks)}
 
 
-def check(task_path, repo, out):
-    task = json_read(task_path)
-    validate_assets(task)
+def setup_failure(error):
+    reason = str(error)
+    diagnostic = {"stage": "setup", "attribution": "infrastructure", **finding(
+        "verification_setup", reason, expected={"ready": True}, observed={"ready": False})}
+    return receipt("infra_error", reason, diagnostic=diagnostic, errors=[reason])
+
+
+def check(task, repo, out):
     config = pinned_config(repo, task, out)
     try:
         returncode = train(repo, task, config, out)
@@ -415,23 +453,50 @@ def check(task_path, repo, out):
             "training_timeout", reason, expected={"timeout_seconds": task["train_timeout"]},
             observed={"timed_out": True})}
         return receipt("fail", reason, diagnostic=diagnostic, errors=[reason])
-    reports = [json_read(out / f"rank-{rank}.json") for rank in range(task["ranks"])
-               if (out / f"rank-{rank}.json").is_file()]
+    if returncode == 70:
+        raise OSError("The offline training container could not start; see training.log")
+    if returncode:
+        diagnostic = {**training_failure(out / "training.log", returncode), "attribution": "unknown"}
+        return receipt("fail", diagnostic["message"], diagnostic=diagnostic, errors=[diagnostic["message"]],
+                       trainer_returncode=returncode)
+    try:
+        reports = sealed_reports(out, task)
+    except InvalidRank as error:
+        reason = str(error)
+        diagnostic = {"stage": "acceptance", "attribution": "unknown", **finding(
+            "rank_evidence", reason, expected={"ranks": task["ranks"]}, observed={"valid": False})}
+        return receipt("fail", reason, diagnostic=diagnostic, errors=[reason], trainer_returncode=returncode)
     findings = judge(task, reports)
-    if not returncode and not findings:
-        drop = min(100 * (r["loss_before"] - r["loss_after"]) / r["loss_before"] for r in reports)
-        return {**receipt("pass", "Verified short training", ranks=reports),
+    if not findings:
+        drop = 100 * min((r["loss_before"] - r["loss_after"]) / r["loss_before"] for r in reports)
+        return {**receipt("pass", "Verified short training", ranks=reports, trainer_returncode=returncode),
                 "metrics": {"min_rank_probe_loss_drop_percent": drop, "optimizer_steps": task["steps"]}}
-    if returncode:
-        diagnostic = training_failure(out / "training.log", returncode)
-    else:
-        primary = next((issue for issue in findings if issue["code"] == "sft_labels"), findings[0])
-        diagnostic = {"stage": "acceptance", **primary}
-    diagnostic["attribution"] = "unknown"
+    primary = next((issue for issue in findings if issue["code"] == "sft_labels"), findings[0])
+    diagnostic = {"stage": "acceptance", "attribution": "unknown", **primary}
     errors = [item["message"] for item in findings]
-    if returncode:
-        errors.insert(0, diagnostic["message"])
-    return receipt("fail", diagnostic["message"], diagnostic=diagnostic, errors=errors, ranks=reports)
+    return receipt("fail", diagnostic["message"], diagnostic=diagnostic, errors=errors, ranks=reports,
+                   trainer_returncode=returncode)
+
+
+def host_verdict(task, repo, out):
+    if repo.is_relative_to(out):
+        raise ValueError("Verification output must not contain the training repository")
+    out.mkdir(parents=True, exist_ok=True)
+    if out.is_symlink() or any(out.iterdir()):
+        raise ValueError("Verification requires an empty host-owned output directory")
+    (out / OUTPUT_MARKER).touch(exist_ok=False)
+    try:
+        result = check(task, repo, out)
+    except InvalidSubmission as error:
+        reason = str(error)
+        diagnostic = {"stage": "submission", "attribution": "submission", **finding(
+            "onboarding_config", reason, expected={"path": "onboarding.yaml", "valid": True},
+            observed={"exists": (repo / "onboarding.yaml").is_file(), "valid": False,
+                      "invalid_fields": error.invalid_fields})}
+        result = receipt("fail", reason, diagnostic=diagnostic, errors=[reason])
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        result = setup_failure(error)
+    return result
 
 
 def main():
@@ -441,31 +506,16 @@ def main():
     parser.add_argument("--repo", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
-    out = args.out.resolve()
-    repo = args.repo.resolve()
-    if repo.is_relative_to(out):
-        parser.error("Verification output must not contain the training repository")
+    out = args.out.absolute()
+    if out.is_symlink() or out.exists() and (not out.is_dir() or any(out.iterdir())):
+        parser.error("Verification requires an empty host-owned output directory")
     out.mkdir(parents=True, exist_ok=True)
-    if any(out.iterdir()):
-        parser.error("Verification requires an empty output directory")
     try:
-        (out / OUTPUT_MARKER).touch(exist_ok=False)
-    except FileExistsError:
-        parser.error("Verification is already running in this output directory")
-    try:
-        result = check(args.task.resolve(), repo, out)
-    except InvalidSubmission as error:
-        reason = str(error)
-        diagnostic = {"stage": "submission", "attribution": "submission", **finding(
-            "onboarding_config", reason, expected={"path": "onboarding.yaml", "valid": True},
-            observed={"exists": (repo / "onboarding.yaml").is_file(), "valid": False,
-                      "invalid_fields": error.invalid_fields})}
-        result = receipt("fail", reason, diagnostic=diagnostic, errors=[reason])
-    except (OSError, KeyError, TypeError, ValueError) as error:
-        reason = str(error)
-        diagnostic = {"stage": "setup", "attribution": "infrastructure", **finding(
-            "verification_setup", reason, expected={"ready": True}, observed={"ready": False})}
-        result = receipt("infra_error", reason, diagnostic=diagnostic, errors=[reason])
+        task = json_read(args.task)
+        validate_assets(task)
+        result = host_verdict(task, args.repo.resolve(), out)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        result = setup_failure(error)
     json_write(out / "verdict.json", result)
     print(result["reason"], flush=True)
     return {"pass": 0, "fail": 1, "infra_error": 70}[result["verdict"]]

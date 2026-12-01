@@ -12,7 +12,7 @@ cap-eval report <run-dir>
 
 运行目录包含固定的 `manifest.json`、逐次试验和 `report.json`、`report.md`。重用同一目录会核对配置、输入和声明的文件摘要。需要在修复环境后重跑无效试验时，使用 `run --retry-infra`。曾经失败且已有效验收的试验仍保留。
 
-报告分别列出候选执行和独立验收的耗时。命令任务的执行耗时包括启动脚本准备和远程调度。BenchFlow 使用原生的 `agent_execution` 和 `verifier` 耗时。每个任务、每个候选取各轮最后一次尝试计算通过率。耗时对比使用正常交付且通过验收的轮次，每题取中位数。旧归档缺少的数值留空。
+报告分别列出候选执行和验收耗时。受控 Docker、A2 和 FSDP 还记录环境准备、Agent 执行与收尾。普通宿主命令只能测量整个命令的耗时。逐题通过率的分母为通过或失败的有效验收次数，环境故障、待验收和未执行的轮次另列。报告用正常交付且通过的轮次计算耗时中位数，用全部候选尝试（包括失败和重试）计算每次通过消耗的 token、费用和时间。
 
 - `run --prepare-only` 创建固定的清单和初始输入。
 - `import <run-dir> <results.json>` 导入该清单下的外部运行。结果文件包含 `manifest_fingerprint` 和 `records`。每条记录提供 `task_id`、`candidate_id`、`repeat`、`verdict` 及可选的 `usage` 和 `evidence`。
@@ -20,7 +20,31 @@ cap-eval report <run-dir>
 
 命令候选在该次试验的工作目录运行。任务提示在 `CAP_EVAL_PROMPT_FILE`，用量写到 `CAP_EVAL_USAGE_FILE`。独立验收命令向 `CAP_EVAL_VERDICT_FILE` 写入 `{"verdict":"pass"}` 或 `{"verdict":"fail"}`。环境异常可返回 `infra_error`。用量按模型提供 `input_tokens` 和 `output_tokens`，并用 `coverage` 标注 `complete`、`partial` 或 `unknown`。
 
-A2 计量代理把网关提供的未缓存输入、缓存读取和缓存写入保存在逐请求账本的 `input_usage` 中。报告按模型用缓存读取 token 除以这三项齐全的输入 token 总数，并列出已测输入量。字段不齐全的请求仍保留原有用量，缓存命中率只使用有明细的输入。
+A2 计量代理把网关返回的输入明细保存在逐请求账本的 `input_usage` 中。报告只将输入总量和缓存读取量都已知的请求计入命中率，用这些请求的缓存读取 token 总数除以输入 token 总数，并列出分母。缓存写入量单独统计，网关未返回的字段保留为未知。
+
+### 实验环境怎样准备
+
+通用命令任务可直接指定已经安装的 Linux Docker 镜像。镜像里要有候选和验收命令所需的解释器、CLI 和依赖。先构建或拉取一次，用 `docker image inspect --format '{{.Id}}' IMAGE` 取得完整镜像 ID，再写入配置。运行时复用镜像层，每个候选、轮次和验收阶段各起一个容器，使用独立的 HOME 和临时目录。候选可写本轮工作区，验收器只读该工作区，使用自己的输出目录。
+
+A2 启动 Agent 之前会在同一镜像、挂载和卡上实际计算一个小张量，并检查 Triton 后端。即使利用率为零，已有容器也可能独占设备。驱动返回的占用错误会记入环境故障。候选和验收前后都会核对设备、Python 和实际加载的运行库。回执标明哪些依赖只抽查了部分文件，跨运行报告会据此限制结论。使用 A2 的 `--sandbox host` 排查部署问题时，移除配置中的 `adapter: a2`，让这次宿主运行按探索性结果处理。
+
+```yaml
+sandbox:
+  image: "sha256:<替换为本机镜像的完整 ID>"
+  network: none
+schedule: balanced
+repeats: 3
+```
+
+`network: none` 适合离线任务。需要调用模型的阶段可用 `relay` 和对应的 `usage.metering`，或为 Codex 配置 `codex` 模型通道。验收容器关闭网络。A2/FSDP 适配器还会只读挂载宿主已部署的 CANN、专用 Python 及任务依赖，按任务分配设备。宿主升级这些依赖后需要重新核验。普通宿主命令也使用逐轮 HOME，但仍能访问宿主文件系统，适合本地调试。
+
+A2 的 Anthropic 模型请求由适配器自己的 SSH 中继计量。A2 使用 `--gateway native` 或 FSDP 使用 Codex 订阅时，CapEval 读取 CLI 的用量记录。此时省略 `usage.metering`，可以用 `usage.format: codex` 指定日志格式。
+
+通用 Docker 记录实际 Docker 主机、体系结构、核数、内存和内核。验收器从自己的临时目录启动，通过 `CAP_EVAL_WORKSPACE` 或 `{workspace}` 读取交付物。把验收入口、私有用例和参考答案放在候选工作区之外。任务可用 `verifier_inputs: [private/expected.json]` 声明只有验收容器能读取的文件。使用 `pass_env` 传入额外变量时，回执只列变量名，报告会提示两次运行的变量值未经核实。若线程数等参数必须相同，可把它们固定在镜像或命令参数里。
+
+候选可用 `model` 覆盖实验默认模型，用 `artifact` 固定本地文件或目录。目录内容进入清单摘要和每轮快照。对支持的 Codex、Claude Code 宿主，`kind: skill` 的单个 Skill 包会安装到该轮的技能目录。显式触发提示写在候选的 `prompt_suffix`，同时设置 `trigger_mode: explicit`。隐式组会检查公共提示中是否包含本地 Skill 的显式调用标记，也可用 `trigger` 声明其他触发词。每轮归档交给候选的公共提示及摘要。Claude Code 的结构化轨迹中，所选 Skill 的调用和成功回执能够按 ID 对上时才确认触发；只有安装记录的轮次保留为未知。
+
+默认调度会在任务和轮次间轮换哪个候选先跑。`schedule: listed` 按清单顺序执行；`cache_policy: trial_prefix` 会在每次尝试的提示开头加入唯一编号，供应商仍可能复用公共系统前缀。用 `--jobs N` 开启并发时，任务可在 `resources` 中声明占用的卡或设备组。共享资源的任务互斥，`resources: []` 的任务可并行，未声明资源的任务独占当前运行。各次独立发起的实验应另行协调机器占用。
 
 ### 复用已有基线
 
@@ -31,7 +55,11 @@ cap-eval run benchmarks/fsdp-onboarding/eval.local.yaml --only mindspeed-workflo
 cap-eval compare --arm raw=runs/baseline:raw-codex --arm workflow=runs/new:mindspeed-workflow --baseline raw --prices litellm -o runs/comparison
 ```
 
-`--only` 可重复，清单仍记录整个实验。`compare` 按任务核对输入、验收命令与文件、模型、运行环境、执行时限和隔离记录。报告列出条件有差异的题目。所有题都不可比时，命令写出报告并返回退出码 2。缺少隔离记录的旧归档会在报告里标明。重复试验按题比较通过率和耗时中位数。相同轮数、用量完整时才计算 token 差值，费用差值还要求两边有同一快照、同一币种的完整估值。
+`--only` 可重复，运行记录会标明实际选了哪些候选。`compare` 核对任务输入、验收程序、实际隔离环境、请求档位和重试预算。换用轻量 reviewer 模型时，照样比较通过率、耗时和同币种、同价目表下的费用；直接比较 token 差值要求实际模型组合相同。报告列出实测模型、逐题回归、通过率的 95% 区间，以及重复 k 次中至少一次通过和全部通过的比例。
+
+旧归档、普通宿主命令、外部手填结果，以及依赖训练进程自行观测的指标，会注明相应限制。可给 `report` 或 `compare` 加 `--exploratory` 查看描述性差值。正式对照缺少证据或存在条件冲突时，`compare` 保留报告并返回 2。单次通过或小样本上的优势仍需要结合任务重要性判断。
+
+若验收器返回业务指标，可在任务清单里提前声明方向，例如 `metrics: {speedup: higher, max_abs_error: lower}`。两个候选在该题的有效轮次都测到这些指标后，报告才用它们判断质量回退以及通过率、费用、耗时之间的取舍。实际模型未知时，报告保留已测 token，注明模型名来自请求，并留空依赖模型身份的费用估值。
 
 ## 原生用量和费用
 
@@ -65,7 +93,7 @@ usage:
     claude-sonnet-4-6: glm-5.3
 ```
 
-`metering: anthropic-relay` 适用于本地命令候选。它沿用启动端配置的 `ANTHROPIC_BASE_URL` 和凭据，逐请求记录用量及时间，并给候选进程发放本次试验的临时令牌。已经自行启动计量代理的 A2 适配器可直接使用它写出的账本。已知的别名和计价渠道也可以在读旧日志时提供。
+宿主计量支持 `anthropic-relay`（Messages）、`openai-relay`（Chat Completions 和 Responses）及 `gemini-relay`（generateContent）。代理按请求记录上游用量和耗时，流式响应另记首个内容 token 的延迟。并发请求的等待时间取各区间的并集。上游明确声明不计费的拒绝可以和后续成功请求一起完整结算；只有 HTTP 错误码、缺 usage 或流中断时会注明缺口。订阅扣费、客户端估算和按冻结价目表换算的 API 金额有各自的来源。缓存明细未返回时留空。
 
 ```powershell
 cap-eval usage claude-code claude.jsonl --provider zhipu --model-alias claude-sonnet-4-6=glm-5.3 --prices official
@@ -123,7 +151,7 @@ cap-eval run benchmarks/files/benchflow.yaml -o runs/benchflow-files
 
 `benchmarks/a2/eval.yaml` 固定了 MindSpeed-Agent、CANN Bot 的版本和共同的 FP16 BiasReLU 任务。运行前在目标主机的专用目录准备下列内容。
 
-- 将本项目的 `benchmarks/a2/`、`scripts/a2-host.sh`、`scripts/a2_container.py`、`cap_eval/__init__.py` 和 `cap_eval/sandbox_network.py` 按相对路径同步到 `payload/`。适配器会核对两端文件摘要。
+- 将本项目的 `benchmarks/a2/`、`scripts/a2-host.sh`、`scripts/a2_container.py`、`scripts/a2_runtime.py`、`cap_eval/__init__.py` 和 `cap_eval/sandbox_network.py` 按相对路径同步到 `payload/`。适配器会核对两端文件摘要。
 - `sources/` 包含 `mindspeed`、`cannbot`、`cannbot-skills` 和 `cannbot-knowledge` 四个 Git 仓库。受控运行会用 `git archive` 提取该候选所需的固定提交，给每轮单独的副本。
 - `venv/bin/python` 可导入 PyTorch、torch_npu、Triton-Ascend、PyYAML 和 requests。`node-tools/node_modules/.bin/claude` 为 Claude Code 2.1.332。运行环境需要 Node、Git、jq、C++ 编译器和与其兼容的运行库。专用工具可放在 `bin/`，兼容运行库可放在 `host-libs/`。同时安装通用 Triton 和 Triton-Ascend 时，先安装 PyTorch 及其依赖，最后安装 Triton-Ascend，再检查可导入昇腾后端。
 

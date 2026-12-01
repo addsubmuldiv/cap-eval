@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from benchmarks.a2 import verify
+from benchmarks.a2 import submission_worker, verify
 
 
 class VerifierTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class VerifierTests(unittest.TestCase):
             submission.write_text("", encoding="utf-8")
             output = Path(directory) / "verdict.json"
             with patch.object(verify, "load_runtime", side_effect=RuntimeError("device unavailable")):
-                code = verify.main(["--submission", str(submission), "--output", str(output)])
+                code = verify.main(["--prepare", "--inputs", directory, "--expected", directory, "--output", str(output)])
             self.assertEqual(code, 2)
             result = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(result["verdict"], "infra_error")
@@ -46,7 +46,7 @@ class VerifierTests(unittest.TestCase):
 
         kernel = JITFunction()
         original_run = JITFunction.run
-        with verify.record_triton_launches(JITFunction, CompiledKernel) as launches:
+        with submission_worker.record_triton_launches(JITFunction, CompiledKernel) as launches:
             kernel.run(grid=(1,), warmup=True)
             kernel.run(grid=(0,), warmup=False)
             kernel.run(grid=lambda meta: (meta["BLOCK"] // 32,), warmup=False)
@@ -76,9 +76,37 @@ class VerifierTests(unittest.TestCase):
         bias = torch.tensor([0.5, 0.5], dtype=torch.float16)
         violations = []
         with self.assertRaisesRegex(RuntimeError, "cannot compute BiasReLU"):
-            with verify.forbid_torch_compute(violations):
+            with submission_worker.forbid_torch_compute(violations):
                 torch.relu(x + bias)
         self.assertEqual(violations, [{"code": "torch_compute", "detail": "aten.add.Tensor"}])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is unavailable")
+    def test_grader_uses_private_answers_and_validates_fixed_width_output(self):
+        import torch
+        with tempfile.TemporaryDirectory() as directory:
+            expected, outputs = Path(directory) / "expected", Path(directory) / "outputs"
+            expected.mkdir()
+            outputs.mkdir()
+            (expected / "cases.json").write_text(json.dumps({"device": "npu:0", "cases": [{"id": "tail", "shape": [1, 2]}]}))
+            answer = torch.tensor([[1.0, 2.0]], dtype=torch.float16).numpy().tobytes()
+            (expected / "0000.f16").write_bytes(answer)
+            (outputs / "0000.f16").write_bytes(answer)
+            metadata = {"shape": [1, 2], "dtype": "torch.float16", "device": "npu:0",
+                        "triton_launches": ["compiled_kernel"], "violations": [], "verdict": "pass"}
+            (outputs / "0000.json").write_text(json.dumps(metadata))
+            self.assertEqual(verify.grade(expected, outputs, 0)["verdict"], "pass")
+            self.assertEqual(verify.grade(expected, outputs, 9)["verdict"], "fail")
+            (outputs / "verdict.json").write_text('{"verdict":"pass"}')
+            for payload, code in ((b"\x00" * 4, "accuracy"), (b"x", "invalid_worker_output"),
+                                  (answer + b"x", "invalid_worker_output"), (b"\x00\x7e" * 2, "nonfinite_output")):
+                (outputs / "0000.f16").write_bytes(payload)
+                result = verify.grade(expected, outputs, 0)
+                self.assertEqual(result["verdict"], "fail")
+                self.assertIn(code, [v["code"] for v in result["cases"][0]["violations"]])
+            (outputs / "0000.f16").write_bytes(answer)
+            for key, value in (("shape", [True, 2]), ("dtype", "float32"), ("device", "cpu"), ("triton_launches", [])):
+                (outputs / "0000.json").write_text(json.dumps({**metadata, key: value}))
+                self.assertEqual(verify.grade(expected, outputs, 0)["verdict"], "fail")
 
 
 if __name__ == "__main__":

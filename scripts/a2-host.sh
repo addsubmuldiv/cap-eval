@@ -24,11 +24,21 @@ if [[ "$action" == prepare ]]; then
 fi
 
 if [[ "$action" == docker-candidate || "$action" == docker-verify ]]; then
-    if [[ ! -x "$root/venv/bin/python" ]]; then
-        echo 'A2 requires the staged Python environment' >&2
+    # Keep the controller available to report a broken training venv as an infrastructure error.
+    for controller in /usr/bin/python3 "$root/venv/bin/python"; do
+        if [[ -x "$controller" ]] && "$controller" -I -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+            exec "$controller" -I "$root/payload/scripts/a2_container.py" "${action#docker-}" "$root" "$trial" "$device" "$@"
+        fi
+    done
+    message="A2 host controller requires Python 3.9 or newer"
+    echo "$message" >&2
+    if [[ "$action" == docker-candidate ]]; then
+        printf '{"status":"failed","reason":"%s"}\n' "$message" > "$job/candidate-runtime.json"
         exit 70
     fi
-    exec "$root/venv/bin/python" "$root/payload/scripts/a2_container.py" "${action#docker-}" "$root" "$trial" "$device" "$@"
+    printf '{"status":"failed","reason":"%s"}\n' "$message" > "$job/precision.runtime.json"
+    printf '{"verdict":"infra_error","reason":"%s"}\n' "$message" > "$job/precision.json"
+    exit 2
 fi
 
 if [[ ! -x "$root/venv/bin/python" || ! -d "$suite" ]]; then
@@ -80,16 +90,6 @@ case "$action" in
         cd "$job/workspace"
         timeout -k 8s "${duration}s" "$@" < "$job/prompt.md"
         ;;
-    verify)
-        unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL OPENAI_API_KEY OPENAI_BASE_URL
-        if [[ -n "${1:-}" ]]; then
-            bash "$suite/workflow.sh" --collect "$1" "$job/workspace" || true
-        fi
-        if [[ -f "$job/workspace/submission.py" && ! -L "$job/workspace/submission.py" ]]; then
-            cp -- "$job/workspace/submission.py" "$job/delivery/submission.py"
-        fi
-        timeout -k 8s 240s python "$suite/verify.py" \
-            --submission "$job/delivery/submission.py" --output "$job/precision.json"
-        ;;
+    verify) echo 'A2 verification requires docker-verify and the frozen image ID' >&2; exit 70 ;;
     *) echo "Invalid A2 action: $action" >&2; exit 70 ;;
 esac

@@ -4,27 +4,30 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tarfile
+import time
 
 from freeze import workflow_digest
 from inputs import candidate_task
-from isolation import candidate_runtime, cleanup_containers, codex_wrapper, run_container, verifier_command
-from verify import OUTPUT_MARKER, json_read, json_write, validate_assets
+from isolation import candidate_runtime, cleanup_containers, codex_runtime, codex_wrapper, run_container, verifier_command
+from preflight import PACKAGES, RECEIPT_PREFIX
+from verify import OUTPUT_MARKER, host_verdict, json_read, json_write, receipt, setup_failure, validate_assets
 
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 
 from cap_eval.native_usage import read_native_usage
-from cap_eval.storage import EvalError, file_digest
+from cap_eval.harness import skill_installation
+from cap_eval.storage import EvalError, copy_pinned, file_digest, path_digest
 from cap_eval.usage import usage_result
 
 TRAINING_REVISION = "4215798dea9e01a45d5ff9b4d0e077a300cd063a"
-SKILL_REVISION = "09a55c6091bb5ffea14c6de66a713b971c8f927f"
 SKILL_PATH = ".agents/skills/fsdp-training-model-integration"
 
 
@@ -46,16 +49,32 @@ def checkout(source, destination):
     return git(destination, "rev-parse", "HEAD", capture_output=True, text=True).stdout.strip()
 
 
-def extract_skill(source, home):
-    archive = git(source, "archive", SKILL_REVISION, SKILL_PATH, stdout=subprocess.PIPE).stdout
-    target = home / ".agents" / "skills" / Path(SKILL_PATH).name
-    target.mkdir(parents=True)
-    prefix = SKILL_PATH + "/"
-    with tarfile.open(fileobj=io.BytesIO(archive)) as tree:
-        for file in tree.getmembers():
-            if file.isfile() and file.name.startswith(prefix):
-                file.name = file.name.removeprefix(prefix)
-                tree.extract(file, target, filter="data")
+def extract_skill(source, home, selected):
+    if pin := selected.get("artifact"):
+        artifact = Path(os.environ["CAP_EVAL_ARTIFACT"])
+        target = skill_installation(selected, artifact, home)
+        if target is None:
+            raise ValueError("A declared FSDP Skill artifact must target Codex")
+        copy_pinned(artifact, target, pin["sha256"])
+        source_ref = pin["sha256"]
+    else:
+        match = re.fullmatch(r"Ascend/FSDPTraining@([0-9a-f]{40})", selected["artifact_ref"])
+        if not match:
+            raise ValueError("The FSDP Skill needs an exact source commit")
+        source_ref = match[1]
+        archive = git(source, "archive", source_ref, SKILL_PATH, stdout=subprocess.PIPE).stdout
+        target = home / ".agents" / "skills" / Path(SKILL_PATH).name
+        target.mkdir(parents=True)
+        prefix = SKILL_PATH + "/"
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tree:
+            for file in tree.getmembers():
+                if file.isfile() and file.name.startswith(prefix):
+                    file.name = file.name.removeprefix(prefix)
+                    tree.extract(file, target, filter="data")
+    if not (target / "SKILL.md").is_file():
+        raise ValueError("The selected FSDP Skill is missing SKILL.md")
+    return {"harness": "codex", "name": target.name, "path": str(target), "source": source_ref,
+            "sha256": path_digest(target), "method": "read-only-bind", "trigger_status": "unknown"}
 
 
 def isolated_home(attempt):
@@ -63,7 +82,8 @@ def isolated_home(attempt):
     codex_home = home / ".codex"
     codex_home.mkdir(parents=True, mode=0o700)
     (codex_home / "auth.json").touch(mode=0o600)
-    (codex_home / "config.toml").write_text("[sandbox_workspace_write]\nnetwork_access = true\n", encoding="utf-8")
+    (codex_home / "config.toml").write_text('web_search = "disabled"\n[sandbox_workspace_write]\nnetwork_access = true\n',
+                                            encoding="utf-8")
     return home
 
 
@@ -186,8 +206,58 @@ def launch(argv, cwd, environment, prompt, timeout):
             stop(process)
 
 
+def runtime_preflight(task, repo, attempt, phase):
+    weights = validate_assets(task)
+    spec = json_read(attempt / "sandbox-bin/mounts.json")
+    binary = Path(spec["codex"])
+    bundle = codex_runtime(binary)
+    docker, name, argv = verifier_command(task, repo, attempt, "preflight.py", [task["turbo"], str(binary), str(bundle)],
+                                          controls=[bundle])
+    log = attempt / f"{phase}-preflight.log"
+    with log.open("xb") as stream:
+        code = run_container(argv, docker, name, log=stream, timeout=1500)
+    if code:
+        raise OSError(f"Trusted FSDP runtime preflight exited with code {code}; see {log.name}")
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        identities = [json.loads(line.removeprefix(RECEIPT_PREFIX)) for line in stream if line.startswith(RECEIPT_PREFIX)]
+    if len(identities) != 1 or not isinstance(identities[0], dict):
+        raise OSError("The trusted FSDP preflight produced no unique runtime identity")
+    identity = identities[0]
+    packages = identity.get("training_dependencies")
+    digests = ("training_python_sha256", "fsdp_turbo_sha256", "codex_sha256", "codex_runtime_sha256", "cann_install_info_sha256")
+    if (not all(re.fullmatch("[0-9a-f]{64}", str(identity.get(k))) for k in digests)
+            or not all(isinstance(identity.get(k), str) and identity[k] for k in ("codex_version", "training_python_version"))
+            or not isinstance(packages, dict) or not PACKAGES.keys() <= packages.keys()
+            or not all(isinstance(p, dict) and p.get("version") and re.fullmatch("[0-9a-f]{64}", str(p.get("sha256")))
+                       for p in packages.values())
+            or not isinstance(identity.get("npu_models"), list) or len(identity["npu_models"]) != task["ranks"]
+            or not all(isinstance(model, str) and model for model in identity["npu_models"])):
+        raise OSError("Incomplete dependency fingerprints from the trusted FSDP preflight")
+    return {**identity, **weights}
+
+
 def candidate(kind, private_task_path, private_task, attempt, source):
-    validate_assets(private_task)
+    phases = dict.fromkeys(("setup_seconds", "agent_wall_seconds", "teardown_seconds"), 0.0)
+    phases["agent_dispatched"] = False
+    phase = "setup_seconds"
+    started = time.monotonic()
+
+    def advance(next_phase):
+        nonlocal phase, started
+        now = time.monotonic()
+        phases[phase] = round(now - started, 6)
+        if next_phase == "agent_wall_seconds":
+            phases["agent_dispatched"] = True
+        phase, started = next_phase, now
+
+    try:
+        return candidate_attempt(kind, private_task_path, private_task, attempt, source, advance)
+    finally:
+        advance(None)
+        json_write(attempt / "candidate-timing.json", phases)
+
+
+def candidate_attempt(kind, private_task_path, private_task, attempt, source, advance):
     task = candidate_task(private_task)
     task_path = attempt / "candidate-task.json"
     json_write(task_path, task)
@@ -204,12 +274,15 @@ def candidate(kind, private_task_path, private_task, attempt, source):
     }
     extra_env.update({"HOME": str(home), "CODEX_HOME": str(home / ".codex"), "CAP_EVAL_MODEL": model,
                       "XDG_CONFIG_HOME": str(home / ".config"), "XDG_CACHE_HOME": str(home / ".cache")})
-    timeout = max(1, int(os.environ["CAP_EVAL_TIMEOUT_SECONDS"]) - 30)
+    timeout = int(os.environ["CAP_EVAL_TIMEOUT_SECONDS"])
     logs = work / "training-runs"
     logs.mkdir()
     auth = Path(os.environ.get("FSDP_CODEX_AUTH", Path.home() / ".codex/auth.json")).resolve(strict=True)
     manifest = json_read(attempt.parents[4] / "manifest.json")
     mindspeed = None
+    if kind == "skill":
+        selected = next(item for item in manifest["candidates"] if item["id"] == os.environ["CAP_EVAL_CANDIDATE_ID"])
+        json_write(attempt / "skill-installation.json", extract_skill(source, home, selected))
     if kind == "workflow":
         mindspeed = attempt / "workflow-source"
         mindspeed.mkdir()
@@ -220,11 +293,23 @@ def candidate(kind, private_task_path, private_task, attempt, source):
     sandbox_bin = codex_wrapper(
         attempt, task_path, task, mindspeed, auth, physical_devices=private_task["devices"],
         private_paths=(HERE, private_task_path, Path(private_task["probe"]).parent,
+                       attempt / "candidate-timing.json", attempt / "sandbox-runtime.json", attempt / "sandbox-bin",
                        attempt / "independent-verification", attempt / "independent-training"),
     )
     expected_image = manifest.get("environment", {}).get("candidate_runtime_image")
-    if expected_image and json_read(attempt / "sandbox-runtime.json")["image"] != expected_image:
-        raise ValueError("Candidate runtime image differs from the frozen experiment")
+    runtime_file = attempt / "sandbox-runtime.json"
+    runtime = json_read(runtime_file)
+    try:
+        if not expected_image or runtime["image"] != expected_image:
+            raise ValueError("Candidate runtime image differs from the frozen experiment")
+        runtime["host_dependencies"] = runtime_preflight(private_task, repo, attempt, "candidate")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        usage = {"source": "fsdp:no_model_call", "coverage": "complete", "by_model": {}, "requests": 0,
+                 "provenance": "fsdp_controller"}
+        json_write(attempt / "fsdp-no-model-call.json", usage)
+        json_write(attempt / "usage.json", usage)
+        raise
+    json_write(runtime_file, runtime)
     extra_env["PATH"] = os.pathsep.join((str(sandbox_bin), extra_env["PATH"]))
 
     prompt = Path(os.environ["CAP_EVAL_PROMPT_FILE"]).read_text(encoding="utf-8")
@@ -232,13 +317,26 @@ def candidate(kind, private_task_path, private_task, attempt, source):
                f"目标仓: {repo}\n"
                f"可以在当前终端使用任务指定的 Python 和已分配 NPU 执行仓库原生训练命令。"
                f"训练日志和临时产物可写到 {logs}。\n")
-    if kind == "skill":
-        extract_skill(source, home)
-        prompt += "\n使用 $fsdp-training-model-integration 完成本题。\n"
+    (attempt / "effective-prompt.txt").write_text(prompt, encoding="utf-8")
     try:
         with candidate_runtime(sandbox_bin, attempt, kind == "workflow") as wrap:
-            result = run_candidate(wrap, kind, mindspeed, work, repo, attempt, model, task_path,
-                                   baseline, prompt, extra_env, timeout)
+            if kind == "workflow":
+                for arguments in (["marketplace", "add", str(mindspeed)], ["add", "model-migration@MindSpeed-Agent"]):
+                    subprocess.run([str(sandbox_bin / "codex"), "plugin", *arguments], cwd=work, env=extra_env,
+                                   check=True, timeout=60)
+                probe = "\n".join(("import sys", "from pathlib import Path", "sys.path.insert(0, sys.argv[1])",
+                                   "from core.runner.cli import Workflow, require_installed",
+                                   "workflow = Workflow.load(Path(sys.argv[2]))",
+                                   "require_installed('codex', workflow.spec['plugin'], Path.cwd())"))
+                workflow = mindspeed / "plugins/model-migration/workflows/fsdp-training-onboarding.yaml"
+                command = [sys.executable, "-c", probe, str(mindspeed), str(workflow)]
+                subprocess.run(wrap(command, work), cwd=work, env=extra_env, check=True, timeout=60)
+            advance("agent_wall_seconds")
+            try:
+                result = run_candidate(wrap, kind, mindspeed, work, repo, attempt, model, task_path,
+                                       baseline, prompt, extra_env, timeout)
+            finally:
+                advance("teardown_seconds")
     finally:
         cleanup_containers(sandbox_bin)
     if kind == "workflow":
@@ -257,8 +355,6 @@ def candidate(kind, private_task_path, private_task, attempt, source):
 
 def run_candidate(wrap, kind, mindspeed, work, repo, attempt, model, task_path, baseline, prompt, extra_env, timeout):
     if kind == "workflow":
-        install = [sys.executable, str(mindspeed / "tools/install-unit.py"), "setup", "codex", "model-migration"]
-        subprocess.run(wrap(install, work, installing=True), cwd=work, env=extra_env, check=True, timeout=60)
         workflow = mindspeed / "plugins/model-migration/workflows/fsdp-training-onboarding.yaml"
         var = json.dumps({"task_json": str(task_path), "base_head": baseline})
         command = [sys.executable, str(mindspeed / "core/runner/cli.py"), "run", "--workflow", str(workflow),
@@ -271,16 +367,13 @@ def run_candidate(wrap, kind, mindspeed, work, repo, attempt, model, task_path, 
     return launch(codex, repo, extra_env, prompt, timeout)
 
 
-def verification_command(source, task_path, patch, repo, out):
-    if not patch.is_file() or patch.stat().st_size == 0:
+def apply_delivery(patch, repo):
+    if patch.is_symlink() or not patch.is_file() or patch.stat().st_size == 0:
         raise InvalidPatch("No FSDPTraining patch was delivered")
-    checkout(source, repo)
     try:
         git(repo, "apply", "--binary", patch)
     except subprocess.CalledProcessError as error:
         raise InvalidPatch("Patch cannot be applied to the fixed source") from error
-    return [sys.executable, str(HERE / "verify.py"), "check", "--task", str(task_path), "--repo", str(repo),
-            "--out", str(out)]
 
 
 class InvalidPatch(ValueError):
@@ -290,22 +383,25 @@ class InvalidPatch(ValueError):
 def independent(task_path, attempt, source):
     verdict_path = Path(os.environ["CAP_EVAL_VERDICT_FILE"])
     out = attempt / "independent-verification"
+    out.mkdir(mode=0o700)
+    repo = attempt / "independent-training"
+    runtime = json_read(attempt / "sandbox-runtime.json")
+    task = json_read(task_path)
     try:
-        command = verification_command(source, task_path, attempt / "submission.patch",
-                                       attempt / "independent-training", out)
+        checkout(source, repo)
+        # Repeat on pristine code before applying any submission. Host mounts can change between phases.
+        if runtime_preflight(task, repo, attempt, "verifier") != runtime.get("host_dependencies"):
+            raise OSError("Runtime dependencies changed between candidate execution and final training")
+        apply_delivery(attempt / "submission.patch", repo)
+        verdict = host_verdict(task, repo, out)
     except InvalidPatch as error:
-        json_write(verdict_path, {"verdict": "fail", "reason": str(error),
-                                  "isolation": json_read(attempt / "sandbox-runtime.json")})
-        return 1
-    out.mkdir(exist_ok=True)
-    docker, name, command = verifier_command(command, task_path, attempt, out)
-    result = run_container(command, docker, name)
-    if (out / "verdict.json").is_symlink() or not (out / "verdict.json").is_file():
-        raise OSError("The FSDP verifier did not return a regular verdict file")
-    verdict = json_read(out / "verdict.json")
-    verdict["isolation"] = json_read(attempt / "sandbox-runtime.json")
+        verdict = receipt("fail", str(error))
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
+        verdict = setup_failure(error)
+    verdict["isolation"] = runtime
+    json_write(out / "verdict.json", verdict)
     json_write(verdict_path, verdict)
-    return result
+    return {"pass": 0, "fail": 1, "infra_error": 70}[verdict["verdict"]]
 
 
 def frozen_case(attempt, task_id):
@@ -334,9 +430,9 @@ def main():
         if kind not in {"raw", "skill", "workflow"}:
             raise ValueError("Unknown FSDP candidate kind")
         return candidate(kind, task_path, json_read(task_path), attempt, source)
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        if phase == "verify":
-            json_write(Path(os.environ["CAP_EVAL_VERDICT_FILE"]), {"verdict": "infra_error", "reason": str(error)})
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
+        if target := os.environ.get("CAP_EVAL_VERDICT_FILE"):
+            json_write(Path(target), setup_failure(error))
         print(f"FSDP trial setup failed: {error}", file=sys.stderr)
         return 70
 
