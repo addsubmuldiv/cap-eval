@@ -1,0 +1,50 @@
+# FSDPTraining 开箱评测
+
+本任务集在 A2 本机运行 CapEval。每个模型都拆成全参和 LoRA 两题。三组使用同一份只读开发任务、公开训练数据和官方权重，可在各自的容器里运行原生 NPU 训练并查看日志。原生 Agent 直接运行 Codex，Skill 组使用原始接入 Skill。
+
+CapEval 在交付后才评分。最终复跑在干净的固定版本上应用补丁，用预留样本核对训练前后的 loss。最终任务文件、预留样本和评分回执留在 CapEval 侧。旧批次采用共享 CapEval 自检口径，分开归档。
+
+Workflow 先由开发 Agent 写补丁，再由独立 reviewer 只读审查。审查通过后，插件自带的门禁使用公开数据做开发短训。Runner 将内部失败回执交回原开发会话。CapEval 根据 Runner 记录确认成功交付确实启动过开发 Agent。
+
+在 A2 上准备独立运行目录。`$FSDP_EVAL_ROOT/sources/FSDPTraining.git` 是含有 `4215798d` 和 `09a55c60` 的本地 Git 仓。将 FSDPTurbo `118e5829` 展开到只读路径。`FSDP_MINDSPEED_SOURCE` 指向本轮已冻结的 MindSpeed-Agent 源码。CapEval 和 Runner 使用带 PyYAML 的独立解释器，训练使用带 PyTorch NPU 和 FSDPTraining 依赖的解释器。使用 A2 的 Codex 登录，从每轮隔离的用户目录加载候选能力。
+
+将 `FSDP_EVAL_PYTHON` 和 `FSDP_TRAIN_PYTHON` 分别设为这两个 Python 解释器的绝对路径。三个小模型默认使用两张卡，MoE 默认使用八张卡。权重直接下载到 A2，三个小模型使用 ModelScope，MoE 使用 Hugging Face 上的官方版本。
+
+使用本机支持昇腾设备的 Docker 镜像。将 `FSDP_CANDIDATE_DOCKER_IMAGE` 设为已安装的镜像 ID，冻结清单会记录该 ID。候选在容器内使用分配设备的逻辑编号，CapEval 在宿主侧保留实际卡号。reviewer 的训练工作区只读，且没有设备访问。
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+export HCCL_CONNECT_TIMEOUT=120
+python benchmarks/fsdp-onboarding/weights.py --root "$FSDP_EVAL_ROOT/assets/weights" \
+  minicpm5 lfm3 minicpmv lfm-moe
+python benchmarks/fsdp-onboarding/prepare_cases.py --root "$FSDP_EVAL_ROOT/assets" \
+  --python "$FSDP_TRAIN_PYTHON" --turbo "$FSDP_EVAL_ROOT/turbo" \
+  minicpm5 lfm3 minicpmv lfm-moe
+```
+
+先用参考补丁校准卡数、步数和固定样本的最小相对下降，再冻结输入。冻结命令计算实际部署的工作流源码摘要。MoE 两题单独冻结，传入 `--moe-timeout`。
+
+```bash
+"$FSDP_EVAL_PYTHON" benchmarks/fsdp-onboarding/freeze.py --assets "$FSDP_EVAL_ROOT/assets" \
+  --workflow-source "$FSDP_MINDSPEED_SOURCE" \
+  minicpm5-full minicpm5-lora lfm3-full lfm3-lora minicpmv-full minicpmv-lora
+"$FSDP_EVAL_PYTHON" benchmarks/fsdp-onboarding/freeze.py --assets "$FSDP_EVAL_ROOT/assets" \
+  --workflow-source "$FSDP_MINDSPEED_SOURCE" --moe-timeout 3600 \
+  --output-name eval.local.moe.yaml lfm-moe-full lfm-moe-lora
+"$FSDP_EVAL_PYTHON" -m cap_eval run benchmarks/fsdp-onboarding/eval.local.yaml -o runs/fsdp-onboarding
+"$FSDP_EVAL_PYTHON" -m cap_eval run benchmarks/fsdp-onboarding/eval.local.moe.yaml -o runs/fsdp-onboarding-moe
+```
+
+每道题归档 `submission.patch`、原生训练日志和验证记录。工作流还归档 `state_transitions.jsonl`、每轮验证、Codex 原始事件和 Runner 用量。按题先核对通过结果，再比较共同通过的候选耗时。候选耗时包含自检和返修，独立复跑耗时和 token 用量另有记录。
+
+将单次或多次评测汇总成逐题交付报告。用不同的版本标签区分 Workflow，沿用的 Skill 和原生 Agent 只传入一次。
+
+```bash
+python benchmarks/fsdp-onboarding/report.py \
+  --source "1.16" runs/fsdp-onboarding/report.json \
+  --output runs/fsdp-onboarding/delivery-report.md
+```
+
+Workflow 的开发用量按隔离 Codex 目录中的原生请求去重。审核用量从每次 reviewer 的原生输出采集。验证打回和直接通过记录 Workflow 的内部门禁，候选自行运行的训练可以在各自 trace 里查阅。报告另列独立复跑的逐步训练 loss 和固定样本训练前后 loss。
+
+已经用于分析 trace 和改进工作流的模型用于回归。评估泛化能力时，先冻结工作流，再使用未参与这些改进的模型进行独立对照。
