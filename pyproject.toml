@@ -34,5 +34,11 @@ cap_eval = ["official-prices.json", "litellm-snapshot.json"]
     "benchmarks/fsdp-onboarding/inputs.py", "benchmarks/fsdp-onboarding/verify.py",
     "benchmarks/fsdp-onboarding/observe.py", "benchmarks/fsdp-onboarding/observer_support.py",
     "benchmarks/fsdp-onboarding/preflight.py", "benchmarks/fsdp-onboarding/prepare_cases.py",
+    "benchmarks/fsdp-onboarding/recipe.py", "benchmarks/fsdp-onboarding/native_launch.py",
     "benchmarks/fsdp-onboarding/freeze.py", "benchmarks/fsdp-onboarding/weights.py", "benchmarks/fsdp-onboarding/reduce_checkpoint.py",
+]
+"share/cap-eval/adapters/benchmarks/fsdp-onboarding/recipes" = [
+    "benchmarks/fsdp-onboarding/recipes/matrix.yaml",
+    "benchmarks/fsdp-onboarding/recipes/text.yaml",
+    "benchmarks/fsdp-onboarding/recipes/minicpmv-full.yaml",
 ]

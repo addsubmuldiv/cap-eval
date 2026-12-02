@@ -5,12 +5,15 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tarfile
 import time
+
+import yaml
 
 from freeze import workflow_digest
 from inputs import candidate_task
@@ -266,6 +269,16 @@ def candidate_attempt(kind, private_task_path, private_task, attempt, source, ad
     repo = work / "training"
     baseline = checkout(source, repo)
     (attempt / "original-head").write_text(baseline, encoding="utf-8")
+    public_files = ()
+    launcher = None
+    if "recipe" in task:
+        config = repo / "onboarding.yaml"
+        if config.is_symlink():
+            raise ValueError("The training checkout has a symlink at the recipe path")
+        config.write_text(yaml.safe_dump(task["recipe"], sort_keys=False, allow_unicode=True), encoding="utf-8")
+        launcher = attempt / "native_launch.py"
+        shutil.copyfile(HERE / "native_launch.py", launcher)
+        public_files = (launcher,)
     home = isolated_home(attempt)
     model = os.environ["CAP_EVAL_MODEL"]
     extra_env = {
@@ -292,6 +305,7 @@ def candidate_attempt(kind, private_task_path, private_task, attempt, source, ad
             raise ValueError("MindSpeed workflow source differs from the frozen version")
     sandbox_bin = codex_wrapper(
         attempt, task_path, task, mindspeed, auth, physical_devices=private_task["devices"],
+        **({"public_files": public_files} if public_files else {}),
         private_paths=(HERE, private_task_path, Path(private_task["probe"]).parent,
                        attempt / "candidate-timing.json", attempt / "sandbox-runtime.json", attempt / "sandbox-bin",
                        attempt / "independent-verification", attempt / "independent-training"),
@@ -315,8 +329,16 @@ def candidate_attempt(kind, private_task_path, private_task, attempt, source, ad
     prompt = Path(os.environ["CAP_EVAL_PROMPT_FILE"]).read_text(encoding="utf-8")
     prompt += (f"\n任务文件: {task_path}\n模型: {task['model']}\n训练方式: {task['mode']}\n"
                f"目标仓: {repo}\n"
-               f"可以在当前终端使用任务指定的 Python 和已分配 NPU 执行仓库原生训练命令。"
                f"训练日志和临时产物可写到 {logs}。\n")
+    if launcher is not None:
+        public_command = shlex.join((task["python"], str(launcher), "--task", str(task_path),
+                                     "--repo", str(repo), "--out", str(logs / "first-run")))
+        prompt += ("\n题目已提供冻结的 onboarding.yaml，三种方案使用相同配置和拉起脚本。"
+                   "按配置中的注册名和分片计划完成接入，保留配置的所有字段与值。"
+                   "在已分配的 NPU 上验证时，运行下面的公共拉起命令，每次使用新的输出目录。\n"
+                   f"{public_command}\n")
+    else:
+        prompt += "可以在当前终端使用任务指定的 Python 和已分配 NPU 执行仓库原生训练命令。\n"
     (attempt / "effective-prompt.txt").write_text(prompt, encoding="utf-8")
     try:
         with candidate_runtime(sandbox_bin, attempt, kind == "workflow") as wrap:

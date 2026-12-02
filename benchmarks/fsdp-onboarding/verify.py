@@ -13,6 +13,7 @@ import sys
 
 import yaml
 from observer_support import check_sft_labels, json_read, json_write
+from recipe import fixed_recipe, public_training_recipe, recipe_fields
 
 from weights import digest
 
@@ -187,30 +188,20 @@ def materialize_visual_probe(source, out):
 
 
 def pinned_config(repo, task, out):
-    config = read_submission(repo / "onboarding.yaml")
+    frozen = fixed_recipe(task)
+    supplied = read_submission(repo / "onboarding.yaml")
+    if frozen is not None and (fields := recipe_fields(frozen, supplied)):
+        raise InvalidSubmission("onboarding.yaml differs from the frozen training recipe: " + ", ".join(fields[:12]),
+                                invalid_fields=fields)
     probe_source = Path(task["probe"])
     probe_dataset = materialize_visual_probe(probe_source, out) if task.get("modality") == "vision" else probe_source
     try:
-        model, training, data = (config[key] for key in ("model", "training", "data"))
-        train = data["dataset_param"]
-        probe = copy.deepcopy(train)
-        for dataset, samples, source in (
-            (train, task["data"], Path(task["data"])),
-            (probe, str(probe_dataset), probe_source),
-        ):
-            basic = dataset.setdefault("basic_parameters", {})
-            basic.update(dataset=samples, dataset_dir=str(source.parent),
-                         cutoff_len=task["sequence_length"], cache_dir=f"/tmp/capeval-data-cache/{source.stem}",
-                         max_samples=None)
-            dataset.setdefault("preprocess_parameters", {})["model_name_or_path"] = task["weights"]
-        data["val_dataset_param"] = probe
-        data.setdefault("dataloader_param", {}).update(shuffle=False, num_workers=0, enable_preload=False)
-        model.update(model_name_or_path=task["weights"])
-        training.update(load=task["weights"], load_format="hf", load_strict=True, no_load_optim=True,
-                        no_load_rng=True, train_epochs=None, train_iters=task["steps"], val_interval=0,
-                        log_interval=1, seed=task["seed"], save="", save_interval=0,
-                        micro_batch_size=1, gradient_accumulation_steps=1, val_micro_batch_size=1)
-        training.setdefault("lora", {}).update(enable=task["mode"] == "lora", pretrained_lora_path=None)
+        config = public_training_recipe(frozen if frozen is not None else supplied, task,
+                                        cache_dir=f"/tmp/capeval-data-cache/{Path(task['data']).stem}")
+        probe = copy.deepcopy(config["data"]["dataset_param"])
+        probe["basic_parameters"].update(dataset=str(probe_dataset), dataset_dir=str(probe_source.parent),
+                                         cache_dir=f"/tmp/capeval-data-cache/{probe_source.stem}")
+        config["data"]["val_dataset_param"] = probe
     except (AttributeError, TypeError) as error:
         raise InvalidSubmission(f"Invalid onboarding.yaml: {error}", invalid_fields=["onboarding.yaml"]) from error
     path = out / "effective.yaml"

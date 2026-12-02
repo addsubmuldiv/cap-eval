@@ -26,7 +26,8 @@ CONTROLS = {
     "fsdp-onboarding": (
         *(f"benchmarks/fsdp-onboarding/{name}.py" for name in (
             "run_trial", "isolation", "workflow_tools", "inputs", "verify", "observe", "observer_support",
-            "preflight", "prepare_cases", "freeze", "weights", "reduce_checkpoint")),
+            "preflight", "prepare_cases", "recipe", "native_launch", "freeze", "weights", "reduce_checkpoint")),
+        *(f"benchmarks/fsdp-onboarding/recipes/{name}" for name in ("matrix.yaml", "text.yaml", "minicpmv-full.yaml")),
         "cap_eval/sandbox_network.py",
     ),
 }

@@ -204,7 +204,7 @@ def codex_runtime(binary):
     return binary
 
 
-def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_paths, physical_devices):
+def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_paths, physical_devices, public_files=()):
     docker = shutil.which("docker")
     codex = shutil.which("codex")
     if not docker or not codex:
@@ -223,6 +223,7 @@ def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_pa
         codex_runtime(executable), task_path, CANN_ROOT, CANN_INSTALL_INFO,
         *python_prefixes(python), python.resolve(strict=True),
         Path(task["weights"]), Path(task["data"]).parent, Path(task["turbo"]),
+        *(Path(path) for path in public_files),
     }
     readonly.update(path for path in (Path("/etc/passwd"), Path("/etc/group")) if path.is_absolute())
     if rg := shutil.which("rg"):

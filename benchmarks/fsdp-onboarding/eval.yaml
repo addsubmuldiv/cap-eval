@@ -26,6 +26,11 @@ pinned_files:
   - observer_support.py
   - preflight.py
   - prepare_cases.py
+  - recipe.py
+  - native_launch.py
+  - recipes/matrix.yaml
+  - recipes/text.yaml
+  - recipes/minicpmv-full.yaml
   - freeze.py
   - weights.py
   - reduce_checkpoint.py

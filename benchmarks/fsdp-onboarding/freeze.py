@@ -10,6 +10,8 @@ import shutil
 
 import yaml
 
+from recipe import CONTRACT, fixed_recipe
+
 
 PLUGIN = Path("plugins/model-migration")
 SKILL = Path("skills/model-migration/llm-mm/fsdp-training-onboarding")
@@ -71,6 +73,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--moe-timeout", type=int)
     parser.add_argument("--output-name", default="eval.local.yaml")
+    parser.add_argument("--allow-legacy-recipe", action="store_true",
+                        help="Replay old tasks whose submission supplied its own recipe")
     parser.add_argument("tasks", nargs="+")
     args = parser.parse_args()
     if args.repeats < 1:
@@ -95,13 +99,20 @@ def main():
     for item in suite["candidates"]:
         if item["id"] == "mindspeed-workflow":
             item["artifact_ref"] = f"MindSpeed-Agent:sha256:{version}"
+    fixed = []
     for task in suite["tasks"]:
         case = (args.assets / "cases" / f"{task['id']}.json").resolve(strict=True)
-        devices = json.loads(case.read_text(encoding="utf-8"))["devices"]
+        description = json.loads(case.read_text(encoding="utf-8"))
+        devices = description["devices"]
         if not devices or any(type(index) is not int or index < 0 for index in devices) or len(set(devices)) != len(devices):
             parser.error(f"Invalid physical NPU allocation in {case}")
+        fixed.append(fixed_recipe(description) is not None)
         task["resources"] = [f"npu-{index}" for index in devices]
         task["pinned_files"] = [Path(os.path.relpath(case, here)).as_posix()]
+    if all(fixed):
+        suite["environment"]["training_recipe_contract"] = CONTRACT
+    elif any(fixed) or not args.allow_legacy_recipe:
+        parser.error("Prepare fixed recipes for all tasks in this run; replay legacy tasks separately")
     path = here / args.output_name
     path.write_text(yaml.safe_dump(suite, sort_keys=False, allow_unicode=True), encoding="utf-8")
     print(path)

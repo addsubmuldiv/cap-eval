@@ -157,9 +157,32 @@ def test_freeze_stages_only_execution_files_and_records_physical_npus(tmp_path, 
     case.write_text('{"devices":[4,5]}', encoding="utf-8")
     image = "sha256:" + "a" * 64
     monkeypatch.setattr(freeze, "__file__", str(suite / "freeze.py"))
+    # Legacy cases without frozen recipes are rejected unless --allow-legacy-recipe is passed.
     monkeypatch.setattr(sys, "argv", ["freeze.py", "--assets", str(case.parents[1]), "--workflow-source", str(src),
                                       "--candidate-image", image, "minicpm5-full"])
+    with pytest.raises(SystemExit) as err:
+        freeze.main()
+    assert err.value.code == 2
+
+    monkeypatch.setattr(sys, "argv", ["freeze.py", "--assets", str(case.parents[1]), "--workflow-source", str(src),
+                                      "--candidate-image", image, "--allow-legacy-recipe", "minicpm5-full"])
     freeze.main()
     config = freeze.yaml.safe_load((suite / "eval.local.yaml").read_text(encoding="utf-8"))
     assert config["environment"]["candidate_runtime_image"] == image and config["adapter"] == "fsdp-onboarding"
     assert config["tasks"][0]["resources"] == ["npu-4", "npu-5"] and config["adapter_overhead_seconds"] == 1800
+    assert "training_recipe_contract" not in config["environment"]
+
+    # Fixed-recipe cases freeze with training_recipe_contract = fixed-v1.
+    prepare = import_module("prepare_cases")
+    recipe_mod = import_module("recipe")
+    fixed_case = recipe_mod.bind_recipe(prepare.load_recipe(benchmark / "recipes", "minicpm5", "full"), {
+        "devices": [4, 5], "mode": "full", "data": str(tmp_path / "pub/train.json"),
+        "probe": str(tmp_path / "priv/probe.json"), "weights": "/opt/weights",
+        "sequence_length": 512, "steps": 20, "seed": 42,
+    })
+    case.write_text(json.dumps(fixed_case), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["freeze.py", "--assets", str(case.parents[1]), "--workflow-source", str(src),
+                                      "--candidate-image", image, "minicpm5-full"])
+    freeze.main()
+    fixed_config = freeze.yaml.safe_load((suite / "eval.local.yaml").read_text(encoding="utf-8"))
+    assert fixed_config["environment"]["training_recipe_contract"] == recipe_mod.CONTRACT
