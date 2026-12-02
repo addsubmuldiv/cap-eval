@@ -63,6 +63,27 @@ def test_check_shows_independent_input_errors(tmp_path, capsys):
     assert {item["field"] for item in issues} == {"skills[0]", "workflows[0].path", "tasks", "verifier"}
 
 
+def test_windows_native_codex_prefers_mxc_with_workspace_write_and_preserves_old_archives(monkeypatch):
+    monkeypatch.setattr(quickstart.sys, "platform", "win32")
+    monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
+    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
+    config = {"harness": "codex"}
+    check = quickstart.Check()
+    preference = "features.prefer_mxc=true"
+
+    local = quickstart.native_template(config, None, check, None)["entry"]
+    assert preference in local and local[local.index("--sandbox") + 1] == "workspace-write"
+    container = quickstart.native_template(config, {"image": "test"}, check, None)["entry"]
+    assert preference not in container
+
+    prior = {"quickstart": {"harness": "codex"}, "candidates": [{"harness": "codex", "entry": container}]}
+    assert quickstart.native_template(config, None, check, prior)["entry"] == container
+    prior["candidates"][0]["entry"] = local
+    assert quickstart.native_template(config, None, check, prior)["entry"] == local
+    benchflow = {"candidates": [{"harness": "codex", "entry": None}]}
+    assert quickstart.native_template(config, None, check, benchflow)["entry"] == container
+
+
 def test_skill_and_baseline_use_isolated_homes_and_stdin(tmp_path, monkeypatch):
     sample(tmp_path)
     skill = tmp_path / "skill"

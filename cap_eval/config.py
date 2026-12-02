@@ -325,6 +325,8 @@ def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False) 
             for key in ("timeout_seconds", "verifier_timeout_seconds"):
                 if key in entry:
                     task[key] = bounded_int(entry[key], f"{prefix} {key}")
+            if "cards" in entry:
+                task["cards"] = bounded_int(entry["cards"], f"{prefix} cards", 0)
         metric_rules = entry.get("metrics", suite.get("metrics", config.get("metrics")))
         if metric_rules is not None:
             if (not isinstance(metric_rules, dict) or any(not isinstance(key, str) or not key.strip()

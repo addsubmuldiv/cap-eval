@@ -26,9 +26,9 @@ class TerminalProgress:
             summary = (f"{counts['completed']}/{self.total}  pass {counts['pass']}  fail {counts['fail']}  "
                        f"infra {counts['infra_error']}  pending {counts['pending']}  "
                        f"retry {counts['retries']}  reused {counts['reused']}")
-            if event in ("phase", "retry"):
+            if event in ("phase", "retry", "waiting"):
                 slot = fields["slot"]
                 devices = ",".join(map(str, fields.get("devices", ()))) or "—"
-                detail = fields.get("phase", "retry")
+                detail = f"waiting for {fields['cards']} card(s)" if event == "waiting" else fields.get("phase", "retry")
                 summary += f"  {slot.task_id}/{slot.candidate_id} #{slot.repeat}  {fields.get('host', 'local')} [{devices}]  {detail}"
             print(summary, file=self.stream, flush=True)

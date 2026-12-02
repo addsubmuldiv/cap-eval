@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import hashlib
 import io
 import os
 from pathlib import Path, PurePosixPath
+from queue import Empty, Queue
 import re
 import shlex
 import shutil
 import subprocess
 import tarfile
+import tempfile
+from threading import Thread
 from urllib.parse import urlsplit
 
 from .storage import EvalError
@@ -29,18 +32,75 @@ class RemoteHost:
     port: int = 22
     work_root: str = "/tmp/cap-eval-remote"
     relay_port: int = 17897
+    user_config: bool = False
+    port_from_config: bool = False
+    control_path: str | None = None
+    dynamic_relay: bool = False
+    transport: object | None = field(default=None, repr=False, compare=False)
 
     @property
     def host_digest(self) -> str:
         return hashlib.sha256(f"{self.target}:{self.port}".encode("utf-8")).hexdigest()
 
     def ssh_options(self) -> list[str]:
-        return [
-            "-F", "none", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        options = [] if self.user_config else ["-F", "none"]
+        options += [
+            "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=12",
             "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=2",
-            "-p", str(self.port),
         ]
+        if not self.port_from_config:
+            options += ["-p", str(self.port)]
+        if self.control_path:
+            options += ["-S", self.control_path]
+        return options
+
+    @contextmanager
+    def session(self, *, interactive=False):
+        """Reuse an authenticated OpenSSH master when the installed client supports it."""
+        if self.control_path:
+            yield self
+            return
+        if os.name == "nt":
+            login = self.run(["true"], timeout=12, check=False)
+            if login.returncode == 0:
+                yield self
+                return
+            if not interactive:
+                raise EvalError("SSH noninteractive login failed. Check credentials, or run from a terminal for password login.")
+            from .ssh_password import password_session
+            with password_session(self) as authenticated:
+                yield replace(self, transport=authenticated)
+            return
+        with tempfile.TemporaryDirectory(prefix="ce-ssh-") as temp:
+            connected = replace(self, control_path=str(Path(temp) / "s"))
+            options = connected.ssh_options()
+            if interactive:
+                options[options.index("BatchMode=yes")] = "BatchMode=no"
+            proc = subprocess.run(["ssh", *options, "-o", "ClearAllForwardings=yes", "-M", "-N", "-f", self.target],
+                                  stdin=None if interactive else subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=None if interactive else subprocess.PIPE,
+                                  timeout=60 if interactive else 18, check=False)
+            if proc.returncode:
+                # Key-based clients can still open independent channels when multiplexing is unavailable.
+                check = self.run(["true"], timeout=12, check=False)
+                if check.returncode:
+                    if not interactive:
+                        raise EvalError("SSH login failed. Confirm the host key and credentials.")
+                    from .ssh_password import password_session
+                    with password_session(self) as authenticated:
+                        yield replace(self, transport=authenticated)
+                    return
+                yield self
+                return
+            try:
+                probe = connected.run(["true"], timeout=12, check=False)
+                if probe.returncode:
+                    raise EvalError("SSH established a control socket but could not open a command channel.")
+                yield connected
+            finally:
+                subprocess.run(["ssh", *connected.ssh_options(), "-O", "exit", self.target],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False)
 
     def ssh_argv(self, remote_argv: list[str], *, extra_ssh: list[str] | None = None) -> list[str]:
         return ["ssh", *self.ssh_options(), *(extra_ssh or []), self.target, shlex.join(remote_argv)]
@@ -49,14 +109,22 @@ class RemoteHost:
         self, remote_argv: list[str], *, timeout: int | float = 30,
         input_bytes: bytes | None = None, check: bool = True,
     ) -> subprocess.CompletedProcess:
-        proc = subprocess.run(
-            self.ssh_argv(remote_argv), input=input_bytes, capture_output=True,
-            timeout=timeout, check=False,
-        )
+        if self.transport:
+            proc = self.transport.run(remote_argv, input_bytes, timeout)
+        else:
+            proc = subprocess.run(
+                self.ssh_argv(remote_argv), input=input_bytes, capture_output=True,
+                timeout=timeout, check=False,
+            )
         if check and proc.returncode != 0:
             detail = proc.stderr.decode("utf-8", errors="replace").strip()[:2000]
             raise EvalError(f"Remote command {remote_argv[0]} failed: {detail}")
         return proc
+
+    def spawn(self, argv):
+        if self.transport:
+            return self.transport.spawn(argv)
+        return subprocess.Popen(self.ssh_argv(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def docker(self, args: list[str], *, timeout: int | float = 30) -> str:
         proc = self.run(["docker", *args], timeout=timeout, check=False)
@@ -165,6 +233,10 @@ class RemoteHost:
 
     @contextmanager
     def remote_socket(self, remote_script: str, remote_socket: str, *, local_relay_port: int | None):
+        if self.dynamic_relay:
+            with self.dynamic_socket(remote_script, remote_socket, local_relay_port=local_relay_port):
+                yield remote_socket
+            return
         tunnel = None
         bridge = None
         try:
@@ -203,6 +275,80 @@ class RemoteHost:
                             proc.kill()
                             proc.wait()
 
+    @contextmanager
+    def dynamic_socket(self, remote_script, remote_socket, *, local_relay_port):
+        with reverse_relay(self, local_relay_port) as port:
+            target = str(port) if port else "codex"
+            with self.spawn(["python3", "-I", remote_script, "bridge", remote_socket, target]) as bridge:
+                ready = Queue(maxsize=1)
+                Thread(target=lambda: ready.put(bridge.stdout.readline()), daemon=True).start()
+                try:
+                    if ready.get(timeout=15).strip() != b"READY":
+                        raise EvalError("Remote model bridge failed to start.")
+                    yield remote_socket
+                except Empty as error:
+                    raise EvalError("Remote model bridge did not become ready.") from error
+                finally:
+                    stop_process(bridge)
+
+
+def stop_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+@contextmanager
+def reverse_relay(host, local_port):
+    if local_port is None:
+        yield None
+        return
+    if host.transport:
+        with host.transport.reverse(local_port) as port:
+            yield port
+        return
+    requested = f"127.0.0.1:0:127.0.0.1:{local_port}"
+    if host.control_path:
+        prefix = ["ssh", *host.ssh_options(), "-O"]
+        proof = subprocess.run([*prefix, "forward", "-R", requested, host.target], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=15, check=False)
+        if proof.returncode or not proof.stdout.strip().isdigit():
+            raise EvalError("Could not allocate a remote model relay port.")
+        port = int(proof.stdout.strip())
+        try:
+            yield port
+        finally:
+            subprocess.run([*prefix, "cancel", "-R", requested, host.target], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=5, check=False)
+        return
+    process = subprocess.Popen(["ssh", *host.ssh_options(), "-v", "-N", "-o", "ExitOnForwardFailure=yes",
+                                "-R", requested, host.target], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    found = Queue(maxsize=1)
+    def consume():
+        reported = False
+        for line in process.stderr:
+            match = re.search(rb"Allocated port (\d+) for remote forward", line)
+            if match and not reported:
+                found.put(int(match[1]))
+                reported = True
+        if not reported:
+            found.put(None)
+    Thread(target=consume, daemon=True).start()
+    try:
+        port = found.get(timeout=15)
+        if not port or process.poll() is not None:
+            raise EvalError("Could not allocate a remote model relay port.")
+        yield port
+    except Empty as error:
+        raise EvalError("SSH did not report a remote relay port.") from error
+    finally:
+        stop_process(process)
+
 
 def validate_posix_path(path: str, label: str, *, allow_root: bool = False) -> str:
     if not isinstance(path, str) or not POSIX_PATH_RE.fullmatch(path):
@@ -214,7 +360,7 @@ def validate_posix_path(path: str, label: str, *, allow_root: bool = False) -> s
 
 
 def parse_remote_host(
-    spec: str, *, remote_root: str | None = None, relay_port: int | None = None,
+    spec: str, *, remote_root: str | None = None, relay_port: int | None = None, user_config=False,
 ) -> RemoteHost:
     if not isinstance(spec, str) or not spec.startswith("ssh://"):
         raise EvalError(f"Unsupported sandbox host: {spec!r}")
@@ -230,7 +376,8 @@ def parse_remote_host(
             raise EvalError(f"Invalid SSH sandbox username: {spec!r}")
         target = f"{parsed.username}@{hostname}"
     try:
-        port = parsed.port or 22
+        explicit_port = parsed.port
+        port = explicit_port if explicit_port is not None else 22
     except ValueError as error:
         raise EvalError(f"Invalid SSH sandbox port: {spec!r}") from error
     if not 1 <= port <= 65535:
@@ -239,4 +386,5 @@ def parse_remote_host(
     rport = 17897 if relay_port is None else relay_port
     if type(rport) is not int or not 1024 <= rport <= 65535:
         raise EvalError("sandbox.relay_port must be an integer between 1024 and 65535")
-    return RemoteHost(target=target, port=port, work_root=root, relay_port=rport)
+    return RemoteHost(target=target, port=port, work_root=root, relay_port=rport, user_config=user_config,
+                      port_from_config=user_config and explicit_port is None, dynamic_relay=user_config and relay_port is None)

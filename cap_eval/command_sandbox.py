@@ -249,9 +249,14 @@ def phase_timeout(deadline, limit):
     return min(limit, remaining)
 
 
-def create_container(create, name, image, env, *, remote: RemoteHost | None = None, deadline=None):
+def create_container(create, name, image, env, *, remote: RemoteHost | None = None, deadline=None, lease=None):
     def run_docker(args):
         options = {"timeout": phase_timeout(deadline, 30)} if deadline is not None else {}
+        if lease is not None and args[0] == "create":
+            from .resource_pool import lease_command
+
+            return lease_command(lease.host, "docker-create", lease.identity, lease.token, args,
+                                 timeout=options.get("timeout", 30), env=env)
         return remote.docker(args, **options) if remote is not None else checked_docker(args, env=env, **options)
 
     try:
@@ -272,22 +277,26 @@ def create_container(create, name, image, env, *, remote: RemoteHost | None = No
 
 
 def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, outcome, clocks,
-                      *, remote: RemoteHost | None = None, deadline=None):
+                      *, remote: RemoteHost | None = None, deadline=None, lease=None):
     def run_docker(args, **options):
         return remote.docker(args, **options) if remote is not None else checked_docker(args, **options)
 
     created = False
     try:
-        create_container(create, name, image, env, remote=remote, deadline=deadline)
+        create_container(create, name, image, env, remote=remote, deadline=deadline, lease=lease)
         created = True
         clocks["attached"] = time.monotonic()
         try:
             attach = ["docker", "start", "--attach"]
             if stdin != subprocess.DEVNULL:
                 attach.append("--interactive")
-            command = remote.ssh_argv([*attach, name]) if remote is not None else [*attach, name]
-            subprocess.run(command, stdout=stdout, stderr=stderr, stdin=stdin,
-                           timeout=phase_timeout(deadline, timeout), check=False)
+            limit = phase_timeout(deadline, timeout)
+            if remote is not None and remote.transport:
+                remote.transport.attach([*attach, name], None if stdin == subprocess.DEVNULL else stdin,
+                                        stdout, stderr, limit)
+            else:
+                command = remote.ssh_argv([*attach, name]) if remote is not None else [*attach, name]
+                subprocess.run(command, stdout=stdout, stderr=stderr, stdin=stdin, timeout=limit, check=False)
         except subprocess.TimeoutExpired:
             outcome["status"] = "timeout"
             return
@@ -301,12 +310,13 @@ def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, 
             raise EvalError(f"Docker did not report a completed command: {state[:2000]}")
         outcome["returncode"] = int(code)
     finally:
-        try:
-            options = {"timeout": 5} if deadline is not None else {}
-            run_docker(["rm", "-f", name], **options)
-        except EvalError as exc:
-            if created or "no such container" not in str(exc).lower():
-                raise
+        if created or lease is None:
+            try:
+                options = {"timeout": 5} if deadline is not None else {}
+                run_docker(["rm", "-f", name], **options)
+            except EvalError as exc:
+                if created or "no such container" not in str(exc).lower():
+                    raise
 
 
 def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=None, meter=None,
@@ -322,9 +332,9 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
         model_phase = phase in ("candidate", "reviewer")
         mode = sandbox.get("network", "none") if model_phase else "none"
         host_spec = sandbox.get("host", "local")
-        remote = (parse_remote_host(host_spec, remote_root=sandbox.get("remote_root"),
-                                    relay_port=sandbox.get("relay_port"))
-                  if host_spec != "local" else None)
+        remote = sandbox.get("_host")
+        if remote is None and host_spec != "local":
+            remote = parse_remote_host(host_spec, remote_root=sandbox.get("remote_root"), relay_port=sandbox.get("relay_port"))
         devices = list(sandbox.get("devices", ()))
         device_groups = sandbox.get("device_groups", "none")
         extra_mounts = list(sandbox.get("mounts", ()))
@@ -377,8 +387,12 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                       "--workdir", WORK if phase == "candidate" else "/tmp"]
             if shm_size:
                 create += ["--shm-size", shm_size]
-            for device in devices:
-                create += ["--device", device]
+            if "_lease_token" in sandbox:
+                from .resource_pool import device_flags
+                create += device_flags({**sandbox, "env": {}})
+            else:
+                for device in devices:
+                    create += ["--device", device]
             for extra_gid in device_gids:
                 if extra_gid != gid:
                     create += ["--group-add", str(extra_gid)]
@@ -460,6 +474,8 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             stdout = stack.enter_context((directory / f"{phase}.stdout.log").open("xb"))
             stderr = stack.enter_context((directory / f"{phase}.stderr.log").open("xb"))
             execution_options = {"deadline": deadline} if deadline is not None else {}
+            if "_lease" in sandbox:
+                execution_options["lease"] = sandbox["_lease"]
             execute_container(create, name, image, {**os.environ, **inherited}, timeout, stdin, stdout, stderr,
                               outcome, clocks, remote=remote, **execution_options)
             if remote is not None:
@@ -478,6 +494,8 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                 outcome["isolation"]["remote_host_sha256"] = remote.host_digest
             if devices:
                 outcome["isolation"]["devices"] = devices
+            if sandbox.get("_gpus"):
+                outcome["isolation"]["devices"] = list(sandbox["_gpus"])
             if extra_mounts:
                 outcome["isolation"]["mounts"] = [item["target"] for item in extra_mounts]
             if init_shell:

@@ -28,6 +28,8 @@ cap-eval auto --workflow review=./workflows/review.py --tasks ./tasks --verifier
 
 原生候选默认使用宿主 API 中继。如果任务及候选可信，可在本机进程模式显式设置 `trusted_local_subscription: true`，或传入 `--trusted-local-subscription`，以复用已登录的订阅。认证文件只在运行期间复制到临时会话目录，候选进程可读取该目录。可用 `CAP_EVAL_CODEX_AUTH_FILE` 或 `CAP_EVAL_CLAUDE_AUTH_FILE` 指定相应文件。极简 Docker 配置使用 API 中继，由宿主持有真实凭证。
 
+Windows 本机的极简配置让 Codex 自动优先使用可用的 MXC 沙箱，工作区内的文件可由候选编辑。
+
 ### 独立验收 Agent
 
 在 Linux Docker 环境中，可为需要代码审查的题库配置独立验收 Agent。镜像需提供所选 CLI 和检查脚本所需的运行环境。以下配置替换极简清单中的脚本式 `verifier`。
@@ -42,6 +44,22 @@ verifier:
 ```
 
 每道题可用自己的 `acceptance.md` 补充标准。工具先在离线容器里做必过检查。检查通过后，Agent 从另一容器读取交付物和检查结果，可引用代码路径或 `tool:tests`。证据不足时记录待复核。验收标准、Skill、工具和指定模型随计划冻结，验收用量和耗时单独归档。验收配置发生变化会影响正式对比。
+
+### 多机和动态分卡
+
+```yaml
+machines: [local, "ssh://train-02"]
+image: eval-training:v1
+defaults:
+  cards: 2
+resource_wait_seconds: 300
+```
+
+`ssh://train-02` 可以引用本机 SSH 配置中的别名。先用 `check` 查看可达机器、镜像摘要和空闲卡。密码登录在运行终端由 SSH 处理。自动分卡要求在 Linux Docker 执行机上安装相应驱动和 `npu-smi` 或 `nvidia-smi`，镜像也需要能验证分到的设备。预检遇到镜像不一致时会排除该机器，续跑仍使用清单固定的镜像 ID。
+
+Windows 等无法使用 OpenSSH 连接复用的客户端，可用 `python -m pip install -e '.[ssh]'` 启用交互式密码会话。会话先核对已有的主机密钥。密码只在终端输入，后续命令与转发复用同一条连接。
+
+需要更多卡的任务优先等待同机整组。可在题目的 `task.yaml` 覆盖 `cards`。CapEval 在宿主上持有跨进程租约，并用独立的远端中继端口运行每次尝试。没有指定 `--jobs` 时，多机默认使用与可执行机器数相同的并发上限。等待超时的试验列在 `resource-wait.json`，之后可续跑。断线后续跑同一归档会按 `resource-leases.json` 核对本轮宿主身份与 Docker 容器。如果 Docker 创建结果不明确，终端会列出仍待回收的租约，宿主保留占用，直到能够确认并清理容器。尝试记录包含实际设备和驱动，正式对比会核对这些条件。
 
 ### 完整配置
 

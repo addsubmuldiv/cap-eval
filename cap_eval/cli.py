@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,8 +20,10 @@ from .crossrun import compare_runs, comparison_markdown
 from .litellm import import_catalog
 from .trials import validate_usage
 from .usage import NATIVE_FORMATS, usage_settings
-from .quickstart import Check, preflight
+from .quickstart import Check, is_compact, preflight
 from .progress import TerminalProgress
+from .remote_docker import parse_remote_host
+from .resource_pool import ResourcePool
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -41,7 +45,7 @@ def create_parser() -> argparse.ArgumentParser:
     auto.add_argument("--image")
     for command in (run, auto):
         command.add_argument("--only", action="append", default=[], metavar="CANDIDATE", help="Execute only the named candidate (repeatable)")
-        command.add_argument("--jobs", type=int, default=1, help="Parallel slots with disjoint resources; default 1")
+        command.add_argument("--jobs", type=int, help="Parallel slots; default 1 or one per eligible machine")
         command.add_argument("-o", "--output", "--run-dir", type=Path, help="Run directory")
         mode = command.add_mutually_exclusive_group()
         mode.add_argument("--prepare-only", action="store_true", help="Write the manifest and snapshots without executing trials")
@@ -140,23 +144,51 @@ def check_command(args):
         for row in result.tasks:
             print(f"{row['id']} | {row.get('cards', row.get('resources'))} | {row['timeout_seconds']}s | "
                   f"{row['verifier_timeout_seconds']}s | {row.get('verifier', '—')}")
-        print("MACHINE | STATUS | IMAGE")
+        print("MACHINE | STATUS | FREE / CAPACITY | IMAGE")
         for row in result.machines:
-            print(f"{row['host']} | {row['status']} | {row.get('image', '—')}")
+            counts = f"{row['free']}/{row['capacity']}" if "capacity" in row else "—"
+            print(f"{row['host']} | {row['status']} | {counts} | {row.get('image', '—')}")
         for issue in result.issues:
             print(f"{issue['severity'].upper()} {issue['field']}  {issue['message']}")
     return 1 if result.plan is None or any(row["severity"] == "error" for row in result.issues) else 0
 
 
 def run_from_config(args: argparse.Namespace) -> Path:
-    if args.jobs < 1:
+    if args.jobs is not None and args.jobs < 1:
         raise EvalError("--jobs must be at least 1")
     path = (Path.cwd() / "auto.yaml" if args.command == "auto" else args.config).resolve()
     config = auto_config(args) if args.command == "auto" else load_mapping(path)
     run_dir = (args.output or new_run_path(path)).resolve()
     existing = load_manifest(run_dir) if (run_dir / "manifest.json").is_file() else None
-    plan = preflight(config, path.parent, existing=existing, only=set(args.only),
-                     credentials=not args.prepare_only).require_plan()
+    with ExitStack() as stack:
+        connections = {}
+        machines = config.get("machines", [])
+        if is_compact(config) and isinstance(machines, list) and config.get("image"):
+            for address in machines:
+                if not isinstance(address, str) or address == "local" or address in connections:
+                    continue
+                try:
+                    host = parse_remote_host(address, user_config=True)
+                    connections[address] = stack.enter_context(host.session(interactive=sys.stdin.isatty()))
+                except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
+                    connections[address] = error
+        check = preflight(config, path.parent, existing=existing, only=set(args.only),
+                          credentials=not args.prepare_only, connections=connections)
+        if (existing and not args.prepare_only and (run_dir / "resource-leases.json").is_file()
+                and (check.plan is None or any(issue["severity"] == "error" for issue in check.issues))):
+            with run_lock(run_dir):
+                ResourcePool((), check.recovery_hosts).bind(run_dir)
+        plan = check.require_plan()
+        for issue in check.issues:
+            if issue["severity"] == "warning":
+                print(f"cap-eval: {issue['field']}: {issue['message']}", file=sys.stderr)
+        resources = (ResourcePool(check.hosts, check.recovery_hosts)
+                     if plan.manifest.get("quickstart", {}).get("scheduler") else None)
+        jobs = args.jobs or (len(check.hosts) if resources is not None else 1)
+        return execute_plan(args, plan, run_dir, jobs, resources)
+
+
+def execute_plan(args, plan, run_dir, jobs, resource_pool):
     unknown = set(args.only) - {c["id"] for c in plan.manifest["candidates"]}
     if unknown:
         raise EvalError(f"Unknown --only candidate: {', '.join(sorted(unknown))}")
@@ -173,7 +205,18 @@ def run_from_config(args: argparse.Namespace) -> Path:
                 selected.update(read_json(scope_path)["selected"])
             write_json(scope_path, {"manifest_fingerprint": plan.manifest["fingerprint"], "selected": sorted(selected)})
             progress = TerminalProgress(sys.stderr) if sys.stderr.isatty() else None
-            run_trials(run_dir, plan, retry_infra=args.retry_infra, only=set(args.only), jobs=args.jobs, progress=progress)
+            run_trials(run_dir, plan, retry_infra=args.retry_infra, only=set(args.only), jobs=jobs, progress=progress,
+                       resource_pool=resource_pool)
+            if resource_pool is not None:
+                for blocked in read_json(run_dir / "resource-wait.json")["blocked"]:
+                    print(f"cap-eval: {blocked['task']}/{blocked['candidate']} #{blocked['repeat']} "
+                          f"waited for {blocked['cards']} card(s): {blocked['reason']}", file=sys.stderr)
+                if resource_pool.reservations:
+                    print(f"cap-eval: {len(resource_pool.reservations)} lease(s) need host-side cleanup. "
+                          "Resume this run when the hosts can confirm container cleanup.", file=sys.stderr)
+                    for token, detail in resource_pool.cleanup_errors.items():
+                        print(f"cap-eval: {resource_pool.reservations[token]['host']} ({token[:8]}): {detail}",
+                              file=sys.stderr)
         write_report(run_dir, plan.manifest)
     return run_dir
 

@@ -230,6 +230,8 @@ def attempt_conditions(record):
     }
     if verification.get("agent_started"):
         result["reviewer_usage"] = record.get("verifier_usage")
+    if record.get("resource_allocation"):
+        result["resource_allocation"] = record["resource_allocation"]
     return result
 
 
@@ -615,7 +617,8 @@ def condition_text(keys):
              "backend_image_unrecorded": "缺少后端运行镜像", "missing_valid_trials": "缺少有效验收",
              "metrics": "预先指定的验收指标不同", "reviewer_protocol": "独立验收协议不同",
              "reviewer_models": "验收 Agent 实际模型不同", "reviewer_model_unconfirmed": "验收 Agent 实际模型未确认",
-             "reviewer_routes": "验收 Agent 请求渠道不同", "reviewer_route_unconfirmed": "验收 Agent 请求渠道未确认"}
+             "reviewer_routes": "验收 Agent 请求渠道不同", "reviewer_route_unconfirmed": "验收 Agent 请求渠道未确认",
+             "observed_placement": "实测机器、设备或驱动不同", "resource_allocation_unrecorded": "缺少实际资源分配回执"}
     return "、".join(names.get(key, key) for key in keys)
 
 

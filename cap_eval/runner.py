@@ -276,7 +276,8 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         meter = settings if phase == "candidate" else None
         if progress := getattr(context, "progress", None):
             progress("phase", slot=context.slot, phase=phase,
-                     host=(sandbox or {}).get("host", "local"), devices=(sandbox or {}).get("devices", []))
+                     host=(sandbox or {}).get("host", "local"),
+                     devices=(sandbox or {}).get("_card_keys", (sandbox or {}).get("devices", [])))
         if sandbox:
             from .command_sandbox import run_docker_phase
             check_command_inputs(controls, context.config_dir)
@@ -343,7 +344,7 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         from .reviewer import run_reviewer
         if progress := getattr(context, "progress", None):
             progress("phase", slot=context.slot, phase="verifier", host=sandbox.get("host", "local"),
-                     devices=sandbox.get("devices", []))
+                     devices=sandbox.get("_card_keys", sandbox.get("devices", [])))
         verification, verifier_execution, review_usage = run_reviewer(task, context, timeout, execution.get("isolation", {}))
         write_json(verdict_path, verification)
         if review_usage is not None:
@@ -429,11 +430,17 @@ def benchflow_trial(manifest: dict, task: dict, candidate: dict, context: Execut
     return result
 
 
-def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, candidate: dict, jobs=1, progress=None) -> dict:
+def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, candidate: dict, jobs=1, progress=None,
+                *, lease=None) -> dict:
     directory = attempt_path(run_dir, slot, number)
     directory.mkdir(parents=True)
     started_at = now()
     try:
+        if lease is not None:
+            from .resource_pool import selected_sandbox, verify_visible
+            sandbox = selected_sandbox(task["sandbox"], lease)
+            verify_visible(lease, sandbox)
+            task = {**task, "sandbox": sandbox}
         context = prepare_attempt(run_dir, directory, task, plan, slot, candidate, progress)
         prompt_digest = file_digest(context.prompt)
         trial = benchflow_trial if task["backend"] == "benchflow" else command_trial
@@ -461,11 +468,14 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
         "finished_at": now(),
         "evidence": list(dict.fromkeys([*result.get("evidence", []), *attempt_evidence(directory)])),
     }
+    if lease is not None:
+        record["resource_allocation"] = lease.receipt()
     write_json(directory / "record.json", record)
     return record
 
 
-def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(), jobs=1, progress=None) -> None:
+def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(), jobs=1, progress=None,
+               resource_pool=None) -> None:
     manifest = plan.manifest
     tasks = {task["id"]: task for task in manifest["tasks"]}
     candidates = {candidate["id"]: candidate for candidate in manifest["candidates"]}
@@ -494,6 +504,11 @@ def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(),
     pending = [slot for slot in execution_order(manifest) if not only or slot.candidate_id in only]
     if progress:
         progress("start", total=len(pending))
+    if resource_pool is not None:
+        from .dynamic import run_dynamic_trials
+        run_dynamic_trials(run_dir, plan, pending, tasks, candidates, run_attempt, resource_pool,
+                           retry_infra=retry_infra, jobs=jobs, progress=progress)
+        return
     if jobs == 1:
         for slot in pending:
             run_slot(slot)

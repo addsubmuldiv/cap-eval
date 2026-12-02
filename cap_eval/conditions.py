@@ -39,6 +39,8 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
     models, unconfirmed, routes, gaps, meter_gaps = set(), set(), {}, set(), set()
     reviewer_models = set()
     reviewer_routes = set()
+    scheduler = manifest.get("quickstart", {}).get("scheduler")
+    placements = set()
     native_budget = task["backend"] == "benchflow" and bool(task.get("benchflow_target", {}).get("sha256"))
     if not valid:
         gaps.add("missing_valid_trials")
@@ -61,6 +63,12 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
             gaps.add("interrupted_attempt")
         elif row.get("source") != "run":
             gaps.add("external_judgment")
+        if scheduler:
+            placement = row.get("resource_allocation")
+            if placement:
+                placements.add(json_digest({key: value for key, value in placement.items() if key != "lease_id"}))
+            else:
+                gaps.add("resource_allocation_unrecorded")
         if receipt.get("web_search") == "unverified-custom-command" and receipt.get("network") != "none":
             gaps.add("search_policy_unverified")
         if type(row.get("jobs")) is int and row["jobs"] > 0:
@@ -154,12 +162,17 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
         result["reviewer_protocol"] = task["reviewer"]
         result["reviewer_models"] = sorted(reviewer_models)
         result["reviewer_routes"] = sorted(reviewer_routes)
+    if scheduler:
+        result["cards"] = task.get("cards", 0)
+        result["allocation_policy"] = scheduler
+        result["observed_placement"] = sorted(placements)
     return result
 
 
 def assess(left, right):
     observed = {"observed_models", "unconfirmed_models", "routes", "gaps", "meter_limitations", "isolation_levels",
-                "observed_isolation", "runtime", "timing_basis", "jobs", "reviewer_models", "reviewer_routes"}
+                "observed_isolation", "runtime", "timing_basis", "jobs", "reviewer_models", "reviewer_routes",
+                "observed_placement"}
     conflicts = [key for key in dict.fromkeys((*left, *right))
                  if key not in observed and left.get(key) != right.get(key)]
     gaps = set(left["gaps"]) | set(right["gaps"])
@@ -178,6 +191,9 @@ def assess(left, right):
     a, b = left.get("reviewer_routes", []), right.get("reviewer_routes", [])
     if len(a) > 1 or len(b) > 1 or (a and b and a != b):
         conflicts.append("reviewer_routes")
+    a, b = left.get("observed_placement", []), right.get("observed_placement", [])
+    if len(a) > 1 or len(b) > 1 or (a and b and a != b):
+        conflicts.append("observed_placement")
     for model in left["routes"].keys() & right["routes"].keys():
         a, b = left["routes"][model], right["routes"][model]
         for i, key in enumerate(("provider", "service_tier", "price_tier", "billing_mode")):
