@@ -337,11 +337,22 @@ def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False) 
                 raise EvalError(f"{prefix} sandbox requires backend: command")
             task["sandbox"] = normalize_sandbox(sandbox, prefix)
             task["verifier"] = checked_verifier_entry(verifier)
+        if compact and "reviewer" in config:
+            from .reviewer import freeze_reviewer
+            task["reviewer"] = freeze_reviewer(config["reviewer"], entry.get("reviewer_rubric"),
+                                               config_dir, prefix, sources)
         verifier_inputs = entry.get("verifier_inputs", suite.get("verifier_inputs", config.get("verifier_inputs")))
         if verifier_inputs is not None:
-            if not sandbox or verifier is None:
+            if not sandbox or (verifier is None and "reviewer" not in task):
                 raise EvalError("verifier_inputs requires a Docker command verifier")
             extra = pinned_files(verifier_inputs, config_dir, sources, prefix / "verifier-inputs")
+            if "reviewer" in task:
+                from .command_sandbox import phase_target
+                task["reviewer"]["private_inputs"] = [
+                    {"path": item["snapshot"], "sha256": item["sha256"],
+                     "mount_path": phase_target((config_dir / item["path"]).resolve(), config_dir)}
+                    for item in extra
+                ]
             files = {f["path"]: f for f in task["verifier_files"]}
             for item in extra:
                 files[item["path"]] = {"path": item["path"], "sha256": item["sha256"]}
@@ -496,6 +507,11 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None) -
     if "pinned_files" in config:
         manifest["pinned_files"] = pinned_files(config["pinned_files"], config_dir, sources)
     private_entries = {(config_dir / f["path"]).resolve() for t in tasks for f in t["verifier_files"]}
+    if any("reviewer" in task for task in tasks):
+        from .reviewer import reviewer_input_paths
+        for task in tasks:
+            if "reviewer" in task:
+                private_entries.update(reviewer_input_paths(task["reviewer"], sources))
     for task in tasks:
         if not task.get("sandbox") and compact is None:
             continue
@@ -504,16 +520,17 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None) -
         public = [task["workspace"], task["prompt"], *(c["artifact"] for c in candidates if c.get("artifact"))]
         for pin in public:
             location = sources[Path(pin["path"])][0]
-            if location is not None and any(item.is_relative_to(location) for item in private):
+            if location is not None and any(item.is_relative_to(location) or location.is_relative_to(item)
+                                            for item in private):
                 raise EvalError(f"Public input {location} contains a verifier file or a private control; keep it outside candidate inputs")
         for candidate in candidates:
-            if any((config_dir / f["path"]).resolve() in private_entries and
+            if any(any((config_dir / f["path"]).resolve().is_relative_to(item) for item in private_entries) and
                    (config_dir / f["path"]).resolve() != Path(sys.executable).resolve() for f in candidate["entry_files"]):
                 raise EvalError(f"Candidate {candidate['id']} exposes a private verifier file")
         if compact is not None and (sandbox := task.get("sandbox")):
             for mount in sandbox.get("mounts", []):
                 mounted = Path(mount["source"]).resolve()
-                if any(item.is_relative_to(mounted) for item in private):
+                if any(item.is_relative_to(mounted) or mounted.is_relative_to(item) for item in private):
                     raise EvalError(f"Mount {mount['source']} contains a private verifier input. Use a separate directory.")
     if "pricing" in config:
         manifest["pricing"] = load_prices(nonempty(config["pricing"], "pricing"), config_dir)
@@ -543,6 +560,14 @@ def load_manifest(run_dir: Path) -> dict:
 
 
 def prepare_run(plan: Plan, run_dir: Path) -> None:
+    output = run_dir.resolve()
+    for task in plan.manifest["tasks"]:
+        if "reviewer" not in task:
+            continue
+        for mount in task["sandbox"].get("mounts", []):
+            source = Path(mount["source"]).resolve()
+            if output.is_relative_to(source) or source.is_relative_to(output):
+                raise EvalError("The run directory and candidate mounts must not overlap when using an Agent verifier.")
     manifest_path = run_dir / "manifest.json"
     if manifest_path.exists():
         existing = load_manifest(run_dir)

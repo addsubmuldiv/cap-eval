@@ -43,12 +43,13 @@ def _union_seconds(intervals):
 
 class UsageLedger:
     def __init__(self, path: Path, *, snapshot_path: Path | None = None, protocol="anthropic",
-                 provider=None, model_aliases=None, clock=None):
+                 provider=None, model_aliases=None, clock=None, route_sha256=None):
         self.path = path
         self.snapshot_path = snapshot_path
         self.protocol = _protocol(protocol)
         self.settings = {"provider": provider, "model_aliases": model_aliases or {}}
         self.clock = clock or time.monotonic
+        self.route_sha256 = route_sha256
         self._lock = threading.RLock()
         self._started = 0
         self._pending = {}
@@ -177,6 +178,8 @@ class UsageLedger:
         complete = sum(row["complete"] for row in records)
         rejected = sum(row["outcome"] == "non_billable" for row in records)
         result = usage_result(f"{self.protocol}_gateway", rows, complete=self._started == complete + rejected)
+        if self.route_sha256:
+            result["route_sha256"] = self.route_sha256
         if rejected and rejected == self._started:
             result["coverage"] = "complete"
         elif result["coverage"] == "unknown" and any(row["outcome"] == "partial" for row in records):
@@ -255,8 +258,11 @@ def local_metering(env: dict, directory: Path, usage_path: Path, *, protocol="an
     official = {"api.openai.com": "openai", "api.anthropic.com": "anthropic", "generativelanguage.googleapis.com": "google"}
     parsed = urlsplit(base)
     route_provider = provider or (official.get(parsed.netloc) if parsed.scheme == "https" else None)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    route = hashlib.sha256(json.dumps((protocol, parsed.scheme, parsed.hostname, port, parsed.path.rstrip("/")),
+                                      ensure_ascii=True).encode("utf-8")).hexdigest()
     ledger = UsageLedger(directory / "model-requests.jsonl", snapshot_path=usage_path, protocol=protocol,
-                         provider=route_provider, model_aliases=model_aliases)
+                         provider=route_provider, model_aliases=model_aliases, route_sha256=route)
     token = secrets.token_urlsafe(32)
     openai_cache_key = cache_key if protocol == "openai" and route_provider == "openai" else None
     server = start_relay(base, auth, token, ledger, block_web_search=block_web_search, cache_key=openai_cache_key)

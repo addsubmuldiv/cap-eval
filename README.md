@@ -28,6 +28,21 @@ cap-eval auto --workflow review=./workflows/review.py --tasks ./tasks --verifier
 
 原生候选默认使用宿主 API 中继。如果任务及候选可信，可在本机进程模式显式设置 `trusted_local_subscription: true`，或传入 `--trusted-local-subscription`，以复用已登录的订阅。认证文件只在运行期间复制到临时会话目录，候选进程可读取该目录。可用 `CAP_EVAL_CODEX_AUTH_FILE` 或 `CAP_EVAL_CLAUDE_AUTH_FILE` 指定相应文件。极简 Docker 配置使用 API 中继，由宿主持有真实凭证。
 
+### 独立验收 Agent
+
+在 Linux Docker 环境中，可为需要代码审查的题库配置独立验收 Agent。镜像需提供所选 CLI 和检查脚本所需的运行环境。以下配置替换极简清单中的脚本式 `verifier`。
+
+```yaml
+verifier:
+  agent: codex
+  rubric: ./acceptance.md
+  skills: [./review-skills/code-review]
+  tools:
+    tests: ./verify.py
+```
+
+每道题可用自己的 `acceptance.md` 补充标准。工具先在离线容器里做必过检查。检查通过后，Agent 从另一容器读取交付物和检查结果，可引用代码路径或 `tool:tests`。证据不足时记录待复核。验收标准、Skill、工具和指定模型随计划冻结，验收用量和耗时单独归档。验收配置发生变化会影响正式对比。
+
 ### 完整配置
 
 ```text

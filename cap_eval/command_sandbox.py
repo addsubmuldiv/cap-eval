@@ -55,6 +55,13 @@ def bind(source: Path | str, destination: str, *, writable: bool = False) -> lis
     return ["--mount", value.getvalue().rstrip("\n")]
 
 
+def phase_target(host, config_dir):
+    if host.is_relative_to(config_dir):
+        return f"{ROOT}/{host.relative_to(config_dir).as_posix()}"
+    group = hashlib.sha256(str(host.parent).encode()).hexdigest()[:24]
+    return f"/opt/capeval/external/{group}/{host.name}"
+
+
 def phase_files(files: list[dict], config_dir: Path, staging: Path) -> dict[Path, tuple[Path, str]]:
     locations = {}
     for index, pinned in enumerate(files):
@@ -63,12 +70,7 @@ def phase_files(files: list[dict], config_dir: Path, staging: Path) -> dict[Path
             raise EvalError(f"Expected a regular pinned phase file: {host}")
         copy = staging / str(index) / host.name
         copy_pinned(host, copy, pinned["sha256"])
-        if host.is_relative_to(config_dir):
-            relative = host.relative_to(config_dir).as_posix()
-            target = f"{ROOT}/{relative}"
-        else:
-            group = hashlib.sha256(str(host.parent).encode()).hexdigest()[:24]
-            target = f"/opt/capeval/external/{group}/{host.name}"
+        target = pinned.get("mount_path") or phase_target(host, config_dir)
         locations[host] = (copy, target)
     return locations
 
@@ -79,7 +81,7 @@ def command_args(argv, context, phase, locations, artifact):
         "{usage}": f"{OUTPUT}/usage.json", "{verdict}": f"{OUTPUT}/verdict.json",
         "{root}": ROOT, "{config_dir}": ROOT,
     }
-    if phase == "candidate":
+    if phase in ("candidate", "reviewer"):
         markers["{prompt}"] = "/prompt/" + context.prompt.name
         if artifact is not None:
             markers["{artifact}"] = "/artifact"
@@ -141,7 +143,7 @@ def phase_env(context, phase, timeout, artifact):
     # Suppress proxy injection by the Docker client when its user configuration contains proxies.
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY"):
         env[name] = env[name.lower()] = ""
-    if phase == "candidate":
+    if phase in ("candidate", "reviewer"):
         env["CAP_EVAL_PROMPT_FILE"] = "/prompt/" + context.prompt.name
         if artifact is not None:
             env["CAP_EVAL_ARTIFACT"] = "/artifact"
@@ -200,14 +202,14 @@ def checked_docker(args, *, timeout=30, **options):
     return proc.stdout.strip()
 
 
-def docker_host(remote: RemoteHost | None = None):
+def docker_host(remote: RemoteHost | None = None, *, timeout=None):
     # Project just the required daemon fields: docker info can also contain proxy URLs, labels and registry details.
     template = ('{"id":{{json .ID}},"architecture":{{json .Architecture}},"cpus":{{json .NCPU}},'
                 '"memory_bytes":{{json .MemTotal}},"kernel":{{json .KernelVersion}},'
                 '"os_type":{{json .OSType}},"server_version":{{json .ServerVersion}}}')
     try:
-        raw = (remote.docker(["info", "--format", template], timeout=10) if remote is not None
-               else checked_docker(["info", "--format", template], timeout=5))
+        raw = (remote.docker(["info", "--format", template], timeout=10 if timeout is None else timeout)
+               if remote is not None else checked_docker(["info", "--format", template], timeout=5 if timeout is None else timeout))
         data = json.loads(raw)
     except (OSError, EvalError, ValueError, TypeError, subprocess.SubprocessError):
         return None
@@ -238,9 +240,19 @@ def resolve_device_gids(devices: list[str], mode: str, remote: RemoteHost | None
     return list(dict.fromkeys(gids))
 
 
-def create_container(create, name, image, env, *, remote: RemoteHost | None = None):
+def phase_timeout(deadline, limit):
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("Docker phase budget", limit)
+    return min(limit, remaining)
+
+
+def create_container(create, name, image, env, *, remote: RemoteHost | None = None, deadline=None):
     def run_docker(args):
-        return remote.docker(args) if remote is not None else checked_docker(args, env=env)
+        options = {"timeout": phase_timeout(deadline, 30)} if deadline is not None else {}
+        return remote.docker(args, **options) if remote is not None else checked_docker(args, env=env, **options)
 
     try:
         run_docker(create)
@@ -260,13 +272,13 @@ def create_container(create, name, image, env, *, remote: RemoteHost | None = No
 
 
 def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, outcome, clocks,
-                      *, remote: RemoteHost | None = None):
-    def run_docker(args):
-        return remote.docker(args) if remote is not None else checked_docker(args)
+                      *, remote: RemoteHost | None = None, deadline=None):
+    def run_docker(args, **options):
+        return remote.docker(args, **options) if remote is not None else checked_docker(args, **options)
 
     created = False
     try:
-        create_container(create, name, image, env, remote=remote)
+        create_container(create, name, image, env, remote=remote, deadline=deadline)
         created = True
         clocks["attached"] = time.monotonic()
         try:
@@ -274,13 +286,15 @@ def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, 
             if stdin != subprocess.DEVNULL:
                 attach.append("--interactive")
             command = remote.ssh_argv([*attach, name]) if remote is not None else [*attach, name]
-            subprocess.run(command, stdout=stdout, stderr=stderr, stdin=stdin, timeout=timeout, check=False)
+            subprocess.run(command, stdout=stdout, stderr=stderr, stdin=stdin,
+                           timeout=phase_timeout(deadline, timeout), check=False)
         except subprocess.TimeoutExpired:
             outcome["status"] = "timeout"
             return
         finally:
             clocks["detached"] = time.monotonic()
-        state = run_docker(["inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.Error}}", name])
+        options = {"timeout": phase_timeout(deadline, 30)} if deadline is not None else {}
+        state = run_docker(["inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.Error}}", name], **options)
         status, _, details = state.partition(" ")
         code = details.partition(" ")[0]
         if status != "exited" or not code.isdecimal():
@@ -288,23 +302,25 @@ def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, 
         outcome["returncode"] = int(code)
     finally:
         try:
-            run_docker(["rm", "-f", name])
+            options = {"timeout": 5} if deadline is not None else {}
+            run_docker(["rm", "-f", name], **options)
         except EvalError as exc:
             if created or "no such container" not in str(exc).lower():
                 raise
 
 
 def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=None, meter=None,
-                     pass_env=(), capture=None, cache_key=None) -> dict:
+                     pass_env=(), capture=None, cache_key=None, review_skills=(), review_base=None, deadline=None) -> dict:
     started = time.monotonic()
     clocks = {}
     outcome = {"argv": list(argv), "status": "exited", "returncode": None}
     directory = context.attempt_dir
     try:
         image = sandbox.get("image")
-        if phase not in ("candidate", "verifier") or not isinstance(image, str) or not IMAGE.fullmatch(image):
-            raise EvalError("Docker phases require a candidate or verifier and an immutable sha256 image ID")
-        mode = sandbox.get("network", "none") if phase == "candidate" else "none"
+        if phase not in ("candidate", "verifier", "reviewer") or not isinstance(image, str) or not IMAGE.fullmatch(image):
+            raise EvalError("Docker phases require a supported phase and an immutable sha256 image ID")
+        model_phase = phase in ("candidate", "reviewer")
+        mode = sandbox.get("network", "none") if model_phase else "none"
         host_spec = sandbox.get("host", "local")
         remote = (parse_remote_host(host_spec, remote_root=sandbox.get("remote_root"),
                                     relay_port=sandbox.get("relay_port"))
@@ -323,7 +339,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             entries = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="capeval-entry-")))
             files = phase_files(files, context.config_dir, entries)
             args = command_args(argv, context, phase, files, artifact)
-            if phase == "candidate":
+            if model_phase:
                 args, web_search = sandbox_network.fixed_cli_argv(args)
             outcome["argv"] = args
             env = {**phase_env(context, phase, timeout, artifact), **static_env}
@@ -333,7 +349,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                          and key.upper() not in reserved
                          and not key.upper().startswith(("ANTHROPIC_", "OPENAI_", "GOOGLE_", "GEMINI_"))}
             forwarded = sorted(inherited)
-            settings = (meter or {}) if phase == "candidate" else {}
+            settings = (meter or {}) if model_phase else {}
             candidate = getattr(context, "candidate", None) or {}
             if candidate.get("prompt_stdin") and candidate.get("harness") == "codex" and settings.get("metering") == "openai-relay":
                 env["CAP_EVAL_CODEX_HTTP_RELAY"] = "1"
@@ -382,7 +398,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                     remote_file_dir = f"{remote_dir}/entries/{index}"
                     remote.upload_path(source, remote_file_dir)
                     create += bind(f"{remote_file_dir}/{source.name}", target)
-                if phase == "candidate":
+                if model_phase:
                     remote_prompt_dir = f"{remote_dir}/prompt"
                     remote.upload_path(context.prompt, remote_prompt_dir)
                     create += bind(f"{remote_prompt_dir}/{context.prompt.name}", env["CAP_EVAL_PROMPT_FILE"])
@@ -401,7 +417,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                 create += mounts
                 for source, target in files.values():
                     create += bind(source, target)
-                if phase == "candidate":
+                if model_phase:
                     create += bind(context.prompt, env["CAP_EVAL_PROMPT_FILE"])
                     if web_search != "unverified-custom-command":
                         create.append("--interactive")
@@ -411,6 +427,22 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                         install = skill_installation(getattr(context, "candidate", None), artifact, PurePosixPath(HOME))
                         if install is not None:
                             create += bind(artifact, install.as_posix())
+            if phase == "reviewer":
+                if review_base is not None:
+                    source = review_base
+                    if remote is not None:
+                        source = f"{remote_dir}/review-original"
+                        remote.upload_path(review_base, source)
+                    create += bind(source, "/opt/capeval/original")
+                for index, (path, skill) in enumerate(review_skills):
+                    install_path = skill_installation(skill, path, PurePosixPath(HOME))
+                    if install_path is None:
+                        raise EvalError("The reviewer Skill could not be installed.")
+                    source = path
+                    if remote is not None:
+                        source = f"{remote_dir}/review-skills/{index}"
+                        remote.upload_path(path, source)
+                    create += bind(source, install_path.as_posix())
             for key, value in env.items():
                 create += ["--env", f"{key}={value}"]
             remote_env_file = None
@@ -427,14 +459,15 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             create += ["--entrypoint", launch_args[0], image, *launch_args[1:]]
             stdout = stack.enter_context((directory / f"{phase}.stdout.log").open("xb"))
             stderr = stack.enter_context((directory / f"{phase}.stderr.log").open("xb"))
+            execution_options = {"deadline": deadline} if deadline is not None else {}
             execute_container(create, name, image, {**os.environ, **inherited}, timeout, stdin, stdout, stderr,
-                              outcome, clocks, remote=remote)
+                              outcome, clocks, remote=remote, **execution_options)
             if remote is not None:
                 assert remote_dir is not None
                 if phase == "candidate":
                     remote.download_dir(f"{remote_dir}/workspace", context.workspace)
                     remote.download_file(f"{remote_dir}/output/usage.json", stage / "usage.json", max_bytes=MAX_RECEIPT)
-                elif outcome["status"] == "exited":
+                elif phase == "verifier" and outcome["status"] == "exited":
                     remote.download_file(f"{remote_dir}/output/verdict.json", stage / "verdict.json", max_bytes=MAX_RECEIPT)
                     remote.download_file(f"{remote_dir}/output/usage.json", stage / "usage.json", max_bytes=MAX_RECEIPT)
             outcome["isolation"] = {"engine": "docker", "image": image, "network": mode,
@@ -449,7 +482,9 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                 outcome["isolation"]["mounts"] = [item["target"] for item in extra_mounts]
             if init_shell:
                 outcome["isolation"]["init_shell"] = hashlib.sha256(init_shell.encode("utf-8")).hexdigest()
-            if host := docker_host(remote):
+            remaining = None if deadline is None else deadline - time.monotonic()
+            host = docker_host(remote) if remaining is None else docker_host(remote, timeout=min(5, remaining)) if remaining > 0 else None
+            if host:
                 outcome["isolation"]["docker_host"] = host
             if phase == "candidate":
                 outcome["isolation"]["web_search"] = web_search
@@ -462,7 +497,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                     output_receipt(stage / "usage.json", directory / "candidate-reported-usage.json", self_report=True)
                 except (OSError, ValueError, EvalError, RecursionError) as exc:
                     outcome["self_report_error"] = str(exc)
-            elif outcome["status"] == "exited":
+            elif phase == "verifier" and outcome["status"] == "exited":
                 output_receipt(stage / "verdict.json", directory / "verdict.json")
                 output_receipt(stage / "usage.json", directory / "verifier-usage.json")
     except (AttributeError, OSError, ValueError, EvalError, subprocess.SubprocessError, RecursionError) as exc:

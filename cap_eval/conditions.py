@@ -37,6 +37,8 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
     attempts = [r for r in rows if r["verdict"] != "missing"] if attempts is None else attempts
     levels, runtime_ids, jobs, timing_bases = set(), set(), set(), set()
     models, unconfirmed, routes, gaps, meter_gaps = set(), set(), {}, set(), set()
+    reviewer_models = set()
+    reviewer_routes = set()
     native_budget = task["backend"] == "benchflow" and bool(task.get("benchflow_target", {}).get("sha256"))
     if not valid:
         gaps.add("missing_valid_trials")
@@ -74,6 +76,20 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
             gaps.add("mixed_verifier")
         elif row.get("evidence_trust") == "cooperative":
             gaps.add("cooperative_verifier")
+        if task.get("reviewer") and "reviewer_usage" in row:
+            review_usage = row["reviewer_usage"] or {"by_model": {}}
+            actual, uncertain = usage_models(review_usage)
+            reviewer_models.update(actual)
+            if not actual or uncertain:
+                gaps.add("reviewer_model_unconfirmed")
+            route_id = review_usage.get("route_sha256")
+            observed_routes = set()
+            if review_usage.get("provenance") == "host_relay" and re.fullmatch(r"[0-9a-f]{64}", str(route_id)):
+                observed_routes = {(sample["model"], sample.get("provider", ""), route_id)
+                                   for sample in review_usage.get("observations", []) if confirmed_model(sample)}
+            reviewer_routes.update(observed_routes)
+            if not observed_routes or {model for model, _, _ in observed_routes} != actual:
+                gaps.add("reviewer_route_unconfirmed")
         if task["backend"] == "benchflow" and not receipt.get("image"):
             gaps.add("backend_image_unrecorded")
         dependencies = receipt["host_dependencies"] if isinstance(receipt.get("host_dependencies"), dict) else {}
@@ -113,7 +129,7 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
             if (not service and not sample.get("price_tier") and tier in (None, "standard")
                     and model_has_multiple_tiers(prices, sample)):
                 meter_gaps.add("service_tier_unrecorded")
-    return {
+    result = {
         "inputs": {key: task[key]["sha256"] for key in (
             ("benchflow_target",) if task["backend"] == "benchflow" else ("prompt", "workspace")) if key in task},
         "backend": task["backend"], "verifier": task.get("verifier"), "verifier_files": task.get("verifier_files", []),
@@ -134,12 +150,18 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
         "routes": {model: sorted(values, key=str) for model, values in routes.items()}, "gaps": sorted(gaps),
         "meter_limitations": sorted(meter_gaps),
     }
+    if task.get("reviewer"):
+        result["reviewer_protocol"] = task["reviewer"]
+        result["reviewer_models"] = sorted(reviewer_models)
+        result["reviewer_routes"] = sorted(reviewer_routes)
+    return result
 
 
 def assess(left, right):
     observed = {"observed_models", "unconfirmed_models", "routes", "gaps", "meter_limitations", "isolation_levels",
-                "observed_isolation", "runtime", "timing_basis", "jobs"}
-    conflicts = [key for key in left if key not in observed and left[key] != right[key]]
+                "observed_isolation", "runtime", "timing_basis", "jobs", "reviewer_models", "reviewer_routes"}
+    conflicts = [key for key in dict.fromkeys((*left, *right))
+                 if key not in observed and left.get(key) != right.get(key)]
     gaps = set(left["gaps"]) | set(right["gaps"])
     a, b = left["observed_isolation"], right["observed_isolation"]
     if len(a) > 1 or len(b) > 1 or (a and b and a != b):
@@ -150,6 +172,12 @@ def assess(left, right):
         a, b = left[key], right[key]
         if len(a) > 1 or len(b) > 1 or (a and b and a != b):
             conflicts.append(key)
+    a, b = left.get("reviewer_models", []), right.get("reviewer_models", [])
+    if len(a) > 1 or len(b) > 1 or (a and b and a != b):
+        conflicts.append("reviewer_models")
+    a, b = left.get("reviewer_routes", []), right.get("reviewer_routes", [])
+    if len(a) > 1 or len(b) > 1 or (a and b and a != b):
+        conflicts.append("reviewer_routes")
     for model in left["routes"].keys() & right["routes"].keys():
         a, b = left["routes"][model], right["routes"][model]
         for i, key in enumerate(("provider", "service_tier", "price_tier", "billing_mode")):

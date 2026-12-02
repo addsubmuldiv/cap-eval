@@ -40,6 +40,7 @@ class ExecutionContext:
     candidate: dict | None = None
     cache_key: str | None = None
     progress: Callable | None = None
+    inputs: Path | None = None
 
 
 def stop_tree(process: subprocess.Popen, job: WindowsJob | None) -> None:
@@ -331,15 +332,25 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         detail = read_json(receipt) if task.get("adapter") and receipt.is_file() else {}
         return {**result, "verdict": "infra_error", "reason": execution.get("reason") or detail.get("reason") or
                 "Candidate reported an infrastructure error"}
-    if task["verifier"] is None:
+    if task["verifier"] is None and not task.get("reviewer"):
         return {**result, "verdict": "pending", "reason": "Manual judgment required"}
 
     verifier_usage, verdict_path = phase_paths(context, "verifier")
     verifier_usage.unlink(missing_ok=True)
     verdict_path.unlink(missing_ok=True)
-    verifier_execution = execute(task["verifier"], task["verifier_files"], "verifier",
-                                 task.get("verifier_timeout_seconds", manifest["verifier_timeout_seconds"]))
-    verification = collect_verdict(verifier_execution, verdict_path)
+    timeout = task.get("verifier_timeout_seconds", manifest["verifier_timeout_seconds"])
+    if task.get("reviewer"):
+        from .reviewer import run_reviewer
+        if progress := getattr(context, "progress", None):
+            progress("phase", slot=context.slot, phase="verifier", host=sandbox.get("host", "local"),
+                     devices=sandbox.get("devices", []))
+        verification, verifier_execution, review_usage = run_reviewer(task, context, timeout, execution.get("isolation", {}))
+        write_json(verdict_path, verification)
+        if review_usage is not None:
+            write_json(verifier_usage, review_usage)
+    else:
+        verifier_execution = execute(task["verifier"], task["verifier_files"], "verifier", timeout)
+        verification = collect_verdict(verifier_execution, verdict_path)
     if sandbox and execution.get("isolation") and verifier_execution.get("isolation"):
         isolation = {"engine": "docker", "image": sandbox["image"], "network": execution["isolation"]["network"],
                      "verifier": "separate-container", "home": "per-phase"}
@@ -392,7 +403,8 @@ def prepare_attempt(run_dir: Path, directory: Path, task: dict, plan: Plan, slot
         artifact = directory / "artifact"
         copy_pinned(run_dir / "inputs" / pin["path"], artifact, pin["sha256"])
     return ExecutionContext(plan.config_dir, directory, paths["workspace"], prompt,
-                            candidate.get("model", plan.manifest["model"]), slot, artifact, candidate, cache_key, progress)
+                            candidate.get("model", plan.manifest["model"]), slot, artifact, candidate, cache_key, progress,
+                            run_dir / "inputs")
 
 
 def benchflow_trial(manifest: dict, task: dict, candidate: dict, context: ExecutionContext) -> dict:

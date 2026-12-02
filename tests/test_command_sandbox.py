@@ -10,7 +10,7 @@ import pytest
 
 from cap_eval import command_sandbox as sandbox
 from cap_eval.cli import main
-from cap_eval.storage import EvalError, file_digest
+from cap_eval.storage import EvalError, file_digest, path_digest
 
 
 IMAGE = "sha256:" + "b" * 64
@@ -111,6 +111,65 @@ def test_phase_mounts_and_host_owned_metering(context, monkeypatch, tmp_path):
     assert all("--init" not in command for command in creates)
     assert all(command[command.index("--network") + 1] == "none" for command in creates)
     assert all(command[command.index("--entrypoint") + 1] == "python3" for command in creates)
+
+
+def test_reviewer_has_readonly_submission_private_skill_and_separate_relay(context, monkeypatch, tmp_path):
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: separate-review\n---\nReview.\n", encoding="utf-8")
+    profile = {"kind": "skill", "harness": "codex", "artifact": {"sha256": path_digest(skill)}}
+    context.candidate = {"harness": "codex", "prompt_stdin": True}
+    creates = []
+    routes = []
+
+    def network(mode, args, stack, context, meter, capture, inherited, **kwargs):
+        routes.append((mode, meter))
+        return [], args
+
+    def execute(create, name, image, env, timeout, stdin, stdout, stderr, outcome, clocks, **kwargs):
+        creates.append(create)
+        assert stdin.read() == b"public"
+        outcome["returncode"] = 0
+
+    monkeypatch.setattr(sandbox, "network_args", network)
+    monkeypatch.setattr(sandbox, "execute_container", execute)
+    monkeypatch.setattr(sandbox, "docker_host", lambda remote: None)
+    outcome = sandbox.run_docker_phase(["codex", "exec", "-"], [], context, "reviewer", 2,
+                                       sandbox={"image": IMAGE, "network": "relay"},
+                                       meter={"metering": "openai-relay"}, review_skills=[(skill, profile)])
+    assert outcome["returncode"] == 0
+    create, = creates
+    assert mounts(create)["/workspace"] == (context.workspace, True)
+    assert mounts(create)[sandbox.HOME + "/.agents/skills/separate-review"] == (skill, True)
+    assert create[create.index("--workdir") + 1] == "/tmp"
+    assert routes == [("relay", {"metering": "openai-relay"})]
+    assert "CAP_EVAL_CODEX_HTTP_RELAY=1" in create
+
+
+def test_review_docker_create_and_attach_share_the_deadline(monkeypatch):
+    clock = 10.0
+    calls = []
+
+    def docker(args, **options):
+        nonlocal clock
+        calls.append((args[0], options["timeout"]))
+        if args[0] == "create":
+            clock += 0.7
+        return "exited 0"
+
+    def attach(args, **options):
+        calls.append(("attach", options["timeout"]))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(sandbox, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(sandbox, "checked_docker", docker)
+    monkeypatch.setattr(sandbox.subprocess, "run", attach)
+    outcome = {}
+    sandbox.execute_container(["create"], "trial", IMAGE, {}, 1, subprocess.DEVNULL, None, None,
+                              outcome, {}, deadline=11.0)
+    assert [item[0] for item in calls] == ["create", "attach", "inspect", "rm"]
+    assert [item[1] for item in calls] == pytest.approx([1, 0.3, 0.3, 5])
+    assert outcome["returncode"] == 0
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])

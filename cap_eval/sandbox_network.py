@@ -162,9 +162,11 @@ def launch(mode, argv):
 
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
         server.daemon_threads = True
-        threading.Thread(target=server.serve_forever, daemon=True).start()
         endpoint = f"http://127.0.0.1:{server.server_address[1]}"
         env = dict(os.environ)
+        for variable in ("CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+            if directory := env.get(variable):
+                Path(directory).mkdir(mode=0o700, parents=True, exist_ok=True)
         if mode in ("relay", "anthropic-relay"):
             env["ANTHROPIC_BASE_URL"] = endpoint
         elif mode == "openai-relay":
@@ -179,7 +181,13 @@ def launch(mode, argv):
             env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
         else:
             raise ValueError("Unknown model network mode")
-        return subprocess.run(argv, env=env, check=False).returncode
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            return subprocess.run(argv, env=env, check=False).returncode
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def serve_bridge(socket_path, relay_port=None):

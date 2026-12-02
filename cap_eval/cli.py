@@ -136,9 +136,10 @@ def check_command(args):
             meter = usage.get("metering") or usage.get("format") or "none"
             entry = " ".join(row.get("entry") or [])
             print(f"{row['id']} | {row.get('kind', 'command')} | {row['artifact_ref']} | {entry} | {meter}")
-        print("TASK | CARDS / RESOURCES | CANDIDATE TIMEOUT | VERIFIER TIMEOUT")
+        print("TASK | CARDS / RESOURCES | CANDIDATE TIMEOUT | VERIFIER TIMEOUT | VERIFIER")
         for row in result.tasks:
-            print(f"{row['id']} | {row.get('cards', row.get('resources'))} | {row['timeout_seconds']}s | {row['verifier_timeout_seconds']}s")
+            print(f"{row['id']} | {row.get('cards', row.get('resources'))} | {row['timeout_seconds']}s | "
+                  f"{row['verifier_timeout_seconds']}s | {row.get('verifier', '—')}")
         print("MACHINE | STATUS | IMAGE")
         for row in result.machines:
             print(f"{row['host']} | {row['status']} | {row.get('image', '—')}")

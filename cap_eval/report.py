@@ -220,7 +220,7 @@ def candidate_summary(candidate: dict, trials: dict[Slot, list[Attempt]], prices
 
 def attempt_conditions(record):
     verification = record["verification"] if isinstance(record.get("verification"), dict) else {}
-    return {
+    result = {
         "verdict": (record.get("judgment") or record)["verdict"],
         "source": (record.get("judgment") or record)["source"],
         "isolation": record.get("isolation") or verification.get("isolation"),
@@ -228,6 +228,9 @@ def attempt_conditions(record):
         "metrics": verification.get("metrics") if isinstance(verification.get("metrics"), dict) else {},
         "jobs": record.get("jobs"), "usage": record["usage"], "timing": trial_timing(record),
     }
+    if verification.get("agent_started"):
+        result["reviewer_usage"] = record.get("verifier_usage")
+    return result
 
 
 def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict | None = None) -> list[dict]:
@@ -610,7 +613,9 @@ def condition_text(keys):
              "actual_model_unconfirmed": "实际模型未确认", "client_metering": "用量来自客户端或候选自报",
              "service_tier_unrecorded": "服务档位未确认", "search_policy_unverified": "联网搜索权限未确认",
              "backend_image_unrecorded": "缺少后端运行镜像", "missing_valid_trials": "缺少有效验收",
-             "metrics": "预先指定的验收指标不同"}
+             "metrics": "预先指定的验收指标不同", "reviewer_protocol": "独立验收协议不同",
+             "reviewer_models": "验收 Agent 实际模型不同", "reviewer_model_unconfirmed": "验收 Agent 实际模型未确认",
+             "reviewer_routes": "验收 Agent 请求渠道不同", "reviewer_route_unconfirmed": "验收 Agent 请求渠道未确认"}
     return "、".join(names.get(key, key) for key in keys)
 
 

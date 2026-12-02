@@ -120,12 +120,44 @@ def scan_tasks(config, base, check):
 
 
 def verifier_command(value, base):
-    if isinstance(value, dict):
-        raise EvalError("Agent verification is not available yet. Use a Python verifier path.")
     path = existing_path(value, base, "verifier")
     if path.suffix.lower() != ".py":
         raise EvalError("Use a Python verifier (.py) or a standard V2 verifier command.")
     return ["{python}", entry_path(path, base)]
+
+
+def reviewer_config(value, base, sandbox, check, *, credentials):
+    if set(value) - {"agent", "rubric", "skills", "tools", "model", "usage"}:
+        raise EvalError("Agent verifier accepts agent, rubric, skills, tools, model and usage.")
+    agent = value.get("agent")
+    if not isinstance(agent, str) or agent not in HARNESSES:
+        raise EvalError("Use codex or claude-code as the verifier agent.")
+    if not sandbox:
+        raise EvalError("Agent verification requires a Docker image for read-only judging and offline checks.")
+    if credentials and sys.platform != "linux":
+        check.issue("verifier.agent", "A local verifier model relay requires Linux Docker.")
+    if not harness_executable(agent, sandbox):
+        check.issue("verifier.agent", f"Install {HARNESSES[agent][0]} in the evaluation image.")
+    rubric = existing_path(value.get("rubric"), base, "verifier.rubric")
+    model = value.get("model", "auto")
+    if not isinstance(model, str) or not re.fullmatch(r"[\w./:+-]{1,160}", model):
+        raise EvalError("verifier.model must be a model ID or auto.")
+    skills = value.get("skills", [])
+    if not isinstance(skills, list):
+        raise EvalError("verifier.skills must list Skill directories.")
+    tools = value.get("tools", {})
+    if not isinstance(tools, dict):
+        raise EvalError("verifier.tools must map tool names to Python scripts.")
+    usage = usage_settings(value.get("usage", {}))
+    meter = HARNESSES[agent][1]
+    if usage.get("metering", meter) != meter or usage.get("format", agent) != agent or usage.get("billing") == "subscription":
+        raise EvalError("The verifier Agent uses its own host API relay.")
+    usage.update(format=agent, metering=meter)
+    if credentials and not relay_ready(meter, usage):
+        check.issue("verifier.usage", f"Configure host API credentials for the independent {meter} verifier.")
+    return {"agent": agent, "model": model, "rubric": str(rubric), "usage": usage,
+            "skills": [str(existing_path(path, base, "verifier.skills", directory=True)) for path in skills],
+            "tools": {name: verifier_command(path, base) for name, path in tools.items()}}
 
 
 def inspect_image(image, frozen):
@@ -429,12 +461,20 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
         issue["field"] in ("image", "harness") for issue in check.issues) else {}
     candidates = resolve_candidates(config, base, template, check)
     check.candidates = candidates
+    reviewer = None
     try:
-        verifier = verifier_command(config.get("verifier"), base)
+        value = config.get("verifier")
+        if isinstance(value, dict):
+            verifier = None
+            reviewer = reviewer_config(value, base, sandbox, check, credentials=credentials)
+            for row in check.tasks:
+                row["verifier"] = reviewer["agent"] + " (agent)"
+        else:
+            verifier = verifier_command(value, base)
     except (OSError, EvalError, ValueError) as error:
         check.issue("verifier", error)
         verifier = None
-    if sandbox and (verifier or any(c["kind"] == "workflow" for c in candidates)):
+    if sandbox and (verifier or reviewer or any(c["kind"] == "workflow" for c in candidates)):
         if not docker_program(sandbox["image"], "python3"):
             check.issue("image", "Install python3 in the evaluation image to run Python Workflows and verifiers.")
     metered = inspect_credentials(candidates, config, sandbox, check, only, credentials=credentials)
@@ -456,6 +496,12 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
                     model="unknown-model" if model == "auto" else model,
                     timeout_seconds=defaults.get("timeout_seconds", BUDGETS["timeout_seconds"]),
                     verifier_timeout_seconds=defaults.get("verifier_timeout_seconds", BUDGETS["verifier_timeout_seconds"]))
+    if reviewer:
+        expanded["reviewer"] = reviewer
+        for task in tasks:
+            reference = Path(task["prompt"]).with_name("acceptance.md")
+            if reference.is_file():
+                task["reviewer_rubric"] = str(reference)
     expanded.setdefault("infra_retries", 1)
     expanded.setdefault("pricing", "official")
     if sandbox:
