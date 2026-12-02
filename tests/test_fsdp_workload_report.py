@@ -321,6 +321,20 @@ def test_report_requires_fixed_and_flexible_recipes_in_separate_reports(report, 
     assert "各方案的预处理可能不同" in result
     assert "## 固定配方的训练批次与步耗时对照" not in result
 
+    # Legacy archive with ranks inside record.json["verification"] (no separate verdict.json) remains readable.
+    attempt = tmp_path / "archival/legacy"
+    write(attempt / "record.json", {
+        "manifest_fingerprint": "old", "task_id": "minicpm5-full", "candidate_id": "raw-codex",
+        "repeat": 1, "attempt": 1, "source": "run",
+        "verification": {"verdict": "pass", "ranks": [{"rank": 0, "metrics": [{"step": 1, "loss": 5.0}],
+                                                       "loss_before": 5.0, "loss_after": 4.5}]},
+    })
+    write(archival, {"matrix": [{"task_id": "minicpm5-full", "results": {
+        "raw-codex": {"verdict": "pass", "record": "legacy/record.json"},
+    }}]})
+    legacy_md = report.markdown([("1.18", archival)], {}, tmp_path / "legacy.md")
+    assert "第 1 步 5.0000 | 5.0000 → 4.5000（-10.0%）" in legacy_md
+
 
 def test_group_by_task_places_schemes_side_by_side(report, tmp_path):
     source = source_at(tmp_path)

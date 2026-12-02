@@ -356,7 +356,7 @@ def markdown(sources, recovery, output, *, group_by_task=False):
                     if receipt.is_file():
                         verification = read(receipt)
                         ranks = verification.get("ranks", [])
-                    elif evidence.get("source") == "import" or fixed_recipe:
+                    elif evidence.get("verification") or evidence.get("source") == "import" or fixed_recipe:
                         verification = evidence.get("verification") or verification
                         ranks = verification.get("ranks", ranks)
                     derived = recovery.get(record_key(evidence), {}) if evidence else {}
