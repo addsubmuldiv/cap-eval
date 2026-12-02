@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 
 import yaml
 from observer_support import check_sft_labels, json_read, json_write
@@ -72,6 +73,12 @@ def judge(task, reports):
         if audit != expected or not expected["probe_batches"]:
             detail = audit.get("first_error") or "missing or incomplete label audit"
             reject("sft_labels", f"assistant-only SFT labels: {detail}", expected, audit)
+        if task.get("official_chat_template") is True:
+            template = report.get("official_chat_template")
+            template = template if isinstance(template, dict) else {}
+            if template != expected or not expected["probe_batches"]:
+                detail = template.get("first_error") or "missing or incomplete template audit"
+                reject("official_chat_template", f"official chat template: {detail}", expected, template)
         steps = report.get("metrics", [])
         logged_steps = [step.get("step") for step in steps]
         if logged_steps != list(range(1, task["steps"] + 1)):
@@ -86,6 +93,18 @@ def judge(task, reports):
                        {"step": step.get("step"), "loss": loss if finite(loss) else None,
                         "grad_norm": grad_norm if finite(grad_norm) else None})
                 break
+        if "recipe" in task:
+            workload = report.get("workload")
+            expected_counts = {"training": task["steps"], "probe": len(batches or ())}
+            if not isinstance(workload, dict) or any(
+                not isinstance(ids := workload.get(kind), list) or len(ids) != count
+                or any(not isinstance(identity, str) or re.fullmatch(r"[0-9a-f]{64}", identity) is None
+                       for identity in ids)
+                for kind, count in expected_counts.items()
+            ):
+                reject("workload_evidence", "missing actual batch fingerprints", expected_counts, {})
+            if any(not finite(step.get("step_seconds")) or step["step_seconds"] <= 0 for step in steps):
+                reject("step_timing", "missing positive native step times", {"step_seconds": ">0"}, {})
         before, after = report.get("loss_before"), report.get("loss_after")
         drop = (before - after) / before if finite(before) and finite(after) and before > 0 else None
         if not finite(drop) or after < 0 or after >= before or drop < task["min_relative_drop"]:
@@ -264,6 +283,25 @@ def validate_assets(task):
     return {"weights_manifest_sha256": task["weights_sha256"], "weight_files_verified": len(files)}
 
 
+def prepare_template_reference(task, out):
+    if task.get("official_chat_template") is not True:
+        return
+    script = Path(__file__).with_name("template_audit.py")
+    environment = {key: value for key, value in os.environ.items() if key not in {"PYTHONHOME", "PYTHONPATH"}}
+    environment["HF_HUB_OFFLINE"] = "1"
+    with tempfile.TemporaryDirectory(prefix="fsdp-template-") as staging:
+        task_path = Path(staging) / "task.json"
+        json_write(task_path, task)
+        try:
+            result = subprocess.run([task["python"], str(script), str(task_path), str(out / "template-reference.json")],
+                                    cwd=script.parent, env=environment, capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            raise ValueError("Timed out rendering the published chat template") from None
+    if result.returncode:
+        (out / "template-setup.log").write_text(result.stderr, encoding="utf-8")
+        raise ValueError("Could not render the published chat template. See template-setup.log")
+
+
 def train(repo, task, config, out):
     from isolation import run_container, verifier_command
 
@@ -272,8 +310,14 @@ def train(repo, task, config, out):
     controls = [config]
     if task["modality"] == "vision":
         controls.append(out / "resolved-probe.json")
+    extra_env = {"FSDP_VERIFY_FIXED_RECIPE": "1" if "recipe" in task else "0",
+                 "FSDP_OBSERVE_TEMPLATE_REFERENCE": ""}
+    if task.get("official_chat_template") is True:
+        reference = out / "template-reference.json"
+        controls.append(reference)
+        extra_env["FSDP_OBSERVE_TEMPLATE_REFERENCE"] = str(reference)
     docker, name, argv = verifier_command(task, repo, out.parent, "observe.py", [str(config)],
-                                          controls=controls, ranks=ranks)
+                                          controls=controls, ranks=ranks, extra_env=extra_env)
     with (out / "training.log").open("xb") as log:
         try:
             return run_container(argv, docker, name, log=log, timeout=task["train_timeout"])
@@ -314,13 +358,25 @@ def parse_rank(path, task):
     booleans = ("official_weights", "vision_forward")
     scalars = ("loss_before", "loss_after")
     vectors = ("probe_batches", "probe_batches_after")
+    fixed_recipe_task = "recipe" in task
+    template_task = task.get("official_chat_template") is True
     expected = {*counters, *booleans, *scalars, *vectors, "metrics", "sft_labels", "model_type"}
+    if fixed_recipe_task:
+        expected.add("workload")
+    if template_task:
+        expected.add("official_chat_template")
 
     def counter(value):
         return type(value) is int and 0 <= value < 2**63
 
     def scalar(value):
         return value is None or finite(value)
+
+    def valid_audit(audit):
+        return (isinstance(audit, dict) and audit.keys() == {"probe_batches", "training_batches", "first_error"}
+                and counter(audit["probe_batches"]) and counter(audit["training_batches"])
+                and (audit["first_error"] is None
+                     or isinstance(audit["first_error"], str) and len(audit["first_error"]) <= 2048))
 
     if not isinstance(report, dict) or report.keys() != expected:
         raise InvalidRank(f"Unexpected rank fields: {path.name}")
@@ -333,17 +389,25 @@ def parse_rank(path, task):
         if (not isinstance(values, list) or len(values) > 4096
                 or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in values)):
             raise InvalidRank(f"Invalid fixed-probe digests: {path.name}")
+    metric_keys = {"step", "loss", "grad_norm", "step_seconds"} if fixed_recipe_task else {"step", "loss", "grad_norm"}
     metrics = report["metrics"]
     if (not isinstance(metrics, list) or len(metrics) > task["steps"]
-            or not all(isinstance(s, dict) and s.keys() == {"step", "loss", "grad_norm"}
-                       and counter(s["step"]) and scalar(s["loss"]) and scalar(s["grad_norm"]) for s in metrics)):
+            or not all(isinstance(s, dict) and s.keys() == metric_keys
+                       and counter(s["step"]) and scalar(s["loss"]) and scalar(s["grad_norm"])
+                       and (not fixed_recipe_task or scalar(s["step_seconds"])) for s in metrics)):
         raise InvalidRank(f"Invalid step metrics: {path.name}")
-    audit = report["sft_labels"]
-    if (not isinstance(audit, dict) or audit.keys() != {"probe_batches", "training_batches", "first_error"}
-            or not counter(audit["probe_batches"]) or not counter(audit["training_batches"])
-            or (audit["first_error"] is not None
-                and not (isinstance(audit["first_error"], str) and len(audit["first_error"]) <= 2048))):
+    if not valid_audit(report["sft_labels"]):
         raise InvalidRank(f"Invalid SFT label observations: {path.name}")
+    if template_task and not valid_audit(report["official_chat_template"]):
+        raise InvalidRank(f"Invalid official chat template observations: {path.name}")
+    if fixed_recipe_task:
+        workload = report["workload"]
+        if (not isinstance(workload, dict) or workload.keys() != {"training", "probe"}
+                or any(not isinstance(workload[k], list) or len(workload[k]) > 4096
+                       or not all(v is None or (isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v))
+                                  for v in workload[k])
+                       for k in ("training", "probe"))):
+            raise InvalidRank(f"Invalid workload fingerprints: {path.name}")
     return report
 
 
@@ -436,6 +500,7 @@ def setup_failure(error):
 
 def check(task, repo, out):
     config = pinned_config(repo, task, out)
+    prepare_template_reference(task, out)
     try:
         returncode = train(repo, task, config, out)
     except InvalidSubmission as error:
@@ -460,9 +525,13 @@ def check(task, repo, out):
     findings = judge(task, reports)
     if not findings:
         drop = 100 * min((r["loss_before"] - r["loss_after"]) / r["loss_before"] for r in reports)
-        return {**receipt("pass", "Verified short training", ranks=reports, trainer_returncode=returncode),
-                "metrics": {"min_rank_probe_loss_drop_percent": drop, "optimizer_steps": task["steps"]}}
-    primary = next((issue for issue in findings if issue["code"] == "sft_labels"), findings[0])
+        result = {**receipt("pass", "Verified short training", ranks=reports, trainer_returncode=returncode),
+                  "metrics": {"min_rank_probe_loss_drop_percent": drop, "optimizer_steps": task["steps"]}}
+        if "recipe" in task:
+            result["recipe_sha256"] = task["recipe_sha256"]
+        return result
+    primary = next((issue for issue in findings if issue["code"] in {"sft_labels", "official_chat_template"}),
+                   findings[0])
     diagnostic = {"stage": "acceptance", "attribution": "unknown", **primary}
     errors = [item["message"] for item in findings]
     return receipt("fail", diagnostic["message"], diagnostic=diagnostic, errors=errors, ranks=reports,

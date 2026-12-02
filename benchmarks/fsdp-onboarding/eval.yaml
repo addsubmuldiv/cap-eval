@@ -24,6 +24,7 @@ pinned_files:
   - verify.py
   - observe.py
   - observer_support.py
+  - template_audit.py
   - preflight.py
   - prepare_cases.py
   - recipe.py

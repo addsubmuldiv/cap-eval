@@ -24,7 +24,7 @@ CANN_ROOT = Path("/usr/local/Ascend")
 CANN_INSTALL_INFO = Path("/etc/ascend_install.info")
 CANN_ENV = ". /usr/local/Ascend/ascend-toolkit/set_env.sh && exec \"$@\""
 FORWARDED_ENV = ("HCCL_CONNECT_TIMEOUT", "CAP_EVAL_MODEL")
-OBSERVER_FILES = ("observe.py", "observer_support.py", "reduce_checkpoint.py", "weights.py", "preflight.py")
+OBSERVER_FILES = ("observe.py", "observer_support.py", "template_audit.py", "reduce_checkpoint.py", "weights.py", "preflight.py")
 DISABLE_SEARCH = 'web_search="disabled"'
 
 
@@ -275,7 +275,7 @@ def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_pa
     return wrapper_dir
 
 
-def verifier_command(task, repo, attempt, script, arguments, *, controls=(), ranks=None):
+def verifier_command(task, repo, attempt, script, arguments, *, controls=(), ranks=None, extra_env=None):
     """Both preflight and final torchrun use the same image, training Python and observer files."""
     image = json.loads((attempt / "sandbox-runtime.json").read_text(encoding="utf-8"))["image"]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
@@ -317,6 +317,8 @@ def verifier_command(task, repo, attempt, script, arguments, *, controls=(), ran
         for key, value in {"DIR": str(ranks), "WEIGHTS": task["weights"], "TRAIN_DATA": task["data"],
                            "PROBE_DATA": task["probe"]}.items():
             argv.extend(("--env", f"FSDP_OBSERVE_{key}={value}"))
+    for key, value in (extra_env or {}).items():
+        argv.extend(("--env", f"{key}={value}"))
     argv += ["--entrypoint", "/bin/bash", image, "-c", CANN_ENV, "verify", str(python),
              "-m", "torch.distributed.run", "--standalone", "--nnodes=1", f"--nproc-per-node={task['ranks']}",
              str(here / script), *arguments]

@@ -100,6 +100,7 @@ def main():
         if item["id"] == "mindspeed-workflow":
             item["artifact_ref"] = f"MindSpeed-Agent:sha256:{version}"
     fixed = []
+    template_cases = []
     for task in suite["tasks"]:
         case = (args.assets / "cases" / f"{task['id']}.json").resolve(strict=True)
         description = json.loads(case.read_text(encoding="utf-8"))
@@ -107,8 +108,12 @@ def main():
         if not devices or any(type(index) is not int or index < 0 for index in devices) or len(set(devices)) != len(devices):
             parser.error(f"Invalid physical NPU allocation in {case}")
         fixed.append(fixed_recipe(description) is not None)
+        if description.get("official_chat_template") is True:
+            template_cases.append(task["id"])
         task["resources"] = [f"npu-{index}" for index in devices]
         task["pinned_files"] = [Path(os.path.relpath(case, here)).as_posix()]
+    if template_cases:
+        suite["environment"]["official_chat_template_cases"] = ",".join(template_cases)
     if all(fixed):
         suite["environment"]["training_recipe_contract"] = CONTRACT
     elif any(fixed) or not args.allow_legacy_recipe:

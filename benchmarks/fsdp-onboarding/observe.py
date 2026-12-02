@@ -1,21 +1,36 @@
 """Instrument the native trainer at checkpoint, evaluation and optimizer boundaries."""
 
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 import sys
 
 import torch
-from torch.distributed.fsdp import FSDPModule
-from transformers import AutoTokenizer
 
-from reduce_checkpoint import decoder_config
 from observer_support import check_sft_labels, json_read, json_write, sft_text
-from fsdp_training.checkpoint.hf_checkpointer import HuggingFaceCheckpointer
-from fsdp_training.data import build_mm_dataset
-from fsdp_training.data.dataloader.dataloader import prepare_base_dataloader
-from fsdp_training.train.trainer import Arguments, ConfigManager, Trainer
+from template_audit import matches_prefix
+
+
+TOKEN_KEYS = {"input_ids", "labels", "attention_mask"}
+SMALL_METADATA_LIMIT = 2048
+
+
+def load_runtime():
+    from torch.distributed.fsdp import FSDPModule
+    from transformers import AutoTokenizer
+
+    from reduce_checkpoint import decoder_config
+    from fsdp_training.checkpoint.hf_checkpointer import HuggingFaceCheckpointer
+    from fsdp_training.data import build_mm_dataset
+    from fsdp_training.data.dataloader.dataloader import prepare_base_dataloader
+    from fsdp_training.train.trainer import Arguments, ConfigManager, Trainer
+
+    return (
+        FSDPModule, AutoTokenizer, decoder_config, HuggingFaceCheckpointer,
+        build_mm_dataset, prepare_base_dataloader, Arguments, ConfigManager, Trainer,
+    )
 
 
 def number(value):
@@ -53,6 +68,38 @@ def probe_ids(batches):
     return digests
 
 
+def workload_value(value, *, exact=False):
+    if isinstance(value, torch.Tensor):
+        description = ["tensor", str(value.dtype), list(value.shape)]
+        # Hash grid sizes, positions and similar compact metadata. Avoid copying
+        # full floating image inputs during the timed training steps.
+        small_indices = (not value.is_floating_point() and not value.is_complex()
+                         and value.numel() <= SMALL_METADATA_LIMIT)
+        if exact or small_indices:
+            description.append(hashlib.sha256(bytes_for(value.reshape(-1))).hexdigest())
+        return description
+    if type(value) is dict and all(isinstance(key, str) for key in value):
+        return ["dict", [[key, workload_value(value[key], exact=exact)] for key in sorted(value)]]
+    if type(value) in (list, tuple):
+        return [type(value).__name__, [workload_value(item, exact=exact) for item in value]]
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise TypeError("Unsupported batch field for workload fingerprint")
+
+
+def workload_id(batch, *, exact=False):
+    """Fingerprint a post-collator batch without serializing any batch payload."""
+    if not all(isinstance(batch.get(key), torch.Tensor) for key in ("input_ids", "labels")):
+        return None
+    try:
+        description = [[key, workload_value(batch[key], exact=exact or key in TOKEN_KEYS)] for key in sorted(batch)]
+        payload = json.dumps(description, allow_nan=False, separators=(",", ":")).encode()
+    except (RuntimeError, TypeError, ValueError):
+        # An unavailable fingerprint cannot be used to compare workloads.
+        return None
+    return hashlib.sha256(payload).hexdigest()
+
+
 def evaluate(engine, batches):
     engine.val_dataloader = [dict(batch) for batch in batches]
     loss, count = engine.evaluate()
@@ -81,22 +128,25 @@ def sft_examples(path, tokenizer, decode):
     ]
 
 
-def sft_batch_error(batch, examples, decode, stop_ids, context_ids):
+def sft_batch_errors(batch, examples, decode, stop_ids, context_ids, references, image_id):
     inputs, labels, mask = (batch.get(key) for key in ("input_ids", "labels", "attention_mask"))
     if not all(isinstance(value, torch.Tensor) and value.ndim == 2 for value in (inputs, labels)):
-        return "expected two-dimensional input_ids and labels tensors"
+        return "expected two-dimensional input_ids and labels tensors", None
     if inputs.shape != labels.shape or not labels.shape[0]:
-        return "input_ids and labels must have the same nonempty batch shape"
+        return "input_ids and labels must have the same nonempty batch shape", None
     if mask is not None and (not isinstance(mask, torch.Tensor) or mask.shape != labels.shape):
-        return "attention_mask must match the labels shape"
+        return "attention_mask must match the labels shape", None
     masks = mask.detach().cpu().tolist() if mask is not None else [None] * labels.shape[0]
+    template_error = None
     for row, (tokens, targets, attention) in enumerate(
         zip(inputs.detach().cpu().tolist(), labels.detach().cpu().tolist(), masks), start=1
     ):
         if error := check_sft_labels(tokens, targets, attention, decode=decode, examples=examples,
                                      stop_ids=stop_ids, context_ids=context_ids):
-            return f"row {row}: {error}"
-    return None
+            return f"row {row}: {error}", template_error
+        if references is not None and not matches_prefix(tokens, targets, attention, references, image_id):
+            template_error = f"row {row}: masked input through the start of the assistant answer differs"
+    return None, template_error
 
 
 def announce_stage(stage):
@@ -105,6 +155,10 @@ def announce_stage(stage):
 
 def main():
     announce_stage("initialization")
+    (
+        FSDPModule, AutoTokenizer, decoder_config, HuggingFaceCheckpointer,
+        build_mm_dataset, prepare_base_dataloader, Arguments, ConfigManager, Trainer,
+    ) = load_runtime()
 
     official = Path(os.environ["FSDP_OBSERVE_WEIGHTS"]).resolve(strict=True)
     tokenizer = AutoTokenizer.from_pretrained(str(official), local_files_only=True)
@@ -121,14 +175,31 @@ def main():
                 for phase, variable in (("probe", "FSDP_OBSERVE_PROBE_DATA"),
                                         ("training", "FSDP_OBSERVE_TRAIN_DATA"))}
     audit = {"probe_batches": 0, "training_batches": 0, "first_error": None}
+    reference = os.environ.get("FSDP_OBSERVE_TEMPLATE_REFERENCE")
+    references = json_read(Path(reference)) if reference else None
+    template_audit = dict(audit) if references is not None else None
+    workload = {"training": [], "probe": []} if os.environ.get("FSDP_VERIFY_FIXED_RECIPE") == "1" else None
 
     def audit_batch(batch, phase):
         count = f"{phase}_batches"
         audit[count] += 1
+        if template_audit is not None:
+            template_audit[count] += 1
+        if workload is not None:
+            # Reuse the labels audit's host copies for exact token hashing.
+            batch = {key: value.detach().cpu() if key in TOKEN_KEYS and isinstance(value, torch.Tensor) else value
+                     for key, value in batch.items()}
+            workload[phase].append(workload_id(batch, exact=phase == "probe"))
         if audit["first_error"] is None:
-            error = sft_batch_error(batch, examples[phase], decode, stops, context)
+            error, template_error = sft_batch_errors(
+                batch, examples[phase], decode, stops, context,
+                references[phase] if references is not None and template_audit["first_error"] is None else None,
+                references["image_id"] if references is not None else None,
+            )
             if error:
                 audit["first_error"] = f"{phase} batch {audit[count]}: {error}"
+            if template_error:
+                template_audit["first_error"] = f"{phase} batch {audit[count]}: {template_error}"
 
     weights_loaded = False
     original_load = HuggingFaceCheckpointer.load
@@ -183,6 +254,7 @@ def main():
     count_step._wrapped_by_lr_sched = getattr(original_step, "_wrapped_by_lr_sched", False)
     engine.optimizer.step = count_step
     engine.get_batch = observe_training_batch
+
     def observe_vision(module, *args):
         nonlocal vision_forward
         vision_forward |= module.training
@@ -193,8 +265,11 @@ def main():
     original_log = engine.training_log
 
     def observe_log(iteration, elapsed, lr, consumed, loss_dict, grad_norm, **kwargs):
-        metrics.append({"step": iteration, "loss": number(loss_dict.get("loss")),
-                        "grad_norm": number(grad_norm)})
+        metric = {"step": iteration, "loss": number(loss_dict.get("loss")), "grad_norm": number(grad_norm)}
+        if workload is not None:
+            # Native training_log receives elapsed seconds and prints milliseconds.
+            metric["step_seconds"] = number(elapsed)
+        metrics.append(metric)
         return original_log(iteration, elapsed, lr, consumed, loss_dict, grad_norm, **kwargs)
 
     engine.training_log = observe_log
@@ -215,7 +290,7 @@ def main():
     changed = {name for name in before if before[name][1] != after[name][1]}
     rank = int(os.environ["RANK"])
     loss_after = evaluate(engine, batches) if batches else None
-    json_write(Path(os.environ["FSDP_OBSERVE_DIR"]) / f"rank-{rank}.json", {
+    report = {
         "rank": rank, "world_size": torch.distributed.get_world_size(),
         "model_type": getattr(effective_config, "model_type", None),
         "layers": text_config.get("num_hidden_layers"),
@@ -228,7 +303,12 @@ def main():
         "base_trainable": sum(before[name][0] for name in base),
         "frozen_base": sum(not before[name][0] for name in base),
         "base_changed": len(changed & base), "adapter_changed": len(changed & adapters),
-    })
+    }
+    if workload is not None:
+        report["workload"] = workload
+    if template_audit is not None:
+        report["official_chat_template"] = template_audit
+    json_write(Path(os.environ["FSDP_OBSERVE_DIR"]) / f"rank-{rank}.json", report)
 
 
 if __name__ == "__main__":

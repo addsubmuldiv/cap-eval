@@ -40,6 +40,100 @@ def test_accepts_rank_evidence_from_training(verifier, mode):
     assert verifier.judge(task, [rank]) == []
 
 
+def test_fixed_recipe_requires_actual_batch_and_step_evidence(verifier, tmp_path, monkeypatch):
+    task, rank = trial("full")
+    task["recipe"] = {}
+    task["recipe_sha256"] = "c" * 64
+    assert {issue["code"] for issue in verifier.judge(task, [rank])} == {"workload_evidence", "step_timing"}
+    rank["workload"] = {"training": ["0" * 64, "1" * 64], "probe": ["2" * 64]}
+    for metric in rank["metrics"]:
+        metric["step_seconds"] = 1.5
+    assert verifier.judge(task, [rank]) == []
+
+    # Verify host_verdict seals fixed-recipe rank evidence and stamps recipe_sha256 on pass.
+    out, repo = tmp_path / "verdict-pass", tmp_path / "training"
+    repo.mkdir()
+    monkeypatch.setattr(verifier, "pinned_config", lambda r, t, o: o / "effective.yaml")
+
+    def run_ok(r, t, cfg, o):
+        ranks = o / "rank-output"
+        ranks.mkdir()
+        verifier.json_write(ranks / "rank-0.json", rank)
+        return 0
+
+    monkeypatch.setattr(verifier, "train", run_ok)
+    verdict = verifier.host_verdict(task, repo, out)
+    assert verdict["verdict"] == "pass" and verdict["recipe_sha256"] == "c" * 64
+
+    # Missing/null batch fingerprint still seals cleanly and fails with workload_evidence.
+    rank["workload"]["training"][0] = None
+    assert [issue["code"] for issue in verifier.judge(task, [rank])] == ["workload_evidence"]
+    verdict_fail = verifier.host_verdict(task, repo, tmp_path / "verdict-null-workload")
+    assert (verdict_fail["verdict"], verdict_fail["diagnostic"]["code"]) == ("fail", "workload_evidence")
+
+    # Zero/negative step_seconds fails with step_timing.
+    rank["workload"]["training"][0] = "0" * 64
+    rank["metrics"][0]["step_seconds"] = 0.0
+    verdict_step = verifier.host_verdict(task, repo, tmp_path / "verdict-bad-step")
+    assert (verdict_step["verdict"], verdict_step["diagnostic"]["code"]) == ("fail", "step_timing")
+
+
+def test_official_template_rejects_missing_context_even_when_labels_and_loss_pass(verifier, tmp_path, monkeypatch):
+    task, rank = trial("full")
+    task["official_chat_template"] = True
+    assert [issue["code"] for issue in verifier.judge(task, [rank])] == ["official_chat_template"]
+    rank["official_chat_template"] = dict(rank["sft_labels"])
+    assert verifier.judge(task, [rank]) == []
+    rank["official_chat_template"]["first_error"] = "probe batch 1: row 1: masked input through the start of the assistant answer differs"
+    issue, = verifier.judge(task, [rank])
+    assert issue["code"] == "official_chat_template"
+    assert "probe batch 1" in issue["message"]
+
+    # End-to-end host_verdict regression: SFT labels and loss drop look healthy, yet missing template context fails.
+    out, repo = tmp_path / "verification", tmp_path / "training"
+    repo.mkdir()
+    prepared = []
+    monkeypatch.setattr(verifier, "pinned_config", lambda r, t, o: o / "effective.yaml")
+    monkeypatch.setattr(verifier, "prepare_template_reference", lambda t, o: prepared.append((t, o)))
+
+    def run_training(r, t, cfg, o):
+        ranks = o / "rank-output"
+        ranks.mkdir()
+        verifier.json_write(ranks / "rank-0.json", rank)
+        return 0
+
+    monkeypatch.setattr(verifier, "train", run_training)
+    verdict = verifier.host_verdict(task, repo, out)
+    assert len(prepared) == 1
+    assert verdict["verdict"] == "fail"
+    assert verdict["diagnostic"]["stage"] == "acceptance"
+    assert verdict["diagnostic"]["code"] == "official_chat_template"
+    assert "probe batch 1" in verdict["reason"]
+
+
+def test_official_template_checks_masked_context_and_allows_only_the_image_slot_to_expand(verifier, tmp_path):
+    template_audit = import_module("template_audit")
+    matches = template_audit.matches_prefix
+    references = [[[11, 12], [21, 22, 31, 32, 33, 34]]]
+    prompt = [11, 12, 91, 90, 90, 92, 21, 22, 31, 32, 33, 34]
+    for context, expected in ((prompt, True), (prompt[:-4], False), (prompt[1:], False),
+                              ([*prompt[:-1], 88], False), ([11, 12, *prompt[6:]], False)):
+        tokens = [0, *context, 41, 42]
+        labels = [-100] * (len(context) + 1) + [41, 42]
+        assert matches(tokens, labels, [0, *([1] * (len(tokens) - 1))], references, 90) is expected
+    assert matches([11, 31, 41], [-100, -100, 41], None, [[[11, 31], []]], None)
+    assert not matches([11, 41], [-100, 41], None, [[[11, 31], []]], None)
+
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    assert not template_audit.has_published_template(weights)
+    verifier.json_write(weights / "tokenizer_config.json", {"chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}"})
+    assert template_audit.has_published_template(weights)
+    (weights / "tokenizer_config.json").unlink()
+    (weights / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    assert template_audit.has_published_template(weights)
+
+
 @pytest.mark.parametrize(("labels", "has_attention_mask", "error"), [
     ([-100, -100, -100, 3, 90, -100], True, None),
     ([1, 91, 2, 3, 90, -100], True, "assistant target"),
@@ -464,12 +558,21 @@ def test_verifier_receives_only_delivered_code_private_inputs_and_its_own_output
     support = Path(isolation.__file__).parent
     _, _, preflight = isolation.verifier_command(task, repo, attempt, "preflight.py", [])
     for command in (preflight, cmd):
-        for name in ("observe.py", "observer_support.py", "reduce_checkpoint.py", "weights.py"):
+        for name in ("observe.py", "observer_support.py", "template_audit.py", "reduce_checkpoint.py", "weights.py"):
             assert isolation.bind(support / name, support / name, True)[1] in command
         assert all("verdict.json" not in arg and "verify.py" not in arg for arg in command)
         assert command[command.index("-m") - 1] == task["python"]
         assert "--nproc-per-node=2" in command and "ASCEND_RT_VISIBLE_DEVICES=0,1" in command
         assert "--read-only" in command and "--network" in command and image in command
+    reference = out / "template-reference.json"
+    reference.write_text("{}", encoding="utf-8")
+    _, _, templated = isolation.verifier_command(
+        task, repo, attempt, "observe.py", [str(config)], controls=[config, reference], ranks=ranks,
+        extra_env={"FSDP_VERIFY_FIXED_RECIPE": "1", "FSDP_OBSERVE_TEMPLATE_REFERENCE": str(reference)},
+    )
+    assert isolation.bind(reference, reference, True)[1] in templated
+    assert "FSDP_VERIFY_FIXED_RECIPE=1" in templated
+    assert f"FSDP_OBSERVE_TEMPLATE_REFERENCE={reference}" in templated
 
 
 def test_candidate_mounts_public_data_and_hides_attempt_siblings(verifier, tmp_path, monkeypatch):

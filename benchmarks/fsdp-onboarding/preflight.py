@@ -75,6 +75,7 @@ def main():
     import observe
     import torch_npu  # Registers the NPU backend.
 
+    observe.load_runtime()
     torch = observe.torch
     rank = int(os.environ["LOCAL_RANK"])
     world_size = int(os.environ["WORLD_SIZE"])

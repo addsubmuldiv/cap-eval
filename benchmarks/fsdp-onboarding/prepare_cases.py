@@ -10,6 +10,7 @@ from urllib.request import urlopen
 import yaml
 
 from recipe import bind_recipe
+from template_audit import has_published_template
 from weights import MODELS, digest
 from reduce_checkpoint import decoder_config
 
@@ -139,6 +140,8 @@ def write_cases(args):
                     "devices": devices, "ranks": len(devices), "steps": args.steps, "seed": 42,
                     "sequence_length": 512, "min_relative_drop": args.min_relative_drop,
                     "train_timeout": 900}
+            if has_published_template(weights):
+                task["official_chat_template"] = True
             save(path, bind_recipe(recipes[(model_key, mode)], task))
             print(path, flush=True)
 

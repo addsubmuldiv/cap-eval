@@ -172,13 +172,13 @@ def test_freeze_stages_only_execution_files_and_records_physical_npus(tmp_path, 
     assert config["tasks"][0]["resources"] == ["npu-4", "npu-5"] and config["adapter_overhead_seconds"] == 1800
     assert "training_recipe_contract" not in config["environment"]
 
-    # Fixed-recipe cases freeze with training_recipe_contract = fixed-v1.
+    # Fixed-recipe cases freeze with training_recipe_contract = fixed-v1 and record official_chat_template_cases.
     prepare = import_module("prepare_cases")
     recipe_mod = import_module("recipe")
     fixed_case = recipe_mod.bind_recipe(prepare.load_recipe(benchmark / "recipes", "minicpm5", "full"), {
         "devices": [4, 5], "mode": "full", "data": str(tmp_path / "pub/train.json"),
         "probe": str(tmp_path / "priv/probe.json"), "weights": "/opt/weights",
-        "sequence_length": 512, "steps": 20, "seed": 42,
+        "sequence_length": 512, "steps": 20, "seed": 42, "official_chat_template": True,
     })
     case.write_text(json.dumps(fixed_case), encoding="utf-8")
     monkeypatch.setattr(sys, "argv", ["freeze.py", "--assets", str(case.parents[1]), "--workflow-source", str(src),
@@ -186,3 +186,4 @@ def test_freeze_stages_only_execution_files_and_records_physical_npus(tmp_path, 
     freeze.main()
     fixed_config = freeze.yaml.safe_load((suite / "eval.local.yaml").read_text(encoding="utf-8"))
     assert fixed_config["environment"]["training_recipe_contract"] == recipe_mod.CONTRACT
+    assert fixed_config["environment"]["official_chat_template_cases"] == "minicpm5-full"
