@@ -2,7 +2,7 @@
 
 import re
 
-from .pricing import select_rule
+from .pricing import model_has_multiple_tiers, select_rule
 from .storage import json_digest
 
 
@@ -109,7 +109,8 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
                 tier = matched[1].get("tier", "standard")
             route = (sample.get("provider"), service, tier, sample.get("billing"))
             routes.setdefault(sample["model"], set()).add(route)
-            if not service and not sample.get("price_tier") and tier in (None, "standard"):
+            if (not service and not sample.get("price_tier") and tier in (None, "standard")
+                    and model_has_multiple_tiers(prices, sample)):
                 meter_gaps.add("service_tier_unrecorded")
     return {
         "inputs": {key: task[key]["sha256"] for key in (

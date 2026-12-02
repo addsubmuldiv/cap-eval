@@ -134,6 +134,32 @@ def bound_matches(sample: dict, rule: dict) -> bool | None:
     return None if ambiguous else True
 
 
+def model_has_multiple_tiers(book: dict | None, sample: dict) -> bool:
+    """Return True unless the frozen catalog proves the matched model has only one pricing tier."""
+    if not book:
+        return True
+    model = sample["model"].strip().lower()
+    if model == "unknown-model" or sample.get("model_source") in ("request", "unreported"):
+        return True
+    base_model = re.sub(r"\[(?:\d+(?:k|m))\]$", "", model)
+    channel = sample.get("provider")
+    if channel is None and sample.get("billing") != "gateway":
+        channel = book.get("reference_models", {}).get(base_model)
+    provider = book["providers"].get(channel)
+    if provider is None:
+        return True
+    aliases = provider.get("aliases", {})
+    if model not in aliases and model not in provider["models"]:
+        model = base_model.removeprefix(channel + "/")
+    model = aliases.get(model, model)
+    rules = provider["models"].get(model)
+    if not rules:
+        return True
+    if provider.get("schedule") == "china-peak":
+        return False
+    return len({rule.get("tier", "standard") for rule in rules}) > 1
+
+
 def select_rule(book: dict, sample: dict) -> tuple[str, dict] | str:
     model = sample["model"].strip().lower()
     if model == "unknown-model" or sample.get("model_source") in ("request", "unreported"):

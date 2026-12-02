@@ -36,6 +36,7 @@ class ExecutionContext:
     slot: Slot
     artifact: Path | None = None
     candidate: dict | None = None
+    cache_key: str | None = None
 
 
 def stop_tree(process: subprocess.Popen, job: WindowsJob | None) -> None:
@@ -173,7 +174,7 @@ def run_command(
                 if not adapter:
                     env = resources.enter_context(local_metering(env, directory, usage, protocol=protocol,
                                                   provider=meter.get("provider"), model_aliases=meter.get("model_aliases"),
-                                                  capture=capture))
+                                                  capture=capture, cache_key=context.cache_key))
             process = subprocess.Popen(
                 expanded, cwd=context.workspace, env=env,
                 stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, **options,
@@ -228,9 +229,10 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         if sandbox:
             from .command_sandbox import run_docker_phase
             check_command_inputs(controls, context.config_dir)
+            extra = {"cache_key": context.cache_key} if context.cache_key and meter is not None else {}
             return run_docker_phase(argv, files, context, phase, timeout, sandbox=sandbox, artifact=context.artifact,
                                     meter=meter, pass_env=manifest.get("pass_env", ()),
-                                    capture=capture if meter is not None else None)
+                                    capture=capture if meter is not None else None, **extra)
         return run_command(argv, files + controls, context, phase, timeout, meter=meter,
                            pass_env=manifest.get("pass_env", ()), capture=capture if meter is not None else None, adapter=task.get("adapter"),
                            overhead=manifest.get("adapter_overhead_seconds", 0) if phase == "candidate" and task.get("adapter") else 0)
@@ -322,9 +324,11 @@ def prepare_attempt(run_dir: Path, directory: Path, task: dict, plan: Plan, slot
             copy_pinned(run_dir / "inputs" / pinned["path"], destination, pinned["sha256"])
             paths[key] = destination
     prompt = paths["prompt"]
+    cache_key = None
     if plan.manifest.get("cache_policy") == "trial_prefix":
-        original = prompt.read_bytes()
-        prompt.write_bytes(f"[CapEval trial {uuid4().hex}]\n".encode() + original)
+        cache_key = f"capeval-{uuid4().hex}"
+        original = prompt.read_text(encoding="utf-8-sig")
+        prompt.write_text(f"[CapEval trial {cache_key.removeprefix('capeval-')}]\n" + original, encoding="utf-8")
     if suffix := candidate.get("prompt_suffix"):
         with prompt.open("a", encoding="utf-8") as stream:
             stream.write("\n" + suffix + "\n")
@@ -333,7 +337,7 @@ def prepare_attempt(run_dir: Path, directory: Path, task: dict, plan: Plan, slot
         artifact = directory / "artifact"
         copy_pinned(run_dir / "inputs" / pin["path"], artifact, pin["sha256"])
     return ExecutionContext(plan.config_dir, directory, paths["workspace"], prompt,
-                            candidate.get("model", plan.manifest["model"]), slot, artifact, candidate)
+                            candidate.get("model", plan.manifest["model"]), slot, artifact, candidate, cache_key)
 
 
 def benchflow_trial(manifest: dict, task: dict, candidate: dict, context: ExecutionContext) -> dict:

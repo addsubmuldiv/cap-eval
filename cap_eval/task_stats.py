@@ -59,7 +59,7 @@ def task_difference(left, right):
     return direction, round(100 * delta, 4)
 
 
-def metric_changes(directions, left, right, controlled):
+def metric_changes(directions, left, right, controlled, *, exploratory=False):
     result = {}
     for name, direction in directions.items():
         samples = [arm["metrics"].get(name, {}) for arm in (left, right)]
@@ -73,9 +73,17 @@ def metric_changes(directions, left, right, controlled):
                 change = "unchanged"
             else:
                 change = "improved" if (after > before) == (direction == "higher") else "regressed"
-        result[name] = {"direction": direction, "baseline_median": before, "candidate_median": after,
-                        "baseline_measured": samples[0].get("measured", 0), "candidate_measured": samples[1].get("measured", 0),
-                        "baseline_planned": left["planned"], "candidate_planned": right["planned"], "change": change}
+        entry = {"direction": direction, "baseline_median": before, "candidate_median": after,
+                 "baseline_measured": samples[0].get("measured", 0), "candidate_measured": samples[1].get("measured", 0),
+                 "baseline_planned": left["planned"], "candidate_planned": right["planned"], "change": change}
+        if exploratory and not controlled and direction in ("higher", "lower"):
+            if not complete:
+                entry["exploratory_change"] = "incomplete"
+            elif before == after:
+                entry["exploratory_change"] = "unchanged"
+            else:
+                entry["exploratory_change"] = "improved" if (after > before) == (direction == "higher") else "regressed"
+        result[name] = entry
     return result
 
 
@@ -95,11 +103,19 @@ def task_sign_test(rows):
             "p_two_sided": min(1.0, 2 * tail / (1 << n))}
 
 
-def pareto_outcome(row, left, right):
+def pareto_outcome(row, left, right, *, exploratory=False):
     metrics = row.get("metric_changes", {}).values()
-    if (row["evidence_grade"] != "controlled" or row["meter_limitations"] or row["cost_delta"] is None
+    if exploratory:
+        allowed_grade = row["evidence_grade"] in ("controlled", "exploratory")
+        blocked_meter = "actual_model_unconfirmed" in row.get("meter_limitations", ())
+        metric_dirs = [m.get("exploratory_change", m["change"]) for m in metrics]
+    else:
+        allowed_grade = row["evidence_grade"] == "controlled"
+        blocked_meter = bool(row["meter_limitations"])
+        metric_dirs = [m["change"] for m in metrics]
+    if (not allowed_grade or blocked_meter or row["cost_delta"] is None
             or row["change"] in ("incomplete", "unassessed")
-            or any(m["change"] in ("incomplete", "unassessed") for m in metrics)):
+            or any(change in ("incomplete", "unassessed") for change in metric_dirs)):
         return "insufficient_evidence"
     currency = row["cost_delta"]["currency"]
     sides = []
@@ -111,7 +127,7 @@ def pareto_outcome(row, left, right):
         sides.append((stats["pass_rate"], stats["clean_passes"] / stats["valid"],
                       -Decimal(costs[currency]), -total["seconds_per_pass"]))
     changes = [(b > a) - (b < a) for a, b in zip(*sides)]
-    changes.extend({"improved": 1, "unchanged": 0, "regressed": -1}[m["change"]] for m in metrics)
+    changes.extend({"improved": 1, "unchanged": 0, "regressed": -1}[change] for change in metric_dirs)
     if not any(changes):
         return "tied"
     if min(changes) >= 0:
@@ -119,6 +135,39 @@ def pareto_outcome(row, left, right):
     if max(changes) <= 0:
         return "baseline_dominates"
     return "tradeoff"
+
+
+def exploratory_merge_evidence(rows, left, right):
+    """Descriptive regression and Pareto summary across compatible controlled/exploratory tasks."""
+    assessed = [r for r in rows if r["evidence_grade"] in ("controlled", "exploratory")
+                and r["change"] not in ("incomplete", "unassessed")]
+    validated = {r["task_id"] for r in assessed}
+    unassessed = [r["task_id"] for r in rows if r["task_id"] not in validated]
+    pass_improvements = [r["task_id"] for r in assessed if r["change"] == "improved"]
+    pass_regressions = [r["task_id"] for r in assessed if r["change"] == "regressed"]
+    metric_regressions, degraded = {}, []
+    for row in assessed:
+        name = row["task_id"]
+        changes = row.get("metric_changes", {})
+        worsened = [key for key, item in changes.items()
+                    if item.get("exploratory_change", item["change"]) == "regressed"]
+        if worsened:
+            metric_regressions[name] = worsened
+        old, new = left[name]["outcomes"], right[name]["outcomes"]
+        if (old["passed"] and new["passed"]
+                and new["degraded_passes"] / new["passed"] > old["degraded_passes"] / old["passed"]):
+            degraded.append(name)
+    regressions = sorted(set(pass_regressions) | metric_regressions.keys())
+    return {
+        "assessed_tasks": len(assessed),
+        "unassessed_tasks": unassessed,
+        "pass_rate_improvements": pass_improvements,
+        "pass_rate_regressions": pass_regressions,
+        "metric_regressions": metric_regressions,
+        "regressions": regressions,
+        "degraded_delivery_tasks": degraded,
+        "pareto": {r["task_id"]: r.get("exploratory_pareto", r["pareto"]) for r in rows},
+    }
 
 
 def merge_evidence(rows, left, right):

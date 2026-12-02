@@ -246,7 +246,8 @@ def _gateway(env, protocol, provider):
 
 @contextmanager
 def local_metering(env: dict, directory: Path, usage_path: Path, *, protocol="anthropic", provider=None,
-                   model_aliases=None, capture: dict | None = None) -> Iterator[dict]:
+                   model_aliases=None, capture: dict | None = None, block_web_search: bool = False,
+                   cache_key: str | None = None) -> Iterator[dict]:
     """Yield SDK environment overrides, optionally returning the host's final snapshot in capture."""
     protocol = _protocol(protocol)
     base, auth = _gateway(env, protocol, provider)
@@ -256,7 +257,8 @@ def local_metering(env: dict, directory: Path, usage_path: Path, *, protocol="an
     ledger = UsageLedger(directory / "model-requests.jsonl", snapshot_path=usage_path, protocol=protocol,
                          provider=route_provider, model_aliases=model_aliases)
     token = secrets.token_urlsafe(32)
-    server = start_relay(base, auth, token, ledger)
+    openai_cache_key = cache_key if protocol == "openai" and route_provider == "openai" else None
+    server = start_relay(base, auth, token, ledger, block_web_search=block_web_search, cache_key=openai_cache_key)
     local = f"http://127.0.0.1:{server.server_port}"
     child = {key: value for key, value in env.items() if key.upper() not in _MODEL_ENV}
     if protocol == "anthropic":
@@ -380,19 +382,54 @@ def _upstream_url(base, protocol, target):
     return base + target
 
 
-def _request_usage(protocol, path, model, body, clock):
+def _blocked_search_tool(protocol, payload):
+    """Detect server-side web search or fetch tools in a model request payload."""
+    tools = payload.get("tools")
+    items = [entry for entry in tools if isinstance(entry, dict)] if isinstance(tools, list) else []
+    if protocol == "anthropic":
+        for tool in items:
+            kind = str(tool.get("type", "")).lower()
+            name = str(tool.get("name", "")).lower()
+            if kind.startswith(("web_search", "web_fetch")) or name in ("web_search", "web_fetch"):
+                return kind or name
+    elif protocol == "openai":
+        if payload.get("web_search_options"):
+            return "web_search_options"
+        for tool in items:
+            kind = str(tool.get("type", "")).lower()
+            if kind.startswith("web_search"):
+                return kind
+    elif protocol == "gemini":
+        forbidden = ("google_search", "googleSearch", "google_search_retrieval", "googleSearchRetrieval",
+                     "url_context", "urlContext")
+        for tool in items:
+            for key in forbidden:
+                if key in tool:
+                    return key
+    return None
+
+
+def _request_usage(protocol, path, model, body, clock, *, block_web_search=False, cache_key=None):
     try:
         payload = mapping(json.loads(body or b"{}"))
     except (ValueError, RecursionError):
         payload = {}
+    if block_web_search and (blocked := _blocked_search_tool(protocol, payload)):
+        return None, blocked
     if protocol == "anthropic":
         return AnthropicUsage(model=label(payload.get("model")), clock=clock), body
     if protocol == "openai":
+        mutated = False
         if path == "/v1/chat/completions" and payload.get("stream") is True:
             options = payload.get("stream_options")
             if options is None or isinstance(options, dict):
                 payload["stream_options"] = {**(options or {}), "include_usage": True}
-                body = json.dumps(payload).encode()
+                mutated = True
+        if cache_key and path in ("/v1/chat/completions", "/v1/responses") and "prompt_cache_key" not in payload:
+            payload["prompt_cache_key"] = cache_key
+            mutated = True
+        if mutated:
+            body = json.dumps(payload).encode()
         return OpenAIUsage(path, model=label(payload.get("model")), clock=clock), body
     candidates = count(mapping(payload.get("generationConfig")).get("candidateCount")) or 1
     return GeminiUsage(model, candidates, clock=clock), body
@@ -404,14 +441,25 @@ def _non_billable(status, body, headers):
         return None
     if headers.get("X-Cap-Eval-Billable", "").strip().lower() == "false":
         return "upstream_header"
+    parsed = None
     try:
-        error = mapping(mapping(json.loads(body)).get("error"))
+        parsed = json.loads(body) if body else {}
     except (ValueError, RecursionError):
-        return None
-    return "upstream_error_billable_false" if error.get("billable") is False else None
+        parsed = None
+    if isinstance(parsed, dict):
+        if mapping(parsed.get("error")).get("billable") is False:
+            return "upstream_error_billable_false"
+        if mapping(parsed.get("usage")) or mapping(parsed.get("usageMetadata")):
+            return None
+    if status == 429:
+        return "http_429_rate_limit"
+    if status == 529:
+        return "http_529_overloaded"
+    return None
 
 
-def start_relay(base_url: str, upstream_auth: tuple[str, str], trial_token: str, ledger: UsageLedger) -> ThreadingHTTPServer:
+def start_relay(base_url: str, upstream_auth: tuple[str, str], trial_token: str, ledger: UsageLedger, *,
+                block_web_search: bool = False, cache_key: str | None = None) -> ThreadingHTTPServer:
     """Start a loopback relay. server_close freezes its trusted ledger for the caller."""
     base_url = base_url.rstrip("/")
     parsed = urlsplit(base_url)
@@ -457,7 +505,22 @@ def start_relay(base_url: str, upstream_auth: tuple[str, str], trial_token: str,
                 return
             path = target.partition("?")[0]
             metered = self.command == "POST" and path != "/v1/messages/count_tokens"
-            usage, body = _request_usage(protocol, path, model, body, ledger.clock)
+            usage, body = _request_usage(protocol, path, model, body, ledger.clock,
+                                         block_web_search=block_web_search and metered,
+                                         cache_key=cache_key if metered else None)
+            if usage is None:
+                payload = json.dumps({"error": {
+                    "type": "policy_error", "billable": False,
+                    "message": f"Server-side web search tool {body!r} is disabled by CapEval relay",
+                }}).encode()
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-Cap-Eval-Blocked", "web_search")
+                self.send_header("X-Cap-Eval-Billable", "false")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             allowed = ("Accept", "Content-Type", "User-Agent", "Anthropic-Beta", "Anthropic-Version", "OpenAI-Beta")
             headers = {key: self.headers[key] for key in allowed if key in self.headers}
             request_key = response_hash = None

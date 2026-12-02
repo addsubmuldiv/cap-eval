@@ -10,7 +10,8 @@ import re
 from .conditions import assess, task_conditions, usage_models
 from .pricing import cost_change, summarize_pricing
 from .storage import json_digest, write_json, write_text
-from .task_stats import delivery, merge_evidence, metric_changes, pareto_outcome, task_difference, task_sample
+from .task_stats import (delivery, exploratory_merge_evidence, merge_evidence, metric_changes, pareto_outcome,
+                         task_difference, task_sample)
 from .usage import INPUT_COMPONENTS, decimal_text
 from .trials import CACHE_FIELDS, TOKEN_FIELDS, VALID_VERDICTS, Attempt, Slot, read_attempts, slots
 
@@ -284,7 +285,8 @@ def compare_task_evidence(name, left, right, same_prices, exploratory):
         old, new = left["outcomes"], right["outcomes"]
         row.update(baseline_planned=old["planned"], candidate_planned=new["planned"])
         if left["conditions"]["metrics"] == right["conditions"]["metrics"]:
-            row["metric_changes"] = metric_changes(left["conditions"]["metrics"], old, new, grade == "controlled")
+            row["metric_changes"] = metric_changes(left["conditions"]["metrics"], old, new, grade == "controlled",
+                                                   exploratory=exploratory and grade == "exploratory")
         if not hard and (not gaps or exploratory):
             row["change"], row["pass_delta_pp"] = task_difference(old, new)
         if row["change"] not in ("unassessed", "incomplete") and old["planned"] == new["planned"]:
@@ -300,6 +302,8 @@ def compare_task_evidence(name, left, right, same_prices, exploratory):
                     totals = [(e["pricing"]["estimated"] or {}).get("total") for e in (first, second)]
                     row[prefix + "cost_delta"] = cost_change(*totals)
     row["pareto"] = pareto_outcome(row, left, right)
+    if exploratory and grade == "exploratory":
+        row["exploratory_pareto"] = pareto_outcome(row, left, right, exploratory=True)
     return row
 
 
@@ -410,6 +414,8 @@ def build_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, e
             conflicts.update(compared["incompatible"])
             gaps.update(compared["limitations"])
         result["assessment"] = merge_evidence(result["tasks"], baseline_tasks, candidate_tasks)
+        if exploratory and any(t["evidence_grade"] == "exploratory" for t in result["tasks"]):
+            result["exploratory_assessment"] = exploratory_merge_evidence(result["tasks"], baseline_tasks, candidate_tasks)
         result["evidence_grade"] = "incompatible" if conflicts else "exploratory" if gaps else "controlled"
         result["limitations"] = sorted(conflicts | gaps)
         result["meter_limitations"] = sorted(meter_gaps)
@@ -629,6 +635,21 @@ def assessment_markdown(pair):
         lines.append("异常交付占比上升的任务为 " + "、".join(names) + "。")
     if names := assessment["unassessed_tasks"]:
         lines.append("缺少可比验收的任务为 " + "、".join(names) + "。")
+    if exp := pair.get("exploratory_assessment"):
+        if status == "insufficient_evidence" and exp["assessed_tasks"]:
+            parts = [f"探索性视图（含受限条件，共 {exp['assessed_tasks']} 题可比）"]
+            if exp["pass_rate_improvements"]:
+                parts.append("通过率上升：" + "、".join(exp["pass_rate_improvements"]))
+            if exp["pass_rate_regressions"]:
+                parts.append("通过率下降：" + "、".join(exp["pass_rate_regressions"]))
+            if exp["metric_regressions"]:
+                parts.append("指标退化：" + "、".join(
+                    f"{t}（{'/'.join(ms)}）" for t, ms in exp["metric_regressions"].items()))
+            if exp["degraded_delivery_tasks"]:
+                parts.append("异常交付上升：" + "、".join(exp["degraded_delivery_tasks"]))
+            if not exp["regressions"] and not exp["degraded_delivery_tasks"]:
+                parts.append("未观察到通过率或指标退化")
+            lines.append("；".join(parts) + "。")
     if test := assessment["task_sign_test"]:
         lines.append(f"以各题的变化方向相互独立为前提，对共同任务的通过率做双侧精确符号检验。{test['improved_tasks']} 题上升，"
                      f"{test['regressed_tasks']} 题下降，{test['tied_tasks']} 题持平，p = {test['p_two_sided']:.4g}。"
@@ -646,8 +667,11 @@ def assessment_markdown(pair):
                 medians.append(f"{val:g}" if val is not None else "—")
                 medians[-1] += f"（{item[arm + '_measured']}/{item[arm + '_planned']}）"
             preference = {"higher": "越高越好", "lower": "越低越好"}.get(item["direction"], "方向未知")
+            change_text = labels[item["change"]]
+            if item["change"] == "unassessed" and (exp_change := item.get("exploratory_change")):
+                change_text = f"{labels[exp_change]}（探索性）"
             lines.append(f"| {table_value(task)} | {table_value(name)} | {preference} | {' | '.join(medians)}"
-                         f" | {labels[item['change']]} |")
+                         f" | {change_text} |")
     return lines
 
 
@@ -718,7 +742,11 @@ def markdown(report: dict) -> str:
             lines.append("")
             for task in row["tasks"]:
                 details = condition_text([*task["incompatible"], *task["limitations"], *task["meter_limitations"]])
-                lines.append(f"- {task['task_id']} · {labels[task['pareto']]}" + (f"（{details}）" if details else ""))
+                verdict_label = labels[task["pareto"]]
+                if task["pareto"] == "insufficient_evidence" and (exp_p := task.get("exploratory_pareto")):
+                    if exp_p != "insufficient_evidence":
+                        verdict_label = f"{labels[exp_p]}（探索性）"
+                lines.append(f"- {task['task_id']} · {verdict_label}" + (f"（{details}）" if details else ""))
 
     lines += ["", "## 任务和轮次", "", "| 任务 | 轮次 | " + " | ".join(row["id"] for row in candidates) + " |",
               "| --- | ---: | " + " | ".join("---" for _ in candidates) + " |"]

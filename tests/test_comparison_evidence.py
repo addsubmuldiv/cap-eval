@@ -288,3 +288,72 @@ def test_fsdp_report_keeps_versions_and_rebased_evidence(tmp_path):
     assert "全参 0/0 通过（计划 1，环境故障 1" in result
     assert "原生 Agent v1" in result and "原生 Agent v3" in result and "原生 Agent v2" not in result
     assert "file%3A" not in result and "duplicate" not in result
+
+
+def test_single_tier_model_omitting_service_tier_keeps_formal_cost_and_pareto(tmp_path):
+    old_obs = observation("glm-5.3", input_value=1000, output=100, inclusive=True, cache_read=500, cache_write=0,
+                          scope="request", provider="single")
+    new_obs = observation("glm-5.3", input_value=600, output=100, inclusive=True, cache_read=400, cache_write=0,
+                          scope="request", provider="single")
+    old_rec = run_record("old", usage=usage_result("anthropic_gateway", [old_obs], complete=True))
+    new_rec = run_record("new", usage=usage_result("anthropic_gateway", [new_obs], complete=True))
+    run, manifest = controlled_archive(tmp_path, [[old_rec], [old_rec]], [[new_rec], [new_rec]])
+    single_prices = {"version": 1, "as_of": "2026-12-01", "providers": {
+        "single": {"source": "fixture", "currency": "CNY", "models": {
+            "glm-5.3": [{"input": 8, "cache_read": 2, "cache_write": 8, "output": 28}],
+        }}}}
+    single = build_report(run, manifest, prices=single_prices)["comparisons"][0]
+    cross = compare_runs([f"old={run}:old", f"new={run}:new"], prices=single_prices)["comparisons"][0]
+    for pair in (single, cross):
+        row, = pair["tasks"]
+        assert "service_tier_unrecorded" not in row["meter_limitations"]
+        assert row["cost_delta"] is not None and row["cost_delta"]["currency"] == "CNY"
+        assert row["pareto"] == "candidate_dominates"
+
+
+def test_exploratory_mode_provides_labeled_regressions_pareto_and_arm_summary(tmp_path):
+    from cap_eval.crossrun import comparison_markdown
+
+    old_rec = run_record("old", tokens=2000, verification={"evidence_trust": "cooperative", "metrics": {"quality": 10}})
+    new_rec = run_record("new", tokens=1000, verification={"evidence_trust": "cooperative", "metrics": {"quality": 12}})
+    run, manifest = controlled_archive(tmp_path, [[old_rec], [old_rec]], [[new_rec], [new_rec]], {"quality": "higher"})
+    strict = compare_runs([f"old={run}:old", f"new={run}:new"], exploratory=False)
+    assert strict["comparisons"][0]["assessment"]["status"] == "insufficient_evidence"
+    assert strict["comparisons"][0]["tasks"][0]["cost_delta"] is None
+    assert "exploratory_assessment" not in strict["comparisons"][0]
+
+    exp = compare_runs([f"old={run}:old", f"new={run}:new"], exploratory=True)
+    pair = exp["comparisons"][0]
+    row, = pair["tasks"]
+    # Formal fields stay conservative; exploratory fields surface actionable signals.
+    assert row["pareto"] == "insufficient_evidence"
+    assert row["exploratory_pareto"] == "candidate_dominates"
+    assert row["metric_changes"]["quality"]["change"] == "unassessed"
+    assert row["metric_changes"]["quality"]["exploratory_change"] == "improved"
+    assert pair["exploratory_assessment"]["assessed_tasks"] == 1
+    assert pair["exploratory_assessment"]["regressions"] == []
+    text = comparison_markdown(exp)
+    assert "## 各候选跨题汇总（共同可比题）" in text
+    assert "探索性视图" in text and "对照占优（探索性）" in text
+
+
+def test_trial_prefix_handles_utf8_bom_cleanly(tmp_path):
+    from cap_eval.runner import prepare_attempt
+
+    config = write_case(tmp_path)
+    (tmp_path / "prompt").write_bytes(b"\xef\xbb\xbfHello prompt")
+    raw = yaml.safe_load(config.read_text())
+    raw["cache_policy"] = "trial_prefix"
+    config.write_text(yaml.safe_dump(raw))
+    plan = load_plan(config)
+    run = tmp_path / "run"
+    run.mkdir()
+    prepare_run(plan, run)
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    ctx = prepare_attempt(run, attempt, plan.manifest["tasks"][0], plan, Slot("task", "old", 1), plan.manifest["candidates"][0])
+    content = ctx.prompt.read_bytes()
+    assert b"\xef\xbb\xbf" not in content
+    assert content.decode("utf-8").startswith("[CapEval trial ")
+    assert content.decode("utf-8").endswith("Hello prompt")
+    assert ctx.cache_key and ctx.cache_key.startswith("capeval-")

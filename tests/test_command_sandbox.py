@@ -342,3 +342,25 @@ def test_cli_uses_separate_phase_files_and_reports_only_the_trusted_verdict(tmp_
     assert record["isolation"]["web_search"] == "unverified-custom-command"
     assert record["isolation"]["image"] == IMAGE and record["isolation"]["verifier"] == "separate-container"
     assert main(["report", str(run_dir)]) == 0 and len(created) == 2
+
+
+def test_relay_sandbox_marks_custom_workflow_web_search_disabled_by_host_relay(context, monkeypatch):
+    seen = {}
+
+    def fake_network(mode, args, stack, ctx, meter, capture, inherited, **kwargs):
+        seen["mode"] = mode
+        seen["kwargs"] = kwargs
+        return [], args
+
+    monkeypatch.setattr(sandbox, "network_args", fake_network)
+    monkeypatch.setattr(sandbox, "checked_docker", lambda args, **opts: "exited 0" if args[0] == "inspect" else "")
+    monkeypatch.setattr(sandbox.subprocess, "run", lambda *args, **opts: subprocess.CompletedProcess(args, 0))
+    result = sandbox.run_docker_phase(
+        ["{python}", "{root}/candidate.py"],
+        [{"path": "candidate.py", "sha256": file_digest(context.config_dir / "candidate.py")}],
+        context, "candidate", 2, sandbox={"image": IMAGE, "network": "relay"},
+        meter={"metering": "anthropic-relay"}, cache_key="capeval-abc",
+    )
+    assert result["status"] == "exited"
+    assert result["isolation"]["web_search"] == "disabled-by-host-relay"
+    assert seen == {"mode": "relay", "kwargs": {"cache_key": "capeval-abc"}}

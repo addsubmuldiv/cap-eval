@@ -644,3 +644,62 @@ def test_report_cache_rates_are_weighted_by_input_tokens():
     assert report["by_model"]["m"]["cache"] == {
         "measured_input_tokens": 150, "read_input_tokens": 79, "hit_rate_percent": 52.6667,
     }
+
+
+def test_http_429_and_529_without_custom_headers_preserve_complete_coverage(tmp_path):
+    replies = iter([
+        json_reply({"error": {"type": "rate_limit_error", "message": "slow down"}}, 429),
+        json_reply({"error": {"type": "overloaded_error", "message": "busy"}}, 529),
+        json_reply({"id": "ok", "model": "m", "usage": {
+            "input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}),
+    ])
+    capture = {}
+    with upstream(lambda path, payload: next(replies)) as (base, calls):
+        with local_metering({"ANTHROPIC_BASE_URL": base, "ANTHROPIC_API_KEY": "key"},
+                            tmp_path, tmp_path / "usage.json", capture=capture) as child:
+            headers = {"Authorization": "Bearer " + child["ANTHROPIC_AUTH_TOKEN"]}
+            assert [request(child["ANTHROPIC_BASE_URL"], "/v1/messages", {"model": "m"}, headers)[0] for _ in range(3)] == [429, 529, 200]
+        assert len(calls) == 3
+    assert capture["coverage"] == "complete" and capture["non_billable_requests"] == 2
+    assert capture["complete_requests"] == 1 and capture["unresolved_requests"] == 0
+    rows = [json.loads(line) for line in (tmp_path / "model-requests.jsonl").read_text().splitlines()]
+    assert [row.get("non_billable_evidence") for row in rows[:2]] == ["http_429_rate_limit", "http_529_overloaded"]
+
+
+@pytest.mark.parametrize(("protocol", "env_key", "url_key", "token_key", "path", "body"), [
+    ("anthropic-relay", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "/v1/messages",
+     {"model": "m", "tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
+    ("openai-relay", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_KEY", "/responses",
+     {"model": "m", "tools": [{"type": "web_search_preview"}]}),
+    ("openai-relay", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_KEY", "/chat/completions",
+     {"model": "m", "web_search_options": {"search_context_size": "low"}}),
+    ("gemini-relay", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY", "/v1beta/models/m:generateContent",
+     {"tools": [{"google_search": {}}]}),
+])
+def test_relay_blocks_server_side_web_search_before_upstream(tmp_path, protocol, env_key, url_key, token_key, path, body):
+    capture = {}
+    with upstream(lambda *args: json_reply({})) as (base, calls):
+        env = {url_key: base, env_key: "upstream-secret"}
+        with local_metering(env, tmp_path, tmp_path / "usage.json", protocol=protocol, capture=capture,
+                            block_web_search=True) as child:
+            hdrs = ({"x-goog-api-key": child[token_key]} if protocol == "gemini-relay"
+                    else {"Authorization": "Bearer " + child[token_key]})
+            status, payload = request(child[url_key], path, body, hdrs)
+            assert status == 403 and b"web search" in payload.lower()
+        assert calls == []
+    assert capture["requests"] == 0
+
+
+def test_openai_relay_injects_prompt_cache_key_only_for_openai_provider(tmp_path):
+    with upstream(lambda path, payload: json_reply({"id": "r1", "model": "gpt-6.2-sol", "status": "completed",
+                                                    "usage": {"input_tokens": 5, "output_tokens": 2}})) as (base, calls):
+        for provider, expected_key in (("openai", "capeval-trial-1"), ("custom-gw", None)):
+            calls.clear()
+            (tmp_path / provider).mkdir(exist_ok=True)
+            with local_metering({"OPENAI_BASE_URL": base, "OPENAI_API_KEY": "secret"}, tmp_path / provider,
+                                tmp_path / provider / "usage.json", protocol="openai-relay", provider=provider,
+                                cache_key="capeval-trial-1") as child:
+                status, _ = request(child["OPENAI_BASE_URL"], "/responses", {"model": "gpt-6.2-sol"},
+                                    {"Authorization": "Bearer " + child["OPENAI_API_KEY"]})
+                assert status == 200
+            assert calls[0][2].get("prompt_cache_key") == expected_key

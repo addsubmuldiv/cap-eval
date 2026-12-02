@@ -1,13 +1,16 @@
 """Compare manifest-bound candidate results without modifying archived runs."""
 
+from decimal import Decimal
 from pathlib import Path
 
 from .config import SAFE_ID, load_manifest
-from .report import (amount_list, assessment_markdown, compare_task_evidence, condition_text, efficiency_markdown, matrix_rows,
-                     number, observed_tokens, percent, seconds_text, skill_note, table_value, task_evidence)
+from .report import (amount_list, assessment_markdown, cache_fraction, compare_task_evidence, condition_text,
+                     efficiency_markdown, matrix_rows, number, observed_tokens, percent, seconds_text, skill_note,
+                     table_value, task_evidence)
 from .storage import EvalError, json_digest
-from .task_stats import merge_evidence, pareto_outcome
+from .task_stats import exploratory_merge_evidence, merge_evidence, pareto_outcome
 from .trials import Slot, read_attempts
+from .usage import decimal_text
 
 
 def parse_arm(value):
@@ -59,13 +62,70 @@ def compare_runs(arms, baseline=None, prices=None, *, exploratory=False):
         same_prices = sources[baseline]["price_fingerprint"] == sources[label]["price_fingerprint"]
         tasks = [compare_task_evidence(name, a.get(name), b.get(name), same_prices, exploratory)
                  for name in sorted(a.keys() | b.keys())]
-        comparisons.append({"baseline": baseline, "candidate": label, "tasks": tasks,
-                            "assessment": merge_evidence(tasks, a, b)})
+        pair = {"baseline": baseline, "candidate": label, "tasks": tasks,
+                "assessment": merge_evidence(tasks, a, b)}
+        if exploratory and any(row["evidence_grade"] == "exploratory" for row in tasks):
+            pair["exploratory_assessment"] = exploratory_merge_evidence(tasks, a, b)
+        comparisons.append(pair)
     grades = {row["evidence_grade"] for pair in comparisons for row in pair["tasks"]}
     status = {"controlled": "compatible", "incompatible": "incompatible", "exploratory": "exploratory"}.get(
         next(iter(grades))) if len(grades) == 1 else "partial"
     return {"schema_version": 1, "status": status, "exploratory_deltas": exploratory,
             "arms": sources, "evidence": evidence, "comparisons": comparisons}
+
+
+def _arm_summary_rows(result):
+    compatible_tasks = sorted({
+        row["task_id"] for pair in result["comparisons"] for row in pair["tasks"]
+        if not row["incompatible"]
+    })
+    if not compatible_tasks:
+        return []
+    lines = ["", "## 各候选跨题汇总（共同可比题）", "",
+             f"汇总全部 {len(compatible_tasks)} 道非冲突题目上的通过率、资源消耗和缓存命中率（含失败和重试）。", "",
+             "| 候选 | 通过 / 有效（计划） | 尝试（环境故障） | 输入 / 输出 token | 缓存命中率（全部 / 通过） | 完整 API 等价费用 | API 等价费用 / 通过 | 秒 / 通过 |",
+             "| --- | ---: | ---: | ---: | --- | --- | --- | ---: |"]
+    for label, tasks in result["evidence"].items():
+        selected = [tasks[name] for name in compatible_tasks if name in tasks]
+        if not selected:
+            continue
+        passed = sum(e["outcomes"]["passed"] for e in selected)
+        valid = sum(e["outcomes"]["valid"] for e in selected)
+        planned = sum(e["outcomes"]["planned"] for e in selected)
+        attempts = sum(e["all_attempts"]["attempts"] for e in selected)
+        infra = sum(e["all_attempts"]["infra_attempts"] for e in selected)
+        all_inputs = sum(r["input_tokens"] for e in selected for r in e["all_attempts"]["usage"]["by_model"].values())
+        all_outputs = sum(r["output_tokens"] for e in selected for r in e["all_attempts"]["usage"]["by_model"].values())
+        has_tokens = any(e["all_attempts"]["usage"]["by_model"] or e["all_attempts"]["usage"]["total_tokens"] == 0 for e in selected)
+        volumes = f"{number(all_inputs)} / {number(all_outputs)}" if has_tokens else "—"
+        merged_all = {"by_model": {}}
+        merged_pass = {"by_model": {}}
+        for target_map, getter in ((merged_all, lambda e: e["all_attempts"]["usage"]),
+                                   (merged_pass, lambda e: e["passed_usage"])):
+            for e in selected:
+                for model, counts in getter(e)["by_model"].items():
+                    row = target_map["by_model"].setdefault(model, {"input_tokens": 0, "output_tokens": 0})
+                    row["input_tokens"] += counts["input_tokens"]
+                    row["output_tokens"] += counts["output_tokens"]
+                    if c := counts.get("cache"):
+                        cc = row.setdefault("cache", {"measured_input_tokens": 0, "read_input_tokens": 0})
+                        cc["measured_input_tokens"] += c["measured_input_tokens"]
+                        cc["read_input_tokens"] += c["read_input_tokens"]
+        cache = f"{cache_fraction(merged_all)} / {cache_fraction(merged_pass)}"
+        totals = [(e["all_attempts"]["pricing"]["estimated"] or {}).get("total") for e in selected]
+        total_cost = None
+        if all(totals):
+            currencies = set().union(*(t.keys() for t in totals))
+            total_cost = {cur: decimal_text(sum((Decimal(t.get(cur, "0")) for t in totals), Decimal(0)))
+                          for cur in sorted(currencies)}
+        cost_per_pass = ({cur: decimal_text(Decimal(val) / passed) for cur, val in total_cost.items()}
+                         if total_cost and passed and valid == planned else None)
+        secs = [e["all_attempts"]["seconds"] for e in selected]
+        sec_per_pass = (round(sum(secs) / passed, 3)
+                        if passed and valid == planned and all(s is not None for s in secs) else None)
+        lines.append(f"| {table_value(label)} | {passed}/{valid}（{planned}） | {attempts}（{infra}） | {volumes} | "
+                     f"{cache} | {amount_list(total_cost)} | {amount_list(cost_per_pass)} | {seconds_text(sec_per_pass)} |")
+    return lines
 
 
 def comparison_markdown(result):
@@ -74,6 +134,7 @@ def comparison_markdown(result):
         mode = " · ".join(v for v in (source["kind"], source["trigger_mode"], source["harness"]) if v)
         lines.append(f"- {label} · {table_value(source['candidate'])} · {table_value(source['artifact_ref'])}"
                      + (f" · {mode}" if mode else "") + f" · 请求模型 {source['requested_model']} · `{source['run']}`")
+    lines += _arm_summary_rows(result)
     for pair in result["comparisons"]:
         a, b = pair["baseline"], pair["candidate"]
         lines += ["", f"## {a} 与 {b}", "", *assessment_markdown(pair), "",
@@ -97,8 +158,17 @@ def comparison_markdown(result):
                          f"{number(row['token_delta'])} | {amount_list({cost['currency']: cost['delta']} if cost else None)} |")
         labels = {"candidate_dominates": "对照占优", "baseline_dominates": "基线占优", "tied": "持平",
                   "tradeoff": "各有取舍", "insufficient_evidence": "证据不足"}
+        pareto_lines = []
+        for row in pair["tasks"]:
+            name = row["task_id"]
+            value = row["pareto"]
+            label_text = labels[value]
+            if value == "insufficient_evidence" and (exp_p := row.get("exploratory_pareto")):
+                if exp_p != "insufficient_evidence":
+                    label_text = f"{labels[exp_p]}（探索性）"
+            pareto_lines.append(f"- {name} · {label_text}")
         lines += ["", "逐题比较通过率、正常交付率、每次通过的 API 等价费用和耗时，以及任务预先指定的验收指标。", "",
-                  *[f"- {name} · {labels[value]}" for name, value in pair["assessment"]["pareto"].items()]]
+                  *pareto_lines]
     lines += ["", "## 各候选的实测结果", "",
               "| 候选 | 任务 | 正常交付并通过 | 已观测 token | 用量完整轮次 | 已计价部分 | 完整 API 等价费用 | 计价条数 |",
               "| --- | --- | ---: | ---: | ---: | --- | --- | ---: |"]

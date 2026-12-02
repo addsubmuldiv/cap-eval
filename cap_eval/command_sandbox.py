@@ -140,7 +140,7 @@ def phase_env(context, phase, timeout, artifact):
     return env
 
 
-def network_args(mode, args, stack, context, meter, capture, inherited):
+def network_args(mode, args, stack, context, meter, capture, inherited, *, cache_key=None):
     if mode == "none":
         if meter.get("metering"):
             raise EvalError("Model relay metering requires sandbox.network=relay")
@@ -152,7 +152,8 @@ def network_args(mode, args, stack, context, meter, capture, inherited):
         if protocol not in RELAY_ENV:
             raise EvalError("Unsupported sandbox model relay")
         kwargs = {"protocol": protocol, "provider": meter.get("provider"),
-                  "model_aliases": meter.get("model_aliases"), "capture": capture}
+                  "model_aliases": meter.get("model_aliases"), "capture": capture,
+                  "block_web_search": True, "cache_key": cache_key}
         upstream = {key: os.environ[key] for key in UPSTREAM_ENV[protocol] if key in os.environ}
         child = stack.enter_context(local_metering(upstream, context.attempt_dir,
                                                    context.attempt_dir / "usage.json", **kwargs))
@@ -253,7 +254,7 @@ def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, 
 
 
 def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=None, meter=None,
-                     pass_env=(), capture=None) -> dict:
+                     pass_env=(), capture=None, cache_key=None) -> dict:
     started = time.monotonic()
     clocks = {}
     outcome = {"argv": list(argv), "status": "exited", "returncode": None}
@@ -281,7 +282,10 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                          and not key.upper().startswith(("ANTHROPIC_", "OPENAI_", "GOOGLE_", "GEMINI_"))}
             forwarded = sorted(inherited)
             settings = (meter or {}) if phase == "candidate" else {}
-            mounts, args = network_args(mode, args, stack, context, settings, capture, inherited)
+            network_kwargs = {"cache_key": cache_key} if cache_key is not None else {}
+            mounts, args = network_args(mode, args, stack, context, settings, capture, inherited, **network_kwargs)
+            if phase == "candidate" and mode == "relay" and web_search == "unverified-custom-command":
+                web_search = "disabled-by-host-relay"
             create = ["create", "--pull=never", "--name", name, "--network", "none", "--read-only",
                       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=1024", "--user", f"{uid}:{gid}",
                       "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
