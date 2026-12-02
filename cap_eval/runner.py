@@ -279,9 +279,10 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         usage = candidate_usage(context.attempt_dir, context.model, settings, partial=execution["status"] != "exited",
                                 trusted_file=bool(task.get("adapter")))
     if not capture and task.get("adapter"):
-        if usage.get("source") in ("codex", "claude-code", "codex_rollouts", "mindspeed_codex_native"):
+        source = str(usage.get("source", ""))
+        if source in ("codex", "claude-code", "codex_rollouts") or source.endswith("_codex_native"):
             usage["provenance"] = "native_cli"
-        elif str(usage.get("source", "")).endswith("_gateway"):
+        elif source.endswith("_gateway"):
             usage["provenance"] = "host_relay"
     isolation = {"engine": "local-process", "home": "per-phase", "filesystem": "host", "network": "host"}
     result = {"usage": usage, "execution": execution, "isolation": isolation}
@@ -306,8 +307,9 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     if sandbox and execution.get("isolation") and verifier_execution.get("isolation"):
         isolation = {"engine": "docker", "image": sandbox["image"], "network": sandbox["network"],
                      "verifier": "separate-container", "home": "per-phase"}
-        if policy := execution["isolation"].get("web_search"):
-            isolation["web_search"] = policy
+        for key in ("web_search", "host_mode", "remote_host_sha256", "devices", "mounts", "init_shell"):
+            if (value := execution["isolation"].get(key)) is not None:
+                isolation[key] = value
         isolation["forwarded_env"] = execution["isolation"].get("forwarded_env", [])
         candidate_host = execution["isolation"].get("docker_host")
         verifier_host = verifier_execution["isolation"].get("docker_host")

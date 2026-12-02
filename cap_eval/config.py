@@ -190,6 +190,118 @@ def checked_verifier_entry(argv: list[str] | None) -> list[str] | None:
     return argv
 
 
+def normalize_sandbox(sandbox, prefix: Path) -> dict:
+    from .remote_docker import parse_remote_host, validate_posix_path
+
+    allowed_keys = {
+        "image", "network", "host", "remote_root", "relay_port",
+        "devices", "device_groups", "mounts", "env", "init_shell",
+        "shm_size", "pids_limit", "tmpfs_exec",
+    }
+    if (not isinstance(sandbox, dict) or sandbox.keys() - allowed_keys
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(sandbox.get("image", "")))
+            or sandbox.get("network", "none") not in ("none", "codex", "relay")):
+        raise EvalError(f"{prefix} sandbox needs an immutable Docker image and a supported network mode")
+    normalized: dict = {"image": sandbox["image"], "network": sandbox.get("network", "none")}
+    host = sandbox.get("host", "local")
+    if host != "local":
+        if not isinstance(host, str) or not host.startswith("ssh://"):
+            raise EvalError(f"{prefix} sandbox.host must be 'local' or an ssh://[user@]host[:port] URL")
+        parse_remote_host(host, remote_root=sandbox.get("remote_root"), relay_port=sandbox.get("relay_port"))
+        normalized["host"] = host
+        if "remote_root" in sandbox:
+            normalized["remote_root"] = validate_posix_path(sandbox["remote_root"], f"{prefix} sandbox.remote_root")
+        if "relay_port" in sandbox:
+            normalized["relay_port"] = sandbox["relay_port"]
+    elif "remote_root" in sandbox or "relay_port" in sandbox:
+        raise EvalError(f"{prefix} sandbox remote_root/relay_port require an ssh:// sandbox.host")
+    if "devices" in sandbox:
+        devices = sandbox["devices"]
+        if not isinstance(devices, list) or not all(isinstance(item, str) for item in devices):
+            raise EvalError(f"{prefix} sandbox.devices must be a list of /dev/... paths")
+        cleaned = []
+        for item in devices:
+            path = validate_posix_path(item, f"{prefix} sandbox.devices")
+            if not path.startswith("/dev/"):
+                raise EvalError(f"{prefix} sandbox.devices entries must live under /dev/: {item}")
+            if path in cleaned:
+                raise EvalError(f"{prefix} sandbox.devices contains a duplicate device: {path}")
+            cleaned.append(path)
+        if cleaned:
+            normalized["devices"] = cleaned
+    if "device_groups" in sandbox:
+        mode = sandbox["device_groups"]
+        if mode not in ("none", "auto"):
+            raise EvalError(f"{prefix} sandbox.device_groups must be 'none' or 'auto'")
+        if mode == "auto":
+            normalized["device_groups"] = "auto"
+    if "mounts" in sandbox:
+        mounts = sandbox["mounts"]
+        if not isinstance(mounts, list):
+            raise EvalError(f"{prefix} sandbox.mounts must be a list of read-only bind mappings")
+        reserved_targets = (
+            PurePosixPath("/workspace"), PurePosixPath("/output"), PurePosixPath("/prompt"),
+            PurePosixPath("/artifact"), PurePosixPath("/opt/capeval"), PurePosixPath("/home/capeval"),
+            PurePosixPath("/run/capeval-model.sock"),
+        )
+        cleaned_mounts = []
+        seen_targets = set()
+        for item in mounts:
+            if not isinstance(item, dict) or item.keys() - {"source", "target", "readonly"}:
+                raise EvalError(f"{prefix} sandbox.mounts entries accept only source, target, readonly")
+            if item.get("readonly", True) is not True:
+                raise EvalError(f"{prefix} sandbox.mounts must be read-only")
+            source = validate_posix_path(item.get("source"), f"{prefix} sandbox.mounts.source")
+            target = validate_posix_path(item.get("target"), f"{prefix} sandbox.mounts.target")
+            target_path = PurePosixPath(target)
+            if target in seen_targets or any(
+                target_path == reserved or target_path.is_relative_to(reserved) or reserved.is_relative_to(target_path)
+                for reserved in reserved_targets
+            ):
+                raise EvalError(f"{prefix} sandbox.mounts target conflicts with a reserved path: {target}")
+            seen_targets.add(target)
+            cleaned_mounts.append({"source": source, "target": target, "readonly": True})
+        if cleaned_mounts:
+            normalized["mounts"] = cleaned_mounts
+    if "env" in sandbox:
+        env = sandbox["env"]
+        if not isinstance(env, dict):
+            raise EvalError(f"{prefix} sandbox.env must be a string mapping")
+        blocked_names = {
+            "HOME", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+            "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY",
+        }
+        cleaned_env = {}
+        for key, value in env.items():
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key) or not isinstance(value, str):
+                raise EvalError(f"{prefix} sandbox.env requires valid environment variable names and string values")
+            upper = key.upper()
+            if upper in blocked_names or upper.startswith(("CAP_EVAL_", "ANTHROPIC_", "OPENAI_", "GOOGLE_", "GEMINI_")):
+                raise EvalError(f"{prefix} sandbox.env cannot override reserved variable: {key}")
+            cleaned_env[key] = value
+        if cleaned_env:
+            normalized["env"] = cleaned_env
+    if "init_shell" in sandbox:
+        normalized["init_shell"] = nonempty(sandbox["init_shell"], f"{prefix} sandbox.init_shell")
+    if "shm_size" in sandbox:
+        size = sandbox["shm_size"]
+        if not isinstance(size, str) or not re.fullmatch(r"[1-9][0-9]*[bkmgBKMG]?", size):
+            raise EvalError(f"{prefix} sandbox.shm_size must be a valid Docker size such as '1g'")
+        normalized["shm_size"] = size
+    if "pids_limit" in sandbox:
+        limit = bounded_int(sandbox["pids_limit"], f"{prefix} sandbox.pids_limit", 64)
+        if limit > 65536:
+            raise EvalError(f"{prefix} sandbox.pids_limit must be at most 65536")
+        normalized["pids_limit"] = limit
+    if "tmpfs_exec" in sandbox:
+        if type(sandbox["tmpfs_exec"]) is not bool:
+            raise EvalError(f"{prefix} sandbox.tmpfs_exec must be a boolean")
+        if sandbox["tmpfs_exec"]:
+            normalized["tmpfs_exec"] = True
+    return normalized
+
+
 def load_tasks(config: dict, config_dir: Path, sources: dict) -> list[dict]:
     suite, base = task_documents(config, config_dir)
     shared_verifier = suite.get("verifier", config.get("verifier"))
@@ -217,11 +329,9 @@ def load_tasks(config: dict, config_dir: Path, sources: dict) -> list[dict]:
             task["metrics"] = metric_rules
         sandbox = entry.get("sandbox", suite.get("sandbox", config.get("sandbox")))
         if sandbox is not None:
-            if (backend != "command" or not isinstance(sandbox, dict) or sandbox.keys() - {"image", "network"}
-                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(sandbox.get("image", "")))
-                    or sandbox.get("network", "none") not in ("none", "codex", "relay")):
-                raise EvalError(f"{prefix} sandbox needs an immutable Docker image and a supported network mode")
-            task["sandbox"] = {"image": sandbox["image"], "network": sandbox.get("network", "none")}
+            if backend != "command":
+                raise EvalError(f"{prefix} sandbox requires backend: command")
+            task["sandbox"] = normalize_sandbox(sandbox, prefix)
             task["verifier"] = checked_verifier_entry(verifier)
         verifier_inputs = entry.get("verifier_inputs", suite.get("verifier_inputs", config.get("verifier_inputs")))
         if verifier_inputs is not None:

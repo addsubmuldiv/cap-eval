@@ -85,7 +85,8 @@ def validate_usage(value) -> dict:
             if not 0 <= cache["read_input_tokens"] <= cache["measured_input_tokens"] <= counts["input_tokens"]:
                 raise EvalError(f"Cache use for {model} exceeds the corresponding input count")
     validate_usage_details(value)
-    if value["source"] in ("codex", "codex_rollouts", "mindspeed_codex_native"):
+    source = str(value.get("source", ""))
+    if source in ("codex", "codex_rollouts") or source.endswith("_codex_native"):
         samples = value.get("observations", [])
         corrected = []
         for sample in samples:

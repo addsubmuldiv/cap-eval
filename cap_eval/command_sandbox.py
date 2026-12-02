@@ -1,4 +1,4 @@
-"""Run each command phase in a fresh, network-disabled Docker container."""
+"""Run each command phase in a fresh, network-disabled Docker container (local or over SSH)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from uuid import uuid4
 from . import sandbox_network
 from .harness import skill_installation
 from .metering import local_metering
+from .remote_docker import RemoteHost, parse_remote_host
 from .storage import EvalError, checked_mode, copy_pinned, read_json, write_json
 from .trials import validate_usage
 
@@ -43,9 +44,10 @@ UPSTREAM_ENV = {
 }
 
 
-def bind(source: Path, destination: str, *, writable: bool = False) -> list[str]:
+def bind(source: Path | str, destination: str, *, writable: bool = False) -> list[str]:
     # Docker uses CSV for --mount. Quoting the complete field preserves commas in paths.
-    fields = ["type=bind", "src=" + str(source.absolute()), "dst=" + destination]
+    src = source if isinstance(source, str) else str(source.absolute())
+    fields = ["type=bind", "src=" + src, "dst=" + destination]
     if not writable:
         fields.append("readonly")
     value = io.StringIO()
@@ -102,6 +104,12 @@ def command_args(argv, context, phase, locations, artifact):
     return args
 
 
+def apply_init_shell(args: list[str], init_shell: str | None) -> list[str]:
+    if not init_shell:
+        return args
+    return ["/bin/bash", "-c", f"{init_shell} && exec \"$@\"", "capeval-init", *args]
+
+
 def output_receipt(source: Path, destination: Path, *, self_report=False) -> None:
     try:
         mode = checked_mode(source)
@@ -140,13 +148,14 @@ def phase_env(context, phase, timeout, artifact):
     return env
 
 
-def network_args(mode, args, stack, context, meter, capture, inherited, *, cache_key=None):
+def network_args(mode, args, stack, context, meter, capture, inherited, *, cache_key=None,
+                 remote: RemoteHost | None = None, remote_dir: str | None = None):
     if mode == "none":
         if meter.get("metering"):
             raise EvalError("Model relay metering requires sandbox.network=relay")
         return [], args
-    if sys.platform != "linux":
-        raise EvalError("The model-only Docker network requires a local Linux Docker host")
+    if remote is None and sys.platform != "linux":
+        raise EvalError("The model-only Docker network requires a local Linux Docker host or an ssh:// sandbox.host")
     if mode == "relay":
         protocol = meter.get("metering", "anthropic-relay")
         if protocol not in RELAY_ENV:
@@ -170,6 +179,14 @@ def network_args(mode, args, stack, context, meter, capture, inherited, *, cache
             inherited["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
     else:
         raise EvalError(f"Unknown sandbox network: {mode}")
+    if remote is not None:
+        assert remote_dir is not None
+        remote_script = f"{remote_dir}/model_network.py"
+        remote_socket = f"{remote_dir}/model.sock"
+        remote.upload_path(Path(sandbox_network.__file__), remote_dir, arcname="model_network.py")
+        stack.enter_context(remote.remote_socket(remote_script, remote_socket, local_relay_port=port))
+        mounts = bind(remote_socket, sandbox_network.SOCKET) + bind(remote_script, sandbox_network.SCRIPT)
+        return mounts, ["python3", "-I", sandbox_network.SCRIPT, protocol, *args]
     endpoint = stack.enter_context(sandbox_network.model_socket(relay_port=port))
     mounts = bind(endpoint, sandbox_network.SOCKET) + bind(Path(sandbox_network.__file__), sandbox_network.SCRIPT)
     return mounts, ["python3", "-I", sandbox_network.SCRIPT, protocol, *args]
@@ -183,13 +200,15 @@ def checked_docker(args, *, timeout=30, **options):
     return proc.stdout.strip()
 
 
-def docker_host():
+def docker_host(remote: RemoteHost | None = None):
     # Project just the required daemon fields: docker info can also contain proxy URLs, labels and registry details.
     template = ('{"id":{{json .ID}},"architecture":{{json .Architecture}},"cpus":{{json .NCPU}},'
                 '"memory_bytes":{{json .MemTotal}},"kernel":{{json .KernelVersion}},'
                 '"os_type":{{json .OSType}},"server_version":{{json .ServerVersion}}}')
     try:
-        data = json.loads(checked_docker(["info", "--format", template], timeout=5))
+        raw = (remote.docker(["info", "--format", template], timeout=10) if remote is not None
+               else checked_docker(["info", "--format", template], timeout=5))
+        data = json.loads(raw)
     except (OSError, EvalError, ValueError, TypeError, subprocess.SubprocessError):
         return None
     if not isinstance(data, dict) or not all(
@@ -205,41 +224,63 @@ def docker_host():
     return receipt
 
 
-def create_container(create, name, image, env):
+def resolve_device_gids(devices: list[str], mode: str, remote: RemoteHost | None) -> list[int]:
+    if not devices or mode != "auto":
+        return []
+    if remote is not None:
+        return remote.device_gids(devices)
+    gids = []
+    for path in devices:
+        try:
+            gids.append(os.stat(path).st_gid)
+        except OSError as error:
+            raise EvalError(f"Sandbox device unavailable on host: {path}") from error
+    return list(dict.fromkeys(gids))
+
+
+def create_container(create, name, image, env, *, remote: RemoteHost | None = None):
+    def run_docker(args):
+        return remote.docker(args) if remote is not None else checked_docker(args, env=env)
+
     try:
-        checked_docker(create, env=env)
+        run_docker(create)
         return
     except EvalError as exc:
         if not re.search(r"(?:unknown flag|flag provided but not defined|unrecognized option):?\s+['\"]?--?pull\b",
                          str(exc), re.IGNORECASE):
             raise
     # Older clients have no --pull option. Check both ends of creation before running any code.
-    if checked_docker(["image", "inspect", "--format", "{{.Id}}", image], env=env) != image:
+    if run_docker(["image", "inspect", "--format", "{{.Id}}", image]) != image:
         raise EvalError("The immutable Docker image is unavailable locally")
     legacy = create.copy()
     legacy.remove("--pull=never")
-    checked_docker(legacy, env=env)
-    if checked_docker(["inspect", "--format", "{{.Image}}", name], env=env) != image:
+    run_docker(legacy)
+    if run_docker(["inspect", "--format", "{{.Image}}", name]) != image:
         raise EvalError("The created container does not use the requested immutable Docker image")
 
 
-def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, outcome, clocks):
+def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, outcome, clocks,
+                      *, remote: RemoteHost | None = None):
+    def run_docker(args):
+        return remote.docker(args) if remote is not None else checked_docker(args)
+
     created = False
     try:
-        create_container(create, name, image, env)
+        create_container(create, name, image, env, remote=remote)
         created = True
         clocks["attached"] = time.monotonic()
         try:
             attach = ["docker", "start", "--attach"]
             if stdin != subprocess.DEVNULL:
                 attach.append("--interactive")
-            subprocess.run([*attach, name], stdout=stdout, stderr=stderr, stdin=stdin, timeout=timeout, check=False)
+            command = remote.ssh_argv([*attach, name]) if remote is not None else [*attach, name]
+            subprocess.run(command, stdout=stdout, stderr=stderr, stdin=stdin, timeout=timeout, check=False)
         except subprocess.TimeoutExpired:
             outcome["status"] = "timeout"
             return
         finally:
             clocks["detached"] = time.monotonic()
-        state = checked_docker(["inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.Error}}", name])
+        state = run_docker(["inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.Error}}", name])
         status, _, details = state.partition(" ")
         code = details.partition(" ")[0]
         if status != "exited" or not code.isdecimal():
@@ -247,7 +288,7 @@ def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, 
         outcome["returncode"] = int(code)
     finally:
         try:
-            checked_docker(["rm", "-f", name])
+            run_docker(["rm", "-f", name])
         except EvalError as exc:
             if created or "no such container" not in str(exc).lower():
                 raise
@@ -264,8 +305,19 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
         if phase not in ("candidate", "verifier") or not isinstance(image, str) or not IMAGE.fullmatch(image):
             raise EvalError("Docker phases require a candidate or verifier and an immutable sha256 image ID")
         mode = sandbox.get("network", "none") if phase == "candidate" else "none"
+        host_spec = sandbox.get("host", "local")
+        remote = (parse_remote_host(host_spec, remote_root=sandbox.get("remote_root"),
+                                    relay_port=sandbox.get("relay_port"))
+                  if host_spec != "local" else None)
+        devices = list(sandbox.get("devices", ()))
+        device_groups = sandbox.get("device_groups", "none")
+        extra_mounts = list(sandbox.get("mounts", ()))
+        static_env = dict(sandbox.get("env", {}))
+        init_shell = sandbox.get("init_shell")
+        shm_size = sandbox.get("shm_size")
+        pids_limit = sandbox.get("pids_limit", 1024)
+        tmpfs_exec = bool(sandbox.get("tmpfs_exec", False))
         name = f"capeval-{phase}-{uuid4().hex}"
-        uid, gid = (os.getuid(), os.getgid()) if hasattr(os, "getuid") else (65534, 65534)
         with ExitStack() as stack:
             stage = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="capeval-output-")))
             entries = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="capeval-entry-")))
@@ -274,7 +326,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             if phase == "candidate":
                 args, web_search = sandbox_network.fixed_cli_argv(args)
             outcome["argv"] = args
-            env = phase_env(context, phase, timeout, artifact)
+            env = {**phase_env(context, phase, timeout, artifact), **static_env}
             # Only explicit non-credential values reach the candidate. Relay keys are replaced below.
             reserved = {key.upper() for key in env}
             inherited = {key: os.environ[key] for key in pass_env if phase == "candidate" and key in os.environ
@@ -282,44 +334,119 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                          and not key.upper().startswith(("ANTHROPIC_", "OPENAI_", "GOOGLE_", "GEMINI_"))}
             forwarded = sorted(inherited)
             settings = (meter or {}) if phase == "candidate" else {}
-            network_kwargs = {"cache_key": cache_key} if cache_key is not None else {}
-            mounts, args = network_args(mode, args, stack, context, settings, capture, inherited, **network_kwargs)
+            remote_dir = stack.enter_context(remote.phase_dir(name)) if remote is not None else None
+            if remote is not None:
+                uid, gid = remote.remote_ids()
+            else:
+                uid, gid = (os.getuid(), os.getgid()) if hasattr(os, "getuid") else (65534, 65534)
+            device_gids = resolve_device_gids(devices, device_groups, remote)
+            launch_args = apply_init_shell(args, init_shell)
+            network_kwargs = {}
+            if cache_key is not None:
+                network_kwargs["cache_key"] = cache_key
+            if remote is not None:
+                network_kwargs.update(remote=remote, remote_dir=remote_dir)
+            mounts, launch_args = network_args(mode, launch_args, stack, context, settings, capture, inherited,
+                                               **network_kwargs)
             if phase == "candidate" and mode == "relay" and web_search == "unverified-custom-command":
                 web_search = "disabled-by-host-relay"
+            tmp_spec = "/tmp:rw,exec,nosuid,nodev,mode=1777" if tmpfs_exec else "/tmp:rw,nosuid,nodev,mode=1777"
             create = ["create", "--pull=never", "--name", name, "--network", "none", "--read-only",
-                      "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=1024", "--user", f"{uid}:{gid}",
-                      "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
+                      "--cap-drop=ALL", "--security-opt=no-new-privileges", f"--pids-limit={pids_limit}",
+                      "--user", f"{uid}:{gid}", "--tmpfs", tmp_spec,
                       "--tmpfs", f"{HOME}:rw,nosuid,nodev,mode=0700,uid={uid},gid={gid}",
                       "--workdir", WORK if phase == "candidate" else "/tmp"]
-            create += bind(context.workspace, WORK, writable=phase == "candidate") + bind(stage, OUTPUT, writable=True)
-            create += mounts
-            for source, target in files.values():
-                create += bind(source, target)
+            if shm_size:
+                create += ["--shm-size", shm_size]
+            for device in devices:
+                create += ["--device", device]
+            for extra_gid in device_gids:
+                if extra_gid != gid:
+                    create += ["--group-add", str(extra_gid)]
+            for item in extra_mounts:
+                create += bind(item["source"], item["target"], writable=False)
             stdin = subprocess.DEVNULL
             install = None
-            if phase == "candidate":
-                create += bind(context.prompt, env["CAP_EVAL_PROMPT_FILE"])
-                if web_search != "unverified-custom-command":
-                    create.append("--interactive")
-                    stdin = stack.enter_context(context.prompt.open("rb"))
-                if artifact is not None:
-                    create += bind(artifact, "/artifact")
-                    install = skill_installation(getattr(context, "candidate", None), artifact, PurePosixPath(HOME))
-                    if install is not None:
-                        create += bind(artifact, install.as_posix())
+            if remote is not None:
+                assert remote_dir is not None
+                remote_work = f"{remote_dir}/workspace"
+                remote_output = f"{remote_dir}/output"
+                remote.upload_path(context.workspace, remote_work)
+                remote.run(["mkdir", "-p", "-m", "700", remote_output], timeout=20)
+                create += bind(remote_work, WORK, writable=phase == "candidate") + bind(remote_output, OUTPUT, writable=True)
+                create += mounts
+                for index, (source, target) in enumerate(files.values()):
+                    remote_file_dir = f"{remote_dir}/entries/{index}"
+                    remote.upload_path(source, remote_file_dir)
+                    create += bind(f"{remote_file_dir}/{source.name}", target)
+                if phase == "candidate":
+                    remote_prompt_dir = f"{remote_dir}/prompt"
+                    remote.upload_path(context.prompt, remote_prompt_dir)
+                    create += bind(f"{remote_prompt_dir}/{context.prompt.name}", env["CAP_EVAL_PROMPT_FILE"])
+                    if web_search != "unverified-custom-command":
+                        create.append("--interactive")
+                        stdin = stack.enter_context(context.prompt.open("rb"))
+                    if artifact is not None:
+                        remote_artifact = f"{remote_dir}/artifact"
+                        remote.upload_path(artifact, remote_artifact)
+                        create += bind(remote_artifact, "/artifact")
+                        install = skill_installation(getattr(context, "candidate", None), artifact, PurePosixPath(HOME))
+                        if install is not None:
+                            create += bind(remote_artifact, install.as_posix())
+            else:
+                create += bind(context.workspace, WORK, writable=phase == "candidate") + bind(stage, OUTPUT, writable=True)
+                create += mounts
+                for source, target in files.values():
+                    create += bind(source, target)
+                if phase == "candidate":
+                    create += bind(context.prompt, env["CAP_EVAL_PROMPT_FILE"])
+                    if web_search != "unverified-custom-command":
+                        create.append("--interactive")
+                        stdin = stack.enter_context(context.prompt.open("rb"))
+                    if artifact is not None:
+                        create += bind(artifact, "/artifact")
+                        install = skill_installation(getattr(context, "candidate", None), artifact, PurePosixPath(HOME))
+                        if install is not None:
+                            create += bind(artifact, install.as_posix())
             for key, value in env.items():
                 create += ["--env", f"{key}={value}"]
-            for key in inherited:
-                create += ["--env", key]  # Values, including trial tokens, stay out of CLI argv and logs.
-            create += ["--entrypoint", args[0], image, *args[1:]]
+            remote_env_file = None
+            if inherited:
+                if remote is not None:
+                    assert remote_dir is not None
+                    remote_env_file = f"{remote_dir}/phase.env"
+                    payload = "".join(f"{key}={value}\n" for key, value in inherited.items())
+                    remote.write_text(remote_env_file, payload, mode="600")
+                    create += ["--env-file", remote_env_file]
+                else:
+                    for key in inherited:
+                        create += ["--env", key]  # Values, including trial tokens, stay out of CLI argv and logs.
+            create += ["--entrypoint", launch_args[0], image, *launch_args[1:]]
             stdout = stack.enter_context((directory / f"{phase}.stdout.log").open("xb"))
             stderr = stack.enter_context((directory / f"{phase}.stderr.log").open("xb"))
             execute_container(create, name, image, {**os.environ, **inherited}, timeout, stdin, stdout, stderr,
-                              outcome, clocks)
+                              outcome, clocks, remote=remote)
+            if remote is not None:
+                assert remote_dir is not None
+                if phase == "candidate":
+                    remote.download_dir(f"{remote_dir}/workspace", context.workspace)
+                    remote.download_file(f"{remote_dir}/output/usage.json", stage / "usage.json", max_bytes=MAX_RECEIPT)
+                elif outcome["status"] == "exited":
+                    remote.download_file(f"{remote_dir}/output/verdict.json", stage / "verdict.json", max_bytes=MAX_RECEIPT)
+                    remote.download_file(f"{remote_dir}/output/usage.json", stage / "usage.json", max_bytes=MAX_RECEIPT)
             outcome["isolation"] = {"engine": "docker", "image": image, "network": mode,
                                     "workspace": "read-write" if phase == "candidate" else "read-only",
                                     "home": "per-phase", "filesystem": "explicit-mounts"}
-            if host := docker_host():
+            if remote is not None:
+                outcome["isolation"]["host_mode"] = "ssh"
+                outcome["isolation"]["remote_host_sha256"] = remote.host_digest
+            if devices:
+                outcome["isolation"]["devices"] = devices
+            if extra_mounts:
+                outcome["isolation"]["mounts"] = [item["target"] for item in extra_mounts]
+            if init_shell:
+                outcome["isolation"]["init_shell"] = hashlib.sha256(init_shell.encode("utf-8")).hexdigest()
+            if host := docker_host(remote):
                 outcome["isolation"]["docker_host"] = host
             if phase == "candidate":
                 outcome["isolation"]["web_search"] = web_search

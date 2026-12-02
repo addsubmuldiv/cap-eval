@@ -364,3 +364,211 @@ def test_relay_sandbox_marks_custom_workflow_web_search_disabled_by_host_relay(c
     assert result["status"] == "exited"
     assert result["isolation"]["web_search"] == "disabled-by-host-relay"
     assert seen == {"mode": "relay", "kwargs": {"cache_key": "capeval-abc"}}
+
+
+def test_sandbox_config_validates_devices_mounts_env_init_shell_and_ssh_host(tmp_path):
+    from cap_eval.config import load_plan
+
+    (tmp_path / "seed").mkdir()
+    (tmp_path / "prompt.md").write_text("task", encoding="utf-8")
+    (tmp_path / "verify.py").write_text("pass\n", encoding="utf-8")
+
+    def plan_with(sandbox_cfg):
+        cfg = tmp_path / "eval.yaml"
+        cfg.write_text(json.dumps({
+            "schema_version": 1, "model": "m", "timeout_seconds": 30,
+            "sandbox": sandbox_cfg,
+            "candidates": [{"id": "c", "artifact_ref": "v1", "entry": ["echo", "ok"]}],
+            "tasks": [{"id": "t", "prompt": "prompt.md", "workspace": "seed",
+                       "verifier": ["{python}", "{root}/verify.py"]}],
+        }), encoding="utf-8")
+        return load_plan(cfg)
+
+    rich = {
+        "image": IMAGE, "network": "relay", "host": "ssh://alice@gpu-node-01:2222",
+        "remote_root": "/var/tmp/cap-eval", "relay_port": 18080,
+        "devices": ["/dev/davinci0", "/dev/davinci_manager"], "device_groups": "auto",
+        "mounts": [{"source": "/usr/local/Ascend", "target": "/usr/local/Ascend", "readonly": True}],
+        "env": {"ASCEND_RT_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"},
+        "init_shell": ". /usr/local/Ascend/ascend-toolkit/set_env.sh",
+        "shm_size": "8g", "pids_limit": 4096, "tmpfs_exec": True,
+    }
+    loaded = plan_with(rich).manifest["tasks"][0]["sandbox"]
+    assert loaded == rich
+
+    # Minimal local sandbox stays bit-for-bit compact.
+    minimal = plan_with({"image": IMAGE}).manifest["tasks"][0]["sandbox"]
+    assert minimal == {"image": IMAGE, "network": "none"}
+
+    bad_cases = [
+        {"image": IMAGE, "host": "http://bad-host"},
+        {"image": IMAGE, "host": "ssh://-badhost"},
+        {"image": IMAGE, "host": "ssh://alice:secret@host"},
+        {"image": IMAGE, "remote_root": "/tmp/x"},
+        {"image": IMAGE, "relay_port": 18080},
+        {"image": IMAGE, "devices": ["/etc/passwd"]},
+        {"image": IMAGE, "devices": ["/dev/nvidia0", "/dev/nvidia0"]},
+        {"image": IMAGE, "device_groups": "invalid"},
+        {"image": IMAGE, "mounts": [{"source": "/opt/data", "target": "/opt/data", "readonly": False}]},
+        {"image": IMAGE, "mounts": [{"source": "/opt/data", "target": "/workspace/data"}]},
+        {"image": IMAGE, "env": {"CAP_EVAL_MODEL": "spoof"}},
+        {"image": IMAGE, "env": {"ANTHROPIC_API_KEY": "spoof"}},
+        {"image": IMAGE, "shm_size": "bad-size"},
+        {"image": IMAGE, "pids_limit": 8},
+    ]
+    for bad in bad_cases:
+        with pytest.raises(EvalError):
+            plan_with(bad)
+
+
+def test_local_sandbox_passes_devices_groups_mounts_env_shm_and_init_shell(context, monkeypatch):
+    creates = []
+
+    def docker(args, **options):
+        if args[0] == "create":
+            creates.append(args)
+        if args[0] == "inspect":
+            return "exited 0"
+        return ""
+
+    monkeypatch.setattr(sandbox, "checked_docker", docker)
+    monkeypatch.setattr(sandbox.subprocess, "run", lambda args, **opts: subprocess.CompletedProcess(args, 0))
+    monkeypatch.setattr(sandbox, "resolve_device_gids", lambda devs, mode, remote: [2000, 2001])
+    spec = {
+        "image": IMAGE, "network": "none",
+        "devices": ["/dev/nvidia0", "/dev/nvidiactl"], "device_groups": "auto",
+        "mounts": [{"source": "/opt/runtime", "target": "/opt/runtime", "readonly": True}],
+        "env": {"CUDA_VISIBLE_DEVICES": "0"},
+        "init_shell": "export READY=1", "shm_size": "4g", "pids_limit": 2048, "tmpfs_exec": True,
+    }
+    result = sandbox.run_docker_phase(
+        ["{python}", "{root}/candidate.py"],
+        [{"path": "candidate.py", "sha256": file_digest(context.config_dir / "candidate.py")}],
+        context, "candidate", 5, sandbox=spec,
+    )
+    assert result["status"] == "exited" and result["returncode"] == 0
+    cmd = creates[0]
+    assert "--shm-size" in cmd and cmd[cmd.index("--shm-size") + 1] == "4g"
+    assert "--pids-limit=2048" in cmd
+    assert "/tmp:rw,exec,nosuid,nodev,mode=1777" in cmd
+    assert [cmd[i + 1] for i, v in enumerate(cmd) if v == "--device"] == ["/dev/nvidia0", "/dev/nvidiactl"]
+    assert [cmd[i + 1] for i, v in enumerate(cmd) if v == "--group-add"] == ["2000", "2001"]
+    assert mounts(cmd)["/opt/runtime"] == (Path("/opt/runtime"), True)
+    assert "CUDA_VISIBLE_DEVICES=0" in cmd
+    ep = cmd.index("--entrypoint")
+    assert cmd[ep + 1:ep + 6] == ["/bin/bash", IMAGE, "-c", 'export READY=1 && exec "$@"', "capeval-init"]
+    assert result["isolation"]["devices"] == ["/dev/nvidia0", "/dev/nvidiactl"]
+    assert result["isolation"]["mounts"] == ["/opt/runtime"]
+    assert len(result["isolation"]["init_shell"]) == 64
+
+
+def test_remote_ssh_sandbox_uploads_runs_with_reverse_relay_and_downloads_outputs(context, monkeypatch):
+    from cap_eval import remote_docker
+
+    creates = []
+    env_files = {}
+    uploads = []
+    sockets = []
+
+    class FakeRemote(remote_docker.RemoteHost):
+        def run(self, remote_argv, *, timeout=30, input_bytes=None, check=True):
+            return subprocess.CompletedProcess(remote_argv, 0, b"", b"")
+
+        def docker(self, args, *, timeout=30):
+            if args[0] == "create":
+                creates.append(args)
+            elif args[0] == "inspect":
+                return "exited 0"
+            elif args[0] == "info":
+                return json.dumps({
+                    "id": "remote-daemon-1", "architecture": "aarch64", "cpus": 64,
+                    "memory_bytes": 1024**3, "kernel": "5.10.0", "os_type": "linux", "server_version": "24.0",
+                })
+            return ""
+
+        def remote_ids(self):
+            return 1001, 1001
+
+        def device_gids(self, devices):
+            return [1001, 1002]
+
+        def upload_path(self, local_path, remote_dir, *, arcname=None):
+            uploads.append((Path(local_path).name, remote_dir, arcname))
+
+        def write_text(self, remote_path, content, *, mode="600"):
+            env_files[remote_path] = (content, mode)
+
+        def download_dir(self, remote_dir, local_dir):
+            (local_dir / "result.txt").write_text("from-remote", encoding="utf-8")
+
+        def download_file(self, remote_path, local_path, *, max_bytes):
+            if remote_path.endswith("verdict.json"):
+                local_path.write_text('{"verdict":"pass","reason":"remote ok"}', encoding="utf-8")
+                return True
+            return False
+
+        @contextmanager
+        def remote_socket(self, remote_script, remote_socket, *, local_relay_port):
+            sockets.append((remote_script, remote_socket, local_relay_port))
+            yield remote_socket
+
+    @contextmanager
+    def fake_metering(env, directory, destination, **opts):
+        assert opts["protocol"] == "anthropic-relay" and opts["block_web_search"] is True
+        yield {"ANTHROPIC_BASE_URL": "http://127.0.0.1:43210", "ANTHROPIC_AUTH_TOKEN": "ephemeral-secret"}
+
+    monkeypatch.setattr(sandbox, "parse_remote_host", lambda spec, **kw: FakeRemote("alice@gpu-01", 2222, "/tmp/cap", 18080))
+    monkeypatch.setattr(sandbox, "local_metering", fake_metering)
+    monkeypatch.setattr(sandbox.subprocess, "run", lambda args, **opts: subprocess.CompletedProcess(args, 0))
+    spec = {
+        "image": IMAGE, "network": "relay", "host": "ssh://alice@gpu-01:2222",
+        "devices": ["/dev/davinci0"], "device_groups": "auto", "shm_size": "2g",
+        "init_shell": ". /usr/local/Ascend/set_env.sh",
+    }
+    cand = sandbox.run_docker_phase(
+        ["{python}", "{root}/candidate.py"],
+        [{"path": "candidate.py", "sha256": file_digest(context.config_dir / "candidate.py")}],
+        context, "candidate", 10, sandbox=spec, meter={"metering": "anthropic-relay"},
+    )
+    assert cand["status"] == "exited" and cand["returncode"] == 0
+    assert (context.workspace / "result.txt").read_text(encoding="utf-8") == "from-remote"
+    assert len(sockets) == 1 and sockets[0][2] == 43210
+    assert "ephemeral-secret" not in " ".join(creates[0])
+    assert any("ANTHROPIC_AUTH_TOKEN=ephemeral-secret" in text and mode == "600" for text, mode in env_files.values())
+    assert "--env-file" in creates[0]
+    assert [creates[0][i + 1] for i, v in enumerate(creates[0]) if v == "--group-add"] == ["1002"]
+    assert cand["isolation"]["host_mode"] == "ssh"
+    assert "gpu-01" not in json.dumps(cand["isolation"]) and "alice" not in json.dumps(cand["isolation"])
+    assert cand["isolation"]["docker_host"]["architecture"] == "aarch64"
+    assert cand["isolation"]["web_search"] == "disabled-by-host-relay"
+
+    ver = sandbox.run_docker_phase(
+        ["{python}", "{root}/grade.py"],
+        [{"path": "grade.py", "sha256": file_digest(context.config_dir / "grade.py")}],
+        context, "verifier", 10, sandbox=spec,
+    )
+    assert ver["status"] == "exited" and ver["returncode"] == 0
+    assert json.loads((context.attempt_dir / "verdict.json").read_text(encoding="utf-8"))["verdict"] == "pass"
+
+
+def test_remote_download_dir_rejects_tar_path_traversal(tmp_path):
+    import io as _io
+    import tarfile
+    from cap_eval.remote_docker import RemoteHost
+
+    buf = _io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as archive:
+        info = tarfile.TarInfo("../escape.txt")
+        data = b"malicious"
+        info.size = len(data)
+        archive.addfile(info, _io.BytesIO(data))
+
+    class MaliciousRemote(RemoteHost):
+        def run(self, remote_argv, *, timeout=30, input_bytes=None, check=True):
+            return subprocess.CompletedProcess(remote_argv, 0, buf.getvalue(), b"")
+
+    dest = tmp_path / "workspace"
+    dest.mkdir()
+    with pytest.raises(EvalError, match="Unsafe path"):
+        MaliciousRemote("host").download_dir("/tmp/remote", dest)
+    assert not (tmp_path / "escape.txt").exists()

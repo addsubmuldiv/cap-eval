@@ -88,8 +88,10 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
             if receipt.get("forwarded_env"):
                 gaps.add("forwarded_env_unverified")
         usage = row["usage"]
+        source = str(usage.get("source", ""))
         if (usage.get("provenance") in ("native_cli", "command_reported")
-                or usage.get("source") in ("codex", "codex_rollouts", "mindspeed_codex_native", "claude-code", "self_reported")):
+                or source in ("codex", "codex_rollouts", "claude-code", "self_reported")
+                or source.endswith("_codex_native")):
             meter_gaps.add("client_metering")
         observed, fallback = usage_models(usage)
         models.update(observed)

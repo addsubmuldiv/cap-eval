@@ -173,8 +173,42 @@ def launch(mode, argv):
         return subprocess.run(argv, env=env, check=False).returncode
 
 
+def serve_bridge(socket_path, relay_port=None):
+    """Serve a Unix socket on a host bridging to a local loopback relay port or codex allowlist."""
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            try:
+                self.request.settimeout(20)
+                remote = (socket.create_connection(("127.0.0.1", relay_port), timeout=15) if relay_port else
+                          codex_connection(self.request, os.environ.get("CAP_EVAL_HTTPS_PROXY")))
+                if remote is not None:
+                    with remote:
+                        remote.settimeout(None)
+                        self.request.settimeout(None)
+                        transfer(self.request, remote)
+            except OSError:
+                return
+
+    class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+    path = Path(socket_path)
+    path.unlink(missing_ok=True)
+    with Server(str(path), Handler) as server:
+        os.chmod(path, 0o600)
+        print("READY", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "fixed-cli":
         command, _ = fixed_cli_argv(sys.argv[2:])
         os.execvp(command[0], command)
+    if sys.argv[1] == "bridge":
+        target = None if sys.argv[3] == "codex" else int(sys.argv[3])
+        serve_bridge(sys.argv[2], relay_port=target)
+        sys.exit(0)
     sys.exit(launch(sys.argv[1], sys.argv[2:]))
