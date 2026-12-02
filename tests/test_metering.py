@@ -51,6 +51,7 @@ def test_ledger_keeps_failed_and_identical_http_calls_without_upstream_request_i
     failed = ledger.begin()
     ledger.finish(failed, 503, AnthropicUsage())
     snapshot = ledger.snapshot()
+    assert snapshot["provenance"] == "host_relay"
     assert {key: snapshot[key] for key in ("coverage", "source", "by_model", "requests", "complete_requests")} == {
         "coverage": "partial",
         "source": "anthropic_gateway",

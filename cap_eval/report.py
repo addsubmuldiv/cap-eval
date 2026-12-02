@@ -225,7 +225,6 @@ def attempt_conditions(record):
         "source": (record.get("judgment") or record)["source"],
         "isolation": record.get("isolation") or verification.get("isolation"),
         "evidence_trust": verification.get("evidence_trust"),
-        "launch_evidence_source": verification.get("launch_evidence_source"),
         "metrics": verification.get("metrics") if isinstance(verification.get("metrics"), dict) else {},
         "jobs": record.get("jobs"), "usage": record["usage"], "timing": trial_timing(record),
     }

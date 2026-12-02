@@ -246,13 +246,15 @@ def estimate(book: dict, usages: list[dict], expected: int) -> dict:
         samples = usage.get("observations", [])
         requests = usage.get("requests")
         source, provenance = usage.get("source"), usage.get("provenance")
-        controller_zero = (isinstance(source, str) and source.endswith(":no_model_call")
-                           and isinstance(provenance, str) and provenance.endswith("_controller"))
+        # Older controllers encoded provenance in their source labels.
+        legacy_controller = (isinstance(source, str) and source.endswith(":no_model_call")
+                             and provenance == f"{source.removesuffix(':no_model_call')}_controller")
+        controller = provenance == "host_controller" or legacy_controller
+        relay = provenance == "host_relay" or (provenance is None and str(source).endswith("_gateway"))
         free = not usage["by_model"] and not usage.get("reported_amounts") and (
             (source == "benchflow:no_model_call" and provenance != "command_reported")
-            or (controller_zero and type(requests) is int and requests == 0)
-            or (type(requests) is int and 0 < requests == usage.get("non_billable_requests")
-                and str(source).endswith("_gateway") and provenance != "command_reported"))
+            or (controller and type(requests) is int and requests == 0)
+            or (relay and type(requests) is int and 0 < requests == usage.get("non_billable_requests")))
         if usage["coverage"] == "complete" and (samples or free):
             covered += 1
         else:

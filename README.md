@@ -4,6 +4,8 @@ CapEval 比较同一批任务上不同 Agent、Skill 和 Workflow 的完成情�
 
 ## 运行与报告
 
+通用命令评测只需要任务输入、候选入口和验收命令。仓库里的 A2、FSDP 题库及其宿主适配器仅在运行对应配置时使用。
+
 ```text
 python -m pip install -e .
 cap-eval run <eval.yaml> -o <run-dir>
@@ -20,7 +22,9 @@ cap-eval report <run-dir>
 
 命令候选在该次试验的工作目录运行。任务提示在 `CAP_EVAL_PROMPT_FILE`，用量写到 `CAP_EVAL_USAGE_FILE`。独立验收命令向 `CAP_EVAL_VERDICT_FILE` 写入 `{"verdict":"pass"}` 或 `{"verdict":"fail"}`。环境异常可返回 `infra_error`。用量按模型提供 `input_tokens` 和 `output_tokens`，并用 `coverage` 标注 `complete`、`partial` 或 `unknown`。
 
-A2 计量代理把网关返回的输入明细保存在逐请求账本的 `input_usage` 中。报告只将输入总量和缓存读取量都已知的请求计入命中率，用这些请求的缓存读取 token 总数除以输入 token 总数，并列出分母。缓存写入量单独统计，网关未返回的字段保留为未知。
+宿主中继把网关返回的输入明细保存在逐请求账本的 `input_usage` 中。报告只将输入总量和缓存读取量都已知的请求计入命中率，用这些请求的缓存读取 token 总数除以输入 token 总数，并列出分母。缓存写入量单独统计，网关未返回的字段保留为未知。
+
+宿主适配器用 `usage.provenance` 声明计量来源。中继账本使用 `host_relay`，从 CLI 日志读取的用量使用 `native_cli`，控制器确认未调用模型时使用 `host_controller` 并记录 `requests: 0`。验收器用 `evidence_trust` 标注证据为 `independent`、`mixed` 或 `cooperative`。题库可以在原始回执里保留自己的诊断字段。
 
 ### 实验环境怎样准备
 

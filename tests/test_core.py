@@ -76,15 +76,17 @@ def record_dir(output, candidate, attempt=1):
     return output / "trials" / "file" / candidate / "1" / f"attempt-{attempt:04}"
 
 
-@pytest.mark.parametrize("adapter,meter,source", [
-    ("a2", "anthropic-relay", "anthropic_gateway"), ("fsdp-onboarding", "openai-relay", "codex_rollouts"),
+@pytest.mark.parametrize("source,provenance", [
+    ("custom_gateway", "native_cli"), ("custom-meter", "host_relay"), ("unverified_gateway", None),
 ])
-def test_adapter_usage_survives_post_dispatch_failure(tmp_path, monkeypatch, adapter, meter, source):
+def test_adapter_usage_survives_post_dispatch_failure(tmp_path, monkeypatch, source, provenance):
     from types import SimpleNamespace
     from cap_eval import adapter_contract, runner
 
     receipt = {"coverage": "complete", "source": source, "requests": 1,
                "by_model": {"model": {"input_tokens": 100, "output_tokens": 8}}}
+    if provenance is not None:
+        receipt["provenance"] = provenance
     script = tmp_path / "controller.py"
     write(script, "import os, pathlib, sys\npathlib.Path(os.environ['CAP_EVAL_USAGE_FILE']).write_text("
           + repr(json.dumps(receipt)) + ")\nsys.exit(70)\n")
@@ -92,10 +94,11 @@ def test_adapter_usage_survives_post_dispatch_failure(tmp_path, monkeypatch, ada
     monkeypatch.setattr(runner, "local_metering", lambda *a, **k: pytest.fail("controller owns the model channel"))
     context = runner.ExecutionContext(tmp_path, tmp_path, tmp_path, tmp_path / "prompt", "model",
                                       SimpleNamespace(task_id="task", candidate_id="test", repeat=1))
-    candidate = {"entry": ["{python}", str(script)], "entry_files": [], "usage": {"metering": meter}}
-    record = runner.command_trial({"timeout_seconds": 5}, {"adapter": adapter}, candidate, context)
+    candidate = {"entry": ["{python}", str(script)], "entry_files": [], "usage": {"metering": "openai-relay"}}
+    record = runner.command_trial({"timeout_seconds": 5}, {"adapter": "custom"}, candidate, context)
     assert record["verdict"] == "infra_error" and record["usage"]["by_model"] == receipt["by_model"]
     assert record["usage"]["source"] == source and record["usage"]["requests"] == 1
+    assert record["usage"].get("provenance") == provenance
     assert read(tmp_path / "usage.json") == receipt
 
 

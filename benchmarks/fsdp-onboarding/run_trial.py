@@ -151,11 +151,12 @@ def workflow_usage(work, attempt, model, code, metadata):
                 and all(any(path.stem.endswith(f"-{session}") for path in rollouts) for session in set(sessions))
                 and len(measurements) == len(rollouts) + len(reviewers)
                 and all(item["coverage"] == "complete" for item in measurements))
-    return usage_result(
+    usage = usage_result(
         "mindspeed_codex_native",
         [sample for item in measurements for sample in item["observations"]],
         complete=complete, reason="Some developer or reviewer usage was not recorded",
     )
+    return {**usage, "provenance": "native_cli", "native_format": "codex"}
 
 
 def save_usage(work, attempt, model, code):
@@ -319,7 +320,7 @@ def candidate_attempt(kind, private_task_path, private_task, attempt, source, ad
         runtime["host_dependencies"] = runtime_preflight(private_task, repo, attempt, "candidate")
     except (OSError, ValueError, subprocess.SubprocessError):
         usage = {"source": "fsdp:no_model_call", "coverage": "complete", "by_model": {}, "requests": 0,
-                 "provenance": "fsdp_controller"}
+                 "provenance": "host_controller"}
         json_write(attempt / "fsdp-no-model-call.json", usage)
         json_write(attempt / "usage.json", usage)
         raise
@@ -368,9 +369,9 @@ def candidate_attempt(kind, private_task_path, private_task, attempt, source, ad
         if logs:
             measurements = [read_native_usage(p, {"format": "codex", "model": model,
                                                    "billing": "subscription"}) for p in logs]
-            json_write(attempt / "usage.json", usage_result("codex_rollouts",
-                       [row for item in measurements for row in item["observations"]],
-                       complete=result == 0 and all(item["coverage"] == "complete" for item in measurements)))
+            usage = usage_result("codex_rollouts", [row for item in measurements for row in item["observations"]],
+                                 complete=result == 0 and all(item["coverage"] == "complete" for item in measurements))
+            json_write(attempt / "usage.json", {**usage, "provenance": "native_cli", "native_format": "codex"})
     collect_patch(work, attempt, attempt / "submission.patch", sandbox_bin / "git", extra_env)
     return result
 

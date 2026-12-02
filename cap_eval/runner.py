@@ -278,12 +278,6 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     else:
         usage = candidate_usage(context.attempt_dir, context.model, settings, partial=execution["status"] != "exited",
                                 trusted_file=bool(task.get("adapter")))
-    if not capture and task.get("adapter"):
-        source = str(usage.get("source", ""))
-        if source in ("codex", "claude-code", "codex_rollouts") or source.endswith("_codex_native"):
-            usage["provenance"] = "native_cli"
-        elif source.endswith("_gateway"):
-            usage["provenance"] = "host_relay"
     isolation = {"engine": "local-process", "home": "per-phase", "filesystem": "host", "network": "host"}
     result = {"usage": usage, "execution": execution, "isolation": isolation}
     installation = execution.get("skill_installation")

@@ -843,6 +843,7 @@ def test_workflow_usage_includes_review_rounds(verifier, tmp_path, missing_revie
     runner.save_usage(workspace, tmp_path, "gpt-6-luna", 0)
     usage = verifier.json_read(tmp_path / "usage.json")
     assert usage["source"] == "mindspeed_codex_native"
+    assert usage["provenance"] == "native_cli" and usage["native_format"] == "codex"
     assert usage["coverage"] == ("partial" if missing_review_receipt else "complete")
     assert usage["by_model"]["gpt-6-luna"] == (
         {"input_tokens": 10, "output_tokens": 2, "cache": {"measured_input_tokens": 10, "read_input_tokens": 6}}

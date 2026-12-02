@@ -14,6 +14,18 @@ def write_events(path, *events):
     path.write_text("".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events), encoding="utf-8")
 
 
+def test_controller_zero_usage_depends_on_receipt_not_source_name():
+    from cap_eval.pricing import estimate
+
+    book = {"providers": {"provider": {"currency": "USD"}}}
+    usage = {"coverage": "complete", "source": "custom-preflight", "by_model": {}, "requests": 0}
+    assert estimate(book, [{**usage, "provenance": "host_controller"}], 1)["total"] == {"USD": "0"}
+    assert estimate(book, [{**usage, "provenance": "command_reported"}], 1)["total"] is None
+    assert estimate(book, [{**usage, "provenance": "host_controller", "requests": 1}], 1)["total"] is None
+    legacy = {**usage, "source": "legacy:no_model_call", "provenance": "legacy_controller"}
+    assert estimate(book, [legacy], 1)["total"] == {"USD": "0"}
+
+
 def test_freeze_litellm_catalog_prices_request_boundaries_without_charging_a_gateway(tmp_path):
     from cap_eval.pricing import load_prices, summarize_pricing
     from cap_eval.usage import observation, usage_result

@@ -86,7 +86,9 @@ def validate_usage(value) -> dict:
                 raise EvalError(f"Cache use for {model} exceeds the corresponding input count")
     validate_usage_details(value)
     source = str(value.get("source", ""))
-    if source in ("codex", "codex_rollouts") or source.endswith("_codex_native"):
+    native_format = value.get("native_format")
+    legacy_codex = native_format is None and (source in ("codex", "codex_rollouts") or source.endswith("_codex_native"))
+    if native_format == "codex" or legacy_codex:
         samples = value.get("observations", [])
         corrected = []
         for sample in samples:
@@ -123,7 +125,7 @@ def candidate_usage(directory: Path, model: str, settings: dict, *, partial: boo
         if not trusted_file and (native.get("observations") or native.get("reported_amounts")):
             return {**native, "provenance": "native_cli"}
         if usage["coverage"] == "unknown" and (native["coverage"] != "unknown" or not usage.get("requests")):
-            return native
+            return {**native, "provenance": "native_cli"}
         if native.get("reported_amounts") and not usage.get("reported_amounts"):
             usage = {**usage, "reported_amounts": native["reported_amounts"]}
     usage = route_usage(usage, settings)

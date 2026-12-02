@@ -263,6 +263,36 @@ def test_wheel_ships_domain_agnostic_core_and_runs_external_adapters(tmp_path):
     with zipfile.ZipFile(wheel_path) as archive:
         members = archive.namelist()
     assert not any("fsdp" in member.lower() or "a2" in member.lower() for member in members)
+    standalone = tmp_path / "standalone"
+    (standalone / "input").mkdir(parents=True)
+    (standalone / "prompt.md").write_text("Produce result.txt.", encoding="utf-8")
+    (standalone / "workflow.py").write_text(
+        "from pathlib import Path\nPath('result.txt').write_text('done', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (standalone / "verify.py").write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        "result = Path('result.txt').read_text(encoding='utf-8')\n"
+        "Path(os.environ['CAP_EVAL_VERDICT_FILE']).write_text(json.dumps({"
+        "'verdict': 'pass' if result == 'done' else 'fail'}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    config = write(standalone / "eval.yaml", {
+        "schema_version": 1, "model": "local", "timeout_seconds": 10,
+        "candidates": [{"id": "workflow", "kind": "workflow", "artifact_ref": "v1",
+                        "entry": ["{python}", "{root}/workflow.py"]}],
+        "tasks": [{"id": "file", "prompt": "prompt.md", "workspace": "input",
+                   "verifier": ["{python}", "{root}/verify.py"]}],
+    })
+    run_dir = standalone / "run"
+    run_script = "import sys; sys.path.insert(0, sys.argv[1]); from cap_eval.cli import main; sys.exit(main(sys.argv[2:]))"
+    run = subprocess.run([sys.executable, "-I", "-c", run_script, str(installed),
+                          "run", str(config), "-o", str(run_dir)], cwd=standalone,
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+    record, = run_dir.glob("trials/*/*/*/*/record.json")
+    assert json.loads(record.read_text(encoding="utf-8"))["verdict"] == "pass"
+
     program = """
 import json, os, subprocess, sys
 from pathlib import Path

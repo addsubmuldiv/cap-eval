@@ -258,7 +258,7 @@ def record_no_call(attempt, model_channel_exposed):
     if model_channel_exposed and not empty_relay:
         return
     usage = {"source": "a2:no_model_call", "coverage": "complete", "by_model": {}, "observations": [],
-             "requests": 0, "provenance": "a2_controller", "reason": "Agent was not dispatched",
+             "requests": 0, "provenance": "host_controller", "reason": "Agent was not dispatched",
              "request_timing": {"model_wait_seconds": 0, "measured_requests": 0, "first_token_measured_requests": 0,
                                 "requests": []}}
     write_json(attempt / "a2-no-model-call.json", usage)

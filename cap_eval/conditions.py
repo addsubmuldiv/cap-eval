@@ -37,7 +37,6 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
     attempts = [r for r in rows if r["verdict"] != "missing"] if attempts is None else attempts
     levels, runtime_ids, jobs, timing_bases = set(), set(), set(), set()
     models, unconfirmed, routes, gaps, meter_gaps = set(), set(), {}, set(), set()
-    has_adapter = bool(task.get("adapter"))
     native_budget = task["backend"] == "benchflow" and bool(task.get("benchflow_target", {}).get("sha256"))
     if not valid:
         gaps.add("missing_valid_trials")
@@ -71,27 +70,28 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
             meter_gaps.add("timing_unrecorded")
         else:
             timing_bases.add("agent" if "agent_wall_seconds" in timing or task["backend"] == "benchflow" else "command")
-        worker = row.get("launch_evidence_source") == "submission_worker"
-        if row.get("evidence_trust") == "mixed" or worker:
+        if row.get("evidence_trust") == "mixed":
             gaps.add("mixed_verifier")
         elif row.get("evidence_trust") == "cooperative":
             gaps.add("cooperative_verifier")
         if task["backend"] == "benchflow" and not receipt.get("image"):
             gaps.add("backend_image_unrecorded")
         dependencies = receipt["host_dependencies"] if isinstance(receipt.get("host_dependencies"), dict) else {}
-        if has_adapter or "host_dependencies" in receipt:
+        if "host_dependencies" in receipt:
             if not dependencies or ("coverage" in dependencies and dependencies.get("coverage") != "complete"):
                 gaps.add("host_dependencies_unrecorded")
-        if receipt.get("engine") == "docker" and not has_adapter and "host_dependencies" not in receipt:
+        elif receipt.get("engine") == "docker":
             if not receipt.get("docker_host"):
                 gaps.add("docker_host_unrecorded")
             if receipt.get("forwarded_env"):
                 gaps.add("forwarded_env_unverified")
         usage = row["usage"]
         source = str(usage.get("source", ""))
-        if (usage.get("provenance") in ("native_cli", "command_reported")
-                or source in ("codex", "codex_rollouts", "claude-code", "self_reported")
-                or source.endswith("_codex_native")):
+        provenance = usage.get("provenance")
+        legacy_client = provenance is None and (
+            source in ("codex", "codex_rollouts", "claude-code", "self_reported") or source.endswith("_codex_native")
+        )
+        if provenance in ("native_cli", "command_reported") or legacy_client:
             meter_gaps.add("client_metering")
         observed, fallback = usage_models(usage)
         models.update(observed)

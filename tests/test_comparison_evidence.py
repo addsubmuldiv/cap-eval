@@ -190,7 +190,7 @@ def test_unconfirmed_model_never_produces_a_formal_token_or_cost_difference(tmp_
     assert report["candidates"][1]["pricing"]["estimated"]["total"] is None
 
 
-def test_docker_a2_and_native_benchflow_conditions(tmp_path):
+def test_docker_adapter_and_native_benchflow_conditions(tmp_path):
     manifest = load_plan(write_case(tmp_path)).manifest
     task, = manifest["tasks"]
     row = {**run_record("old"), "timing": {"candidate_seconds": 2}}
@@ -199,11 +199,14 @@ def test_docker_a2_and_native_benchflow_conditions(tmp_path):
         return task_conditions(plan, task, [{**row, **(verification or {}), "isolation": isolation}], plan["pricing"])
     assert "docker_host_unrecorded" in conditions(task, {k:v for k,v in base.items() if k != "docker_host"})["gaps"]
     assert "forwarded_env_unverified" in conditions(task, {**base, "forwarded_env":["EVAL_MODE"]})["gaps"]
-    a2 = {**task, "adapter": "a2"}
-    assert "host_dependencies_unrecorded" in conditions(a2, {**base, "host_dependencies":{"coverage":"partial"}})["gaps"]
-    for verification in ({"evidence_trust":"mixed"}, {"evidence_trust":"independent","launch_evidence_source":"submission_worker"}):
-        assert "mixed_verifier" in conditions(a2, {**base, "host_dependencies":{"coverage":"complete"}},
-                                              verification=verification)["gaps"]
+    adapter = {**task, "adapter": "custom"}
+    assert conditions(adapter, base)["gaps"] == conditions(task, base)["gaps"]
+    assert "host_dependencies_unrecorded" in conditions(adapter, {**base, "host_dependencies": {"coverage": "partial"}})["gaps"]
+    receipt = {**base, "host_dependencies": {"coverage": "complete"}}
+    mixed = {"evidence_trust": "mixed", "launch_evidence_source": "custom-domain-probe"}
+    independent = {"evidence_trust": "independent", "launch_evidence_source": "submission_worker"}
+    assert "mixed_verifier" in conditions(adapter, receipt, verification=mixed)["gaps"]
+    assert "mixed_verifier" not in conditions(adapter, receipt, verification=independent)["gaps"]
     native = {**task, "backend":"benchflow", "benchflow_target":{"sha256":"a"*64}}
     receipt = {"engine":"benchflow-docker","verifier":"separate","image":"sha256:"+"b"*64}
     x = conditions(native, receipt)

@@ -184,7 +184,8 @@ class UsageLedger:
         fields = ("request", "outcome", "http_status", "non_billable_evidence", "duration_seconds", "time_to_first_token_seconds")
         timings = [{key: row[key] for key in fields if key in row} for row in records]
         return {
-            **result, "requests": self._started, "complete_requests": complete, "non_billable_requests": rejected,
+            **result, "provenance": "host_relay", "requests": self._started,
+            "complete_requests": complete, "non_billable_requests": rejected,
             "unresolved_requests": self._started - complete - rejected,
             "request_timing": {"model_wait_seconds": _union_seconds(self._intervals), "measured_requests": len(records),
                                "first_token_measured_requests": sum(row["time_to_first_token_seconds"] is not None for row in timings),

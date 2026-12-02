@@ -94,7 +94,9 @@ class VerifierTests(unittest.TestCase):
             metadata = {"shape": [1, 2], "dtype": "torch.float16", "device": "npu:0",
                         "triton_launches": ["compiled_kernel"], "violations": [], "verdict": "pass"}
             (outputs / "0000.json").write_text(json.dumps(metadata))
-            self.assertEqual(verify.grade(expected, outputs, 0)["verdict"], "pass")
+            result = verify.grade(expected, outputs, 0)
+            self.assertEqual(result["verdict"], "pass")
+            self.assertEqual(result["evidence_trust"], "mixed")
             self.assertEqual(verify.grade(expected, outputs, 9)["verdict"], "fail")
             (outputs / "verdict.json").write_text('{"verdict":"pass"}')
             for payload, code in ((b"\x00" * 4, "accuracy"), (b"x", "invalid_worker_output"),
