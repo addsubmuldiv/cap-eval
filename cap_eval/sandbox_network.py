@@ -20,6 +20,13 @@ SOCKET = "/run/capeval-model.sock"
 SCRIPT = "/opt/capeval/model_network.py"
 
 
+def fixed_codex_relay(argv, endpoint):
+    # The host meter observes HTTP Responses. Isolated Codex must not upgrade to a WebSocket.
+    provider = (f"{{name='CapEval',base_url='{endpoint}',env_key='OPENAI_API_KEY',"
+                "wire_api='responses',supports_websockets=false,request_max_retries=0,stream_max_retries=0}")
+    return [argv[0], "-c", "model_provider='capeval'", "-c", f"model_providers.capeval={provider}", *argv[1:]]
+
+
 def fixed_cli_argv(argv):
     """Apply the fixed native CLI options. A wrapper or an upstream service is outside this observation."""
     args = list(argv)
@@ -162,6 +169,8 @@ def launch(mode, argv):
             env["ANTHROPIC_BASE_URL"] = endpoint
         elif mode == "openai-relay":
             env["OPENAI_BASE_URL"] = endpoint + "/v1"
+            if env.pop("CAP_EVAL_CODEX_HTTP_RELAY", "") == "1":
+                argv = fixed_codex_relay(argv, env["OPENAI_BASE_URL"])
         elif mode == "gemini-relay":
             env["GOOGLE_GEMINI_BASE_URL"] = env["GEMINI_BASE_URL"] = endpoint
         elif mode == "codex":

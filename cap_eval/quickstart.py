@@ -1,0 +1,473 @@
+"""Expand a compact evaluation into the standard V2 plan."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+from .command_sandbox import IMAGE, checked_docker
+from .config import Plan, SCHEMA_VERSION, bounded_int, build_plan, entries, load_mapping, nonempty
+from .harness import skill_name, subscription_file
+from .metering import _gateway
+from .remote_docker import parse_remote_host
+from .storage import EvalError, path_digest
+from .usage import usage_settings
+
+
+COMPACT_FIELDS = {
+    "skills", "workflows", "tasks", "verifier", "baseline", "harness", "machines", "image", "mounts",
+    "defaults", "model", "pricing", "repeats", "infra_retries", "schedule", "pinned_files", "usage",
+    "verifier_inputs", "cache_policy", "trusted_local_subscription",
+}
+BUDGETS = {"cards": 0, "timeout_seconds": 600, "verifier_timeout_seconds": 60}
+HARNESSES = {"codex": ("codex", "openai-relay"), "claude-code": ("claude", "anthropic-relay")}
+
+
+@dataclass
+class Check:
+    candidates: list[dict] = field(default_factory=list)
+    tasks: list[dict] = field(default_factory=list)
+    machines: list[dict] = field(default_factory=list)
+    issues: list[dict] = field(default_factory=list)
+    plan: Plan | None = None
+
+    def issue(self, key, message, *, severity="error"):
+        self.issues.append({"field": key, "severity": severity, "message": str(message)})
+
+    def require_plan(self):
+        if self.plan is None or any(issue["severity"] == "error" for issue in self.issues):
+            raise EvalError("\n".join(f"{issue['field']}: {issue['message']}" for issue in self.issues))
+        return self.plan
+
+    def summary(self):
+        return {key: getattr(self, key) for key in ("candidates", "tasks", "machines", "issues")}
+
+
+def is_compact(config):
+    return isinstance(config.get("tasks"), str) or "skills" in config or "workflows" in config
+
+
+def existing_path(value, base, field_name, *, directory=False):
+    path = base / nonempty(value, field_name)
+    if not (path.is_dir() if directory else path.is_file()):
+        raise EvalError(f"{path} does not exist. Set {field_name} to an existing {'directory' if directory else 'file'}.")
+    return path.resolve()
+
+
+def entry_path(path, base):
+    if path.is_relative_to(base):
+        return "{root}/" + path.relative_to(base).as_posix()
+    return str(path)
+
+
+def artifact_ref(path):
+    digest = path_digest(path)
+    try:
+        options = {"cwd": path.parent, "text": True, "capture_output": True, "check": True, "timeout": 5}
+        tracked = subprocess.run(["git", "ls-files", "--", path.name], **options).stdout
+        if tracked:
+            head = subprocess.run(["git", "rev-parse", "HEAD"], **options).stdout.strip()
+            dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all", "--ignored",
+                                    "--", path.name], **options).stdout
+            return f"git:{head}+sha256:{digest[:12]}" if dirty else f"git:{head}"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return f"sha256:{digest[:12]}"
+
+
+def scan_tasks(config, base, check):
+    try:
+        root = existing_path(config.get("tasks"), base, "tasks", directory=True)
+        dirs = [path for path in sorted(root.iterdir()) if path.is_dir() and (path / "prompt.md").is_file()]
+        if not dirs:
+            raise EvalError(f"No tasks with prompt.md found in {root}. Add a task subdirectory.")
+    except (OSError, EvalError) as error:
+        check.issue("tasks", error)
+        return []
+    defaults = config.get("defaults", {})
+    if not isinstance(defaults, dict) or defaults.keys() - BUDGETS.keys():
+        check.issue("defaults", "Use cards, timeout_seconds, and verifier_timeout_seconds.")
+        defaults = {}
+    tasks = []
+    for path in dirs:
+        key = f"tasks/{path.name}"
+        try:
+            spec = path / "task.yaml"
+            override = load_mapping(spec) if spec.exists() else {}
+            if override.keys() - BUDGETS.keys():
+                raise EvalError("Task overrides support cards, timeout_seconds, and verifier_timeout_seconds.")
+            budget = {name: bounded_int(override.get(name, defaults.get(name, value)), name, int(name != "cards"))
+                      for name, value in BUDGETS.items()}
+            check.tasks.append({"id": path.name, **budget})
+            if budget["cards"]:
+                check.issue(key, "Dynamic card allocation is not available yet. Use a standard V2 resource configuration.")
+            task = {"id": path.name, "prompt": str(path / "prompt.md"), "resources": []}
+            workspace = path / "workspace"
+            if workspace.exists():
+                task["workspace"] = str(existing_path(str(workspace), base, f"{key}/workspace", directory=True))
+            for name in ("timeout_seconds", "verifier_timeout_seconds"):
+                if name in override:
+                    task[name] = budget[name]
+            tasks.append(task)
+        except (OSError, EvalError) as error:
+            check.issue(key, error)
+    return tasks
+
+
+def verifier_command(value, base):
+    if isinstance(value, dict):
+        raise EvalError("Agent verification is not available yet. Use a Python verifier path.")
+    path = existing_path(value, base, "verifier")
+    if path.suffix.lower() != ".py":
+        raise EvalError("Use a Python verifier (.py) or a standard V2 verifier command.")
+    return ["{python}", entry_path(path, base)]
+
+
+def inspect_image(image, frozen):
+    target = frozen or image
+    if target.startswith("-"):
+        raise EvalError("Use a Docker image name or immutable image ID.")
+    try:
+        image_id = checked_docker(["image", "inspect", "--format", "{{.Id}}", target])
+    except (EvalError, OSError, subprocess.SubprocessError) as error:
+        raise EvalError(f"Docker could not inspect {target}. Install Docker and build or pull the image on local.") from error
+    if not IMAGE.fullmatch(image_id):
+        raise EvalError(f"Docker did not return one immutable image ID for {target}.")
+    if frozen is not None and frozen != image_id:
+        raise EvalError(f"Docker resolved the frozen image to a different ID: {target}")
+    return image_id
+
+
+def resolve_runtime(config, check, existing):
+    machines = config.get("machines", ["local"])
+    if not isinstance(machines, list) or not machines:
+        check.issue("machines", "Provide a nonempty list of local or ssh:// addresses.")
+        machines = []
+    for index, machine in enumerate(machines):
+        key = f"machines[{index}]"
+        if machine == "local":
+            check.machines.append({"host": "local", "status": "configured"})
+            continue
+        try:
+            parse_remote_host(machine)
+            check.machines.append({"host": machine, "status": "not probed"})
+            check.issue(key, "Compact remote execution is not available yet. Use a standard V2 SSH Docker configuration.")
+        except (EvalError, ValueError):
+            check.issue(key, "Use local or ssh://[user@]host[:port] without credentials.")
+    if len(machines) != len(set(host["host"] for host in check.machines)) and len(check.machines) == len(machines):
+        check.issue("machines", "Use each machine address once.")
+    if "image" not in config:
+        if config.get("mounts") or config.get("verifier_inputs"):
+            check.issue("image", "Read-only mounts and private verifier inputs require a Docker image.")
+        return None
+    mounts = config.get("mounts", [])
+    if isinstance(mounts, list) and sys.platform == "linux":
+        for index, mount in enumerate(mounts):
+            source = mount.get("source") if isinstance(mount, dict) else None
+            if isinstance(source, str) and Path(source).is_absolute() and not Path(source).is_dir():
+                check.issue(f"mounts[{index}].source", f"Create or correct the read-only directory on local: {source}")
+    try:
+        image = nonempty(config["image"], "image")
+        frozen = None
+        if existing and existing.get("quickstart", {}).get("image_ref") == image:
+            frozen = existing["tasks"][0]["sandbox"]["image"]
+        image_id = inspect_image(image, frozen)
+        for machine in check.machines:
+            if machine["host"] == "local":
+                machine.update(image=image_id, status="ready")
+        return {"image": image_id, "mounts": mounts}
+    except (EvalError, OSError, subprocess.SubprocessError) as error:
+        check.issue("image", error)
+        return None
+
+
+def harness_executable(harness, sandbox):
+    executable, _ = HARNESSES[harness]
+    if not sandbox:
+        return executable if shutil.which(executable) else None
+    return executable if docker_program(sandbox["image"], executable) else None
+
+
+def docker_program(image, executable):
+    try:
+        checked_docker(["run", "--rm", "--pull=never", "--network", "none", "--read-only",
+                        "--entrypoint", "/bin/sh", image, "-c", f"command -v {executable}"])
+    except (OSError, EvalError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def native_template(config, sandbox, check, existing):
+    requested = config.get("harness", "auto")
+    if not isinstance(requested, str) or requested not in ("auto", *HARNESSES):
+        check.issue("harness", "Use auto, codex, or claude-code.")
+        return {}
+    prior = existing.get("quickstart", {}) if existing else {}
+    frozen = prior.get("harness")
+    choices = (frozen,) if requested == "auto" and frozen in HARNESSES else tuple(HARNESSES) if requested == "auto" else (requested,)
+    available = [kind for kind in choices if harness_executable(kind, sandbox)]
+    if not available:
+        check.issue("harness", f"Install {' or '.join(choices)} on the execution host or in the selected image.")
+        return {}
+    common = config.get("usage", {})
+    common = common if isinstance(common, dict) else {}
+    forced_subscription = common.get("billing") == "subscription"
+    trusted_subscription = config.get("trusted_local_subscription") is True and not sandbox
+    if forced_subscription and common.get("metering"):
+        check.issue("usage", "Choose subscription billing or API relay metering for native candidates.")
+    def mode(kind):
+        if forced_subscription:
+            return "subscription"
+        if relay_ready(HARNESSES[kind][1], common):
+            return "api"
+        if trusted_subscription and subscription_file(kind):
+            return "subscription"
+        return None
+    harness = next((kind for kind in available if mode(kind)), available[0])
+    credential_mode = prior.get("credential_mode") if frozen == harness and not forced_subscription else None
+    credential_mode = credential_mode or mode(harness) or "api"
+    binary, meter = HARNESSES[harness]
+    argv = ([binary, "-c", 'web_search="disabled"', "exec", "--json", "--skip-git-repo-check",
+             "--sandbox", "workspace-write"]
+            if harness == "codex" else
+            [binary, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
+             "--setting-sources", "user", "--strict-mcp-config", "--disallowedTools=WebSearch,WebFetch"])
+    model = config.get("model", "auto")
+    if model != "auto" and isinstance(model, str):
+        argv += ["--model", model]
+    if harness == "codex":
+        argv.append("-")
+    usage = {"format": harness}
+    if credential_mode == "subscription":
+        usage["billing"] = "subscription"
+    else:
+        usage["metering"] = meter
+    return {"harness": harness, "entry": argv, "prompt_stdin": True, "usage": usage,
+            "credential_mode": credential_mode}
+
+
+def relay_ready(meter, usage):
+    try:
+        _gateway(os.environ, meter.removesuffix("-relay"), usage.get("provider"))
+    except EvalError:
+        return False
+    return True
+
+
+def resolve_candidates(config, base, template, check):
+    candidates = []
+    skills = config.get("skills", [])
+    if not isinstance(skills, (list, dict)):
+        check.issue("skills", "Use a list of directories or a mapping from candidate IDs to directories.")
+        skills = []
+    items = skills.items() if isinstance(skills, dict) else ((None, path) for path in skills)
+    for index, (alias, value) in enumerate(items):
+        key = f"skills[{index}]"
+        try:
+            path = existing_path(value, base, key, directory=True)
+            name = skill_name(path)
+            trigger = "$" if template.get("harness") == "codex" else "/"
+            candidates.append({**template, "id": name if alias is None else nonempty(alias, f"{key} id"),
+                               "kind": "skill", "artifact_ref": artifact_ref(path), "artifact": str(path),
+                               "trigger_mode": "explicit", "trigger": trigger + name,
+                               "prompt_suffix": f"Use {trigger}{name} to complete this task."})
+        except (OSError, EvalError, ValueError) as error:
+            check.issue(key, error)
+    workflows = config.get("workflows", [])
+    if not isinstance(workflows, list):
+        check.issue("workflows", "Use a list of name/path mappings.")
+        workflows = []
+    for index, entry in enumerate(workflows):
+        key = f"workflows[{index}]"
+        if not isinstance(entry, dict) or entry.keys() != {"name", "path"}:
+            check.issue(key, "Each workflow requires name and path.")
+            continue
+        try:
+            identifier = nonempty(entry["name"], f"{key}.name")
+        except EvalError as error:
+            check.issue(f"{key}.name", error)
+            continue
+        try:
+            path = existing_path(entry["path"], base, f"{key}.path")
+            if path.suffix.lower() != ".py":
+                raise EvalError("Use a Python script (.py) for a compact workflow.")
+            candidates.append({"id": identifier, "kind": "workflow", "artifact_ref": artifact_ref(path),
+                               "entry": ["{python}", entry_path(path, base)]})
+        except (OSError, EvalError) as error:
+            check.issue(f"{key}.path", error)
+    if config.get("baseline") is True and template:
+        harness = template["harness"]
+        candidates.append({**template, "id": f"raw-{harness}", "kind": "native", "artifact_ref": harness})
+    if not candidates and not check.issues:
+        check.issue("candidates", "Specify at least one Skill or Workflow.")
+    return candidates
+
+
+def inspect_credentials(candidates, config, sandbox, check, only, *, credentials):
+    try:
+        common = usage_settings(config.get("usage", {}))
+    except EvalError as error:
+        check.issue("usage", error)
+        return False
+    all_metered = False
+    active_metered = False
+    warned = set()
+    for candidate in candidates:
+        route = {**common, **candidate.get("usage", {})}
+        subscription = candidate.get("credential_mode") == "subscription"
+        if subscription:
+            route.pop("metering", None)
+        meter = route.get("metering")
+        candidate["usage"] = route
+        all_metered |= bool(meter)
+        if only and candidate["id"] not in only:
+            continue
+        if subscription:
+            harness = candidate["harness"]
+            if sandbox or config.get("trusted_local_subscription") is not True:
+                if harness not in warned:
+                    check.issue("usage", "Use an API relay, or enable trusted_local_subscription for trusted local tasks.")
+                    warned.add(harness)
+            elif credentials and not subscription_file(harness) and harness not in warned:
+                check.issue("credentials", f"Log in to {harness} or configure its subscription credential file.")
+                warned.add(harness)
+        if not meter:
+            continue
+        active_metered = True
+        if credentials and meter not in warned and not relay_ready(meter, route):
+            _, names = {"openai-relay": ("openai", "OPENAI_API_KEY"),
+                        "anthropic-relay": ("anthropic", "ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"),
+                        "gemini-relay": ("gemini", "GOOGLE_API_KEY or GEMINI_API_KEY")}[meter]
+            check.issue("credentials", f"Configure {names} and any provider base URL for {meter} on the launch host.")
+            warned.add(meter)
+    if credentials and sandbox and active_metered and sys.platform != "linux":
+        check.issue("image", "A local model relay requires a Linux Docker host.")
+    return all_metered
+
+
+def inspect_standard_runtime(check):
+    manifest = check.plan.manifest
+    known = set()
+    candidates = manifest["candidates"]
+    for task in manifest["tasks"]:
+        sandbox = task.get("sandbox", {})
+        host = sandbox.get("host", "local")
+        image = sandbox.get("image")
+        key = (host, image, sandbox.get("network"), task.get("adapter"))
+        if key in known:
+            continue
+        known.add(key)
+        machine = {"host": host, "status": "configured"}
+        check.machines.append(machine)
+        if task.get("adapter"):
+            check.issue("machines", f"{task['adapter']} probes its own environment during execution.", severity="warning")
+            machine["status"] = "managed by adapter"
+            continue
+        if host != "local":
+            check.issue("machines", f"{host} is configured; check does not probe this legacy SSH environment yet.",
+                        severity="warning")
+            machine["status"] = "not probed"
+            continue
+        if image:
+            machine["image"] = image
+            try:
+                inspect_image(image, image)
+                machine["status"] = "ready"
+            except EvalError as error:
+                machine["status"] = "unavailable"
+                check.issue("image", error)
+            if sandbox.get("network") in ("relay", "codex") and sys.platform != "linux":
+                check.issue("image", "A local model tunnel requires Linux Docker.")
+        for candidate in candidates:
+            usage = candidate.get("usage", {})
+            meter = usage.get("metering")
+            mode = sandbox.get("network", "none")
+            if sandbox and mode == "relay":
+                meter = meter or "anthropic-relay"
+            elif sandbox and meter:
+                check.issue("usage", f"{candidate['id']} uses {meter}. Set sandbox.network to relay.")
+                continue
+            if meter and not relay_ready(meter, usage):
+                check.issue("credentials", f"Set the host API credentials for {candidate['id']} ({meter}).")
+
+
+def preflight(config, base, *, existing=None, only=(), credentials=True, probe_standard=False):
+    check = Check()
+    if not is_compact(config):
+        try:
+            check.plan = build_plan(config, base)
+            check.candidates = check.plan.manifest["candidates"]
+            manifest = check.plan.manifest
+            check.tasks = [{"id": task["id"], "timeout_seconds": manifest["timeout_seconds"],
+                            "verifier_timeout_seconds": manifest["verifier_timeout_seconds"],
+                            "resources": task.get("resources")} for task in manifest["tasks"]]
+            if probe_standard:
+                inspect_standard_runtime(check)
+        except (OSError, EvalError, ValueError) as error:
+            check.issue("config", error)
+        return check
+    unknown = sorted(config.keys() - COMPACT_FIELDS)
+    if unknown:
+        check.issue("config", f"Unknown compact fields: {', '.join(unknown)}")
+    for name in ("baseline", "trusted_local_subscription"):
+        if name in config and type(config[name]) is not bool:
+            check.issue(name, "Use true or false.")
+    model = config.get("model", "auto")
+    if not isinstance(model, str) or not re.fullmatch(r"[\w./:+-]{1,160}", model):
+        check.issue("model", "Use an installed model ID or auto.")
+    if "harness" in config and (not isinstance(config["harness"], str) or config["harness"] not in ("auto", *HARNESSES)):
+        check.issue("harness", "Use auto, codex, or claude-code.")
+    tasks = scan_tasks(config, base, check)
+    sandbox = resolve_runtime(config, check, existing)
+    needs_harness = bool(config.get("skills")) or config.get("baseline") is True
+    template = native_template(config, sandbox, check, existing) if needs_harness and not any(
+        issue["field"] in ("image", "harness") for issue in check.issues) else {}
+    candidates = resolve_candidates(config, base, template, check)
+    check.candidates = candidates
+    try:
+        verifier = verifier_command(config.get("verifier"), base)
+    except (OSError, EvalError, ValueError) as error:
+        check.issue("verifier", error)
+        verifier = None
+    if sandbox and (verifier or any(c["kind"] == "workflow" for c in candidates)):
+        if not docker_program(sandbox["image"], "python3"):
+            check.issue("image", "Install python3 in the evaluation image to run Python Workflows and verifiers.")
+    metered = inspect_credentials(candidates, config, sandbox, check, only, credentials=credentials)
+    if sandbox:
+        sandbox["network"] = "relay" if metered else "none"
+    for name, values in (("tasks", tasks), ("candidates", candidates)):
+        if not values:
+            continue
+        try:
+            entries(values, name)
+        except EvalError as error:
+            check.issue(name, error)
+    if any(issue["severity"] == "error" for issue in check.issues):
+        return check
+    expanded = {key: config[key] for key in ("pricing", "repeats", "infra_retries", "schedule",
+                                                    "pinned_files", "verifier_inputs", "cache_policy") if key in config}
+    defaults = config.get("defaults", {})
+    expanded.update(schema_version=SCHEMA_VERSION, tasks=tasks, candidates=candidates, verifier=verifier,
+                    model="unknown-model" if model == "auto" else model,
+                    timeout_seconds=defaults.get("timeout_seconds", BUDGETS["timeout_seconds"]),
+                    verifier_timeout_seconds=defaults.get("verifier_timeout_seconds", BUDGETS["verifier_timeout_seconds"]))
+    expanded.setdefault("infra_retries", 1)
+    expanded.setdefault("pricing", "official")
+    if sandbox:
+        expanded["sandbox"] = sandbox
+    compact = {"machines": config.get("machines", ["local"])}
+    if sandbox:
+        compact["image_ref"] = config["image"]
+    if template:
+        compact["harness"] = template["harness"]
+        compact["credential_mode"] = template["credential_mode"]
+    try:
+        check.plan = build_plan(expanded, base, compact=compact)
+    except (OSError, EvalError, ValueError, UnicodeError) as error:
+        check.issue("config", error)
+    return check

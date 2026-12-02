@@ -22,7 +22,7 @@ SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 class Plan:
     config_dir: Path
     manifest: dict
-    sources: dict[Path, tuple[Path, str]]
+    sources: dict[Path, tuple[Path | None, str]]
     schedule_defaulted: bool = False
 
 
@@ -302,7 +302,7 @@ def normalize_sandbox(sandbox, prefix: Path) -> dict:
     return normalized
 
 
-def load_tasks(config: dict, config_dir: Path, sources: dict) -> list[dict]:
+def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False) -> list[dict]:
     suite, base = task_documents(config, config_dir)
     shared_verifier = suite.get("verifier", config.get("verifier"))
     tasks = []
@@ -316,11 +316,15 @@ def load_tasks(config: dict, config_dir: Path, sources: dict) -> list[dict]:
             "id": entry["id"],
             "backend": backend,
             "prompt": register_input(sources, entry.get("prompt"), base, prefix / "prompt", directory=False),
-            "workspace": register_input(sources, entry.get("workspace"), base, prefix / "workspace", directory=True),
+            "workspace": workspace_input(entry, base, prefix / "workspace", sources, compact=compact),
             "verifier": verifier,
             "verifier_files": command_files(verifier, config_dir),
             "environment": metadata(entry.get("environment", {}), f"{prefix} environment"),
         }
+        if compact:
+            for key in ("timeout_seconds", "verifier_timeout_seconds"):
+                if key in entry:
+                    task[key] = bounded_int(entry[key], f"{prefix} {key}")
         metric_rules = entry.get("metrics", suite.get("metrics", config.get("metrics")))
         if metric_rules is not None:
             if (not isinstance(metric_rules, dict) or any(not isinstance(key, str) or not key.strip()
@@ -364,7 +368,15 @@ def load_tasks(config: dict, config_dir: Path, sources: dict) -> list[dict]:
     return tasks
 
 
-def load_candidates(config: dict, config_dir: Path, backends: set[str], sources: dict) -> list[dict]:
+def workspace_input(entry, base, destination, sources, *, compact):
+    if not compact or "workspace" in entry:
+        return register_input(sources, entry.get("workspace"), base, destination, directory=True)
+    digest = json_digest([])
+    sources[destination] = (None, digest)
+    return {"path": destination.as_posix(), "sha256": digest}
+
+
+def load_candidates(config: dict, config_dir: Path, backends: set[str], sources: dict, *, compact=False) -> list[dict]:
     candidates = []
     default_usage = usage_settings(config.get("usage", {}))
     for entry in entries(config.get("candidates"), "candidates"):
@@ -386,6 +398,10 @@ def load_candidates(config: dict, config_dir: Path, backends: set[str], sources:
                 candidate[field] = entry[field]
         if "harness" in entry:
             candidate["harness"] = nonempty(entry["harness"], f"{candidate_id} harness")
+        if compact and entry.get("prompt_stdin"):
+            candidate["prompt_stdin"] = True
+            if entry.get("credential_mode") == "subscription":
+                candidate["credential_mode"] = "subscription"
         if "model" in entry:
             candidate["model"] = nonempty(entry["model"], f"{candidate_id} model")
         if "artifact" in entry:
@@ -410,11 +426,19 @@ def load_candidates(config: dict, config_dir: Path, backends: set[str], sources:
 def load_plan(path: Path) -> Plan:
     path = path.resolve()
     config = load_mapping(path)
+    from .quickstart import is_compact, preflight
+    if is_compact(config):
+        return preflight(config, path.parent).require_plan()
+    return build_plan(config, path.parent)
+
+
+def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None) -> Plan:
     if type(config.get("schema_version")) is not int or config["schema_version"] != SCHEMA_VERSION:
         raise EvalError(f"schema_version must be {SCHEMA_VERSION}")
     sources = {}
-    tasks = load_tasks(config, path.parent, sources)
-    candidates = load_candidates(config, path.parent, {task["backend"] for task in tasks}, sources)
+    tasks = load_tasks(config, config_dir, sources, compact=compact is not None)
+    candidates = load_candidates(config, config_dir, {task["backend"] for task in tasks}, sources,
+                                 compact=compact is not None)
     for candidate in candidates:
         if any(t["backend"] == "benchflow" for t in tasks) and (
                 candidate.get("artifact") or candidate.get("prompt_suffix") or config.get("cache_policy") == "trial_prefix"):
@@ -470,31 +494,38 @@ def load_plan(path: Path) -> Plan:
     if "adapter_overhead_seconds" in config:
         manifest["adapter_overhead_seconds"] = bounded_int(config["adapter_overhead_seconds"], "adapter_overhead_seconds", 0)
     if "pinned_files" in config:
-        manifest["pinned_files"] = pinned_files(config["pinned_files"], path.parent, sources)
-    private_entries = {(path.parent / f["path"]).resolve() for t in tasks for f in t["verifier_files"]}
+        manifest["pinned_files"] = pinned_files(config["pinned_files"], config_dir, sources)
+    private_entries = {(config_dir / f["path"]).resolve() for t in tasks for f in t["verifier_files"]}
     for task in tasks:
-        if not task.get("sandbox"):
+        if not task.get("sandbox") and compact is None:
             continue
         controls = [*manifest.get("pinned_files", []), *task.get("pinned_files", [])]
-        private = private_entries | {(path.parent / item["path"]).resolve() for item in controls}
+        private = private_entries | {(config_dir / item["path"]).resolve() for item in controls}
         public = [task["workspace"], task["prompt"], *(c["artifact"] for c in candidates if c.get("artifact"))]
         for pin in public:
             location = sources[Path(pin["path"])][0]
-            if any(item.is_relative_to(location) for item in private):
+            if location is not None and any(item.is_relative_to(location) for item in private):
                 raise EvalError(f"Public input {location} contains a verifier file or a private control; keep it outside candidate inputs")
         for candidate in candidates:
-            if any((path.parent / f["path"]).resolve() in private_entries and
-                   (path.parent / f["path"]).resolve() != Path(sys.executable).resolve() for f in candidate["entry_files"]):
+            if any((config_dir / f["path"]).resolve() in private_entries and
+                   (config_dir / f["path"]).resolve() != Path(sys.executable).resolve() for f in candidate["entry_files"]):
                 raise EvalError(f"Candidate {candidate['id']} exposes a private verifier file")
+        if compact is not None and (sandbox := task.get("sandbox")):
+            for mount in sandbox.get("mounts", []):
+                mounted = Path(mount["source"]).resolve()
+                if any(item.is_relative_to(mounted) for item in private):
+                    raise EvalError(f"Mount {mount['source']} contains a private verifier input. Use a separate directory.")
     if "pricing" in config:
-        manifest["pricing"] = load_prices(nonempty(config["pricing"], "pricing"), path.parent)
+        manifest["pricing"] = load_prices(nonempty(config["pricing"], "pricing"), config_dir)
     for task in tasks:
         if adapter := task.get("adapter"):
             from .adapter_contract import validate_adapter
             validate_adapter(adapter, candidates, {**task, "pass_env": manifest.get("pass_env", []),
-                             "pinned_files": [*manifest.get("pinned_files", []), *task.get("pinned_files", [])]}, path.parent)
+                             "pinned_files": [*manifest.get("pinned_files", []), *task.get("pinned_files", [])]}, config_dir)
+    if compact is not None:
+        manifest["quickstart"] = compact
     manifest["fingerprint"] = json_digest(manifest)
-    return Plan(path.parent, manifest, sources, "schedule" not in config)
+    return Plan(config_dir, manifest, sources, "schedule" not in config)
 
 
 def load_manifest(run_dir: Path) -> dict:
@@ -533,5 +564,8 @@ def prepare_run(plan: Plan, run_dir: Path) -> None:
     with tempfile.TemporaryDirectory(dir=run_dir, prefix=".inputs-") as staging:
         staged = Path(staging) / "inputs"
         for destination, (source, digest) in plan.sources.items():
-            copy_pinned(source, staged / destination, digest)
+            if source is None:
+                (staged / destination).mkdir(parents=True)
+            else:
+                copy_pinned(source, staged / destination, digest)
         staged.rename(inputs)

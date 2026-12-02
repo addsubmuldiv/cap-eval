@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .config import load_manifest, load_plan, prepare_run
+from .config import load_manifest, load_mapping, prepare_run
 from .external import import_results, judge, known_slot
 from .report import write_report
 from .runner import run_trials
@@ -18,6 +18,8 @@ from .crossrun import compare_runs, comparison_markdown
 from .litellm import import_catalog
 from .trials import validate_usage
 from .usage import NATIVE_FORMATS, usage_settings
+from .quickstart import Check, preflight
+from .progress import TerminalProgress
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -26,12 +28,27 @@ def create_parser() -> argparse.ArgumentParser:
 
     run = commands.add_parser("run", help="Create or resume a run")
     run.add_argument("config", type=Path, help="Evaluation YAML configuration")
-    run.add_argument("--only", action="append", default=[], metavar="CANDIDATE", help="Execute only the named candidate (repeatable)")
-    run.add_argument("--jobs", type=int, default=1, help="Parallel slots with disjoint resources; default 1")
-    run.add_argument("-o", "--output", "--run-dir", type=Path, help="Run directory")
-    mode = run.add_mutually_exclusive_group()
-    mode.add_argument("--prepare-only", action="store_true", help="Write the manifest and snapshots without executing trials")
-    mode.add_argument("--retry-infra", action="store_true", help="Allow another attempt for exhausted infrastructure failures")
+    auto = commands.add_parser("auto", help="Evaluate Skills and Workflows without writing YAML")
+    auto.add_argument("--skill", action="append", default=[])
+    auto.add_argument("--workflow", action="append", default=[], metavar="NAME=PYTHON_PATH")
+    auto.add_argument("--with-baseline", action="store_true")
+    auto.add_argument("--trusted-local-subscription", action="store_true",
+                      help="Let a trusted local candidate use the CLI's logged-in subscription")
+    auto.add_argument("--tasks", required=True)
+    auto.add_argument("--verifier", required=True)
+    auto.add_argument("--harness", choices=("auto", "codex", "claude-code"), default="auto")
+    auto.add_argument("--machine", action="append")
+    auto.add_argument("--image")
+    for command in (run, auto):
+        command.add_argument("--only", action="append", default=[], metavar="CANDIDATE", help="Execute only the named candidate (repeatable)")
+        command.add_argument("--jobs", type=int, default=1, help="Parallel slots with disjoint resources; default 1")
+        command.add_argument("-o", "--output", "--run-dir", type=Path, help="Run directory")
+        mode = command.add_mutually_exclusive_group()
+        mode.add_argument("--prepare-only", action="store_true", help="Write the manifest and snapshots without executing trials")
+        mode.add_argument("--retry-infra", action="store_true", help="Allow another attempt for exhausted infrastructure failures")
+    check = commands.add_parser("check", help="Check a plan and its environment before running it")
+    check.add_argument("config", type=Path)
+    check.add_argument("--json", action="store_true")
 
     report = commands.add_parser("report", help="Recompute a run's JSON and Markdown reports offline")
     report.add_argument("run_dir", type=Path)
@@ -85,16 +102,65 @@ def new_run_path(config: Path) -> Path:
     return config.resolve().parent / "runs" / f"{config.stem}-{timestamp}-{uuid4().hex[:8]}"
 
 
+def auto_config(args):
+    workflows = []
+    for item in args.workflow:
+        name, separator, path = item.partition("=")
+        if not separator or not name or not path:
+            raise EvalError("Use --workflow NAME=PYTHON_PATH")
+        workflows.append({"name": name, "path": path})
+    config = {"skills": args.skill, "workflows": workflows, "tasks": args.tasks, "verifier": args.verifier,
+              "baseline": args.with_baseline, "harness": args.harness}
+    if args.machine:
+        config["machines"] = args.machine
+    if args.image:
+        config["image"] = args.image
+    if args.trusted_local_subscription:
+        config["trusted_local_subscription"] = True
+    return config
+
+
+def check_command(args):
+    try:
+        path = args.config.resolve()
+        result = preflight(load_mapping(path), path.parent, probe_standard=True)
+    except (EvalError, OSError, ValueError) as error:
+        result = Check()
+        result.issue("config", error)
+    if args.json:
+        print(json.dumps(result.summary(), ensure_ascii=False, indent=2))
+    else:
+        print("CANDIDATE | KIND | VERSION | ENTRY | METERING")
+        for row in result.candidates:
+            usage = row.get("usage", {})
+            meter = usage.get("metering") or usage.get("format") or "none"
+            entry = " ".join(row.get("entry") or [])
+            print(f"{row['id']} | {row.get('kind', 'command')} | {row['artifact_ref']} | {entry} | {meter}")
+        print("TASK | CARDS / RESOURCES | CANDIDATE TIMEOUT | VERIFIER TIMEOUT")
+        for row in result.tasks:
+            print(f"{row['id']} | {row.get('cards', row.get('resources'))} | {row['timeout_seconds']}s | {row['verifier_timeout_seconds']}s")
+        print("MACHINE | STATUS | IMAGE")
+        for row in result.machines:
+            print(f"{row['host']} | {row['status']} | {row.get('image', '—')}")
+        for issue in result.issues:
+            print(f"{issue['severity'].upper()} {issue['field']}  {issue['message']}")
+    return 1 if result.plan is None or any(row["severity"] == "error" for row in result.issues) else 0
+
+
 def run_from_config(args: argparse.Namespace) -> Path:
     if args.jobs < 1:
         raise EvalError("--jobs must be at least 1")
-    plan = load_plan(args.config)
+    path = (Path.cwd() / "auto.yaml" if args.command == "auto" else args.config).resolve()
+    config = auto_config(args) if args.command == "auto" else load_mapping(path)
+    run_dir = (args.output or new_run_path(path)).resolve()
+    existing = load_manifest(run_dir) if (run_dir / "manifest.json").is_file() else None
+    plan = preflight(config, path.parent, existing=existing, only=set(args.only),
+                     credentials=not args.prepare_only).require_plan()
     unknown = set(args.only) - {c["id"] for c in plan.manifest["candidates"]}
     if unknown:
         raise EvalError(f"Unknown --only candidate: {', '.join(sorted(unknown))}")
-    run_dir = (args.output or new_run_path(args.config)).resolve()
     for source, _ in plan.sources.values():
-        if source.is_dir() and run_dir.is_relative_to(source):
+        if source is not None and source.is_dir() and run_dir.is_relative_to(source):
             raise EvalError(f"Run directory must be outside pinned task input: {source}")
     run_dir.mkdir(parents=True, exist_ok=True)
     with run_lock(run_dir):
@@ -105,7 +171,8 @@ def run_from_config(args: argparse.Namespace) -> Path:
             if scope_path.is_file():
                 selected.update(read_json(scope_path)["selected"])
             write_json(scope_path, {"manifest_fingerprint": plan.manifest["fingerprint"], "selected": sorted(selected)})
-            run_trials(run_dir, plan, retry_infra=args.retry_infra, only=set(args.only), jobs=args.jobs)
+            progress = TerminalProgress(sys.stderr) if sys.stderr.isatty() else None
+            run_trials(run_dir, plan, retry_infra=args.retry_infra, only=set(args.only), jobs=args.jobs, progress=progress)
         write_report(run_dir, plan.manifest)
     return run_dir
 
@@ -188,7 +255,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "usage":
             read_usage_command(args)
             return 0
-        run_dir = run_from_config(args) if args.command == "run" else update_run(args)
+        if args.command == "check":
+            return check_command(args)
+        run_dir = run_from_config(args) if args.command in ("run", "auto") else update_run(args)
     except (EvalError, OSError, ValueError) as exc:
         print(f"cap-eval: {exc}", file=sys.stderr)
         return 1

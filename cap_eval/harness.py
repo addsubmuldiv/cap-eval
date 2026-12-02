@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path, PurePath, PureWindowsPath
 import re
 import stat
@@ -15,6 +16,26 @@ from .storage import EvalError, checked_mode, path_digest
 
 SKILL_ROOT = {"codex": ".agents", "claude-code": ".claude", "claude": ".claude"}
 MAX_EVENT_BYTES = 8 * 1024 * 1024
+AUTH_FILES = {
+    "codex": ("CAP_EVAL_CODEX_AUTH_FILE", "CODEX_HOME", ".codex", "auth.json"),
+    "claude-code": ("CAP_EVAL_CLAUDE_AUTH_FILE", "CLAUDE_CONFIG_DIR", ".claude", ".credentials.json"),
+}
+
+
+def subscription_file(harness):
+    explicit, home_env, default_home, filename = AUTH_FILES[harness]
+    override = os.environ.get(explicit)
+    root = os.environ.get(home_env)
+    path = Path(override) if override else (Path(root) if root else Path.home() / default_home) / filename
+    try:
+        if not stat.S_ISREG(checked_mode(path)) or path.stat().st_size > 1_048_576:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (EvalError, OSError, ValueError, RecursionError):
+        return None
+    key, token = ("tokens", "access_token") if harness == "codex" else ("claudeAiOauth", "accessToken")
+    credentials = data.get(key) if isinstance(data, dict) else None
+    return path.resolve() if isinstance(credentials, dict) and credentials.get(token) else None
 
 
 def skill_installation(candidate: dict | None, artifact: Path | None, home: PurePath, *, local=False) -> PurePath | None:
@@ -38,6 +59,10 @@ def skill_installation(candidate: dict | None, artifact: Path | None, home: Pure
     if (not isinstance(pin, dict) or not stat.S_ISDIR(checked_mode(artifact))
             or path_digest(artifact) != pin.get("sha256")):
         raise EvalError("Native Skill installation requires the directory frozen in the candidate manifest")
+    return home / root / "skills" / skill_name(artifact)
+
+
+def skill_name(artifact: Path) -> str:
     pages = [entry for entry in artifact.rglob("SKILL.md") if entry.name == "SKILL.md"]
     if pages != [artifact / "SKILL.md"]:
         raise EvalError("A Skill artifact must contain one SKILL.md at its root")
@@ -59,7 +84,7 @@ def skill_installation(candidate: dict | None, artifact: Path | None, home: Pure
     if (not isinstance(name, str) or len(name) > 64 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
             or PureWindowsPath(name).is_reserved()):
         raise EvalError("SKILL.md name must be a safe lowercase Skill identifier with up to 64 characters")
-    return home / root / "skills" / name
+    return name
 
 
 def _claude_print_stream(argv):

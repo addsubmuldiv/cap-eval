@@ -6,6 +6,30 @@ CapEval 比较同一批任务上不同 Agent、Skill 和 Workflow 的完成情�
 
 通用命令评测只需要任务输入、候选入口和验收命令。仓库里的 A2、FSDP 题库及其宿主适配器仅在运行对应配置时使用。
 
+### 只填候选、题库与验收脚本
+
+```yaml
+workflows:
+  - name: review
+    path: ./workflows/review.py
+tasks: ./tasks
+verifier: ./verify.py
+```
+
+将每道题的提示保存为 `tasks/<题目 ID>/prompt.md`。需要初始文件时放进该题的 `workspace/`，也可用 `task.yaml` 覆盖候选或验收超时。Skill 可用 `skills: [./skills/review]`，名称从 `SKILL.md` 读取。需要裸基线时加 `baseline: true`。本机进程适合试跑，正式隔离可用已安装的 Docker 镜像。
+
+```text
+cap-eval check eval.yaml
+cap-eval run eval.yaml -o runs/review
+cap-eval auto --workflow review=./workflows/review.py --tasks ./tasks --verifier ./verify.py
+```
+
+`check --json` 提供机器可读的诊断。极简配置中的 `image` 可写标签，准备时固定镜像 ID，本次归档续跑时继续使用该 ID。完整配置照常使用。阶段规划参见 [V2 接口方案](V2-INTERFACE-DESIGN.md)。
+
+原生候选默认使用宿主 API 中继。如果任务及候选可信，可在本机进程模式显式设置 `trusted_local_subscription: true`，或传入 `--trusted-local-subscription`，以复用已登录的订阅。认证文件只在运行期间复制到临时会话目录，候选进程可读取该目录。可用 `CAP_EVAL_CODEX_AUTH_FILE` 或 `CAP_EVAL_CLAUDE_AUTH_FILE` 指定相应文件。极简 Docker 配置使用 API 中继，由宿主持有真实凭证。
+
+### 完整配置
+
 ```text
 python -m pip install -e .
 cap-eval run <eval.yaml> -o <run-dir>

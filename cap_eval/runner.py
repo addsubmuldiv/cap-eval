@@ -5,18 +5,20 @@ import signal
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 from uuid import uuid4
 
 from .config import Plan, expand_root
-from .harness import skill_activation, skill_installation
+from .harness import AUTH_FILES, skill_activation, skill_installation, subscription_file
 from .metering import local_metering
-from .native_usage import read_native_usage
+from .native_usage import read_events, read_native_usage
 from .storage import EvalError, copy_pinned, file_digest, now, read_json, write_json, write_text
 from .trials import (
     VERDICTS, Slot, attempt_path, candidate_usage, evidence_list, next_attempt, read_attempts, read_usage,
@@ -37,6 +39,7 @@ class ExecutionContext:
     artifact: Path | None = None
     candidate: dict | None = None
     cache_key: str | None = None
+    progress: Callable | None = None
 
 
 def stop_tree(process: subprocess.Popen, job: WindowsJob | None) -> None:
@@ -92,7 +95,7 @@ def expand_command(argv: list[str], context: ExecutionContext, usage: Path, verd
 
 def child_env(
     context: ExecutionContext, usage: Path, verdict: Path, timeout: int, phase: str, pass_env=(),
-    *, candidate_only_env=(), candidate_home_defaults=None, host_system_env=None,
+    *, candidate_only_env=(), candidate_home_defaults=None, host_system_env=None, home=None,
 ) -> dict:
     system = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE", "LANG", "LC_ALL",
               "LD_LIBRARY_PATH", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
@@ -110,7 +113,7 @@ def child_env(
         for key, relative in (candidate_home_defaults or {}).items():
             if key in pass_env and key not in inherited:
                 inherited[key] = str(Path.home() / relative)
-    home = context.attempt_dir / f"{phase}-home"
+    home = home or context.attempt_dir / f"{phase}-home"
     dirs = {"HOME": home, "USERPROFILE": home, "CODEX_HOME": home / ".codex",
             "CLAUDE_CONFIG_DIR": home / ".claude", "XDG_CONFIG_HOME": home / ".config",
             "XDG_CACHE_HOME": home / ".cache", "XDG_STATE_HOME": home / ".local/state",
@@ -150,6 +153,9 @@ def run_command(
     started = time.monotonic()
     usage, verdict = phase_paths(context, phase)
     expanded = expand_command(argv, context, usage, verdict)
+    if phase == "candidate" and (context.candidate or {}).get("prompt_stdin"):
+        if executable := shutil.which(expanded[0]):
+            expanded[0] = str(Path(executable).resolve())
     adapter_options = {"managed_metering": (), "candidate_only_env": (), "candidate_home_defaults": {}, "host_system_env": {}}
     if adapter:
         from .adapter_contract import adapter_runtime_options, contract_path, trusted_adapter_argv
@@ -167,12 +173,23 @@ def run_command(
             ExitStack() as resources,
         ):
             options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+            candidate = getattr(context, "candidate", None) or {}
+            subscription = phase == "candidate" and candidate.get("credential_mode") == "subscription"
+            home = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="capeval-auth-"))) if subscription else None
             env = child_env(
                 context, usage, verdict, timeout, phase, pass_env,
                 candidate_only_env=adapter_options["candidate_only_env"],
                 candidate_home_defaults=adapter_options["candidate_home_defaults"],
                 host_system_env=adapter_options["host_system_env"],
+                home=home,
             )
+            if subscription:
+                harness = candidate["harness"]
+                auth = subscription_file(harness)
+                if auth is None:
+                    raise EvalError(f"{harness} subscription credentials are unavailable.")
+                _, home_env, _, filename = AUTH_FILES[harness]
+                shutil.copyfile(auth, Path(env[home_env]) / filename)
             if phase == "candidate" and context.artifact and not adapter:
                 target = skill_installation(context.candidate or {}, context.artifact, Path(env["HOME"]), local=True)
                 if target is not None:
@@ -190,9 +207,16 @@ def run_command(
                     env = resources.enter_context(local_metering(env, directory, usage, protocol=protocol,
                                                   provider=meter.get("provider"), model_aliases=meter.get("model_aliases"),
                                                   capture=capture, cache_key=context.cache_key))
+                    if candidate.get("prompt_stdin") and candidate.get("harness") == "codex" and protocol == "openai-relay":
+                        from .sandbox_network import fixed_codex_relay
+                        expanded = fixed_codex_relay(expanded, env["OPENAI_BASE_URL"])
+                        outcome["argv"] = expanded
+            stdin = subprocess.DEVNULL
+            if phase == "candidate" and (context.candidate or {}).get("prompt_stdin"):
+                stdin = resources.enter_context(context.prompt.open("rb"))
             process = subprocess.Popen(
                 expanded, cwd=context.workspace, env=env,
-                stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, **options,
+                stdin=stdin, stdout=stdout, stderr=stderr, **options,
             )
             job = None
             try:
@@ -230,6 +254,14 @@ def collect_verdict(execution: dict, verdict_path: Path) -> dict:
     return reported
 
 
+def incomplete_native_candidate(execution, log):
+    if execution["status"] != "exited" or execution["returncode"] != 0:
+        return True
+    events, _ = read_events(log)
+    return any(event.get("type") == "turn.failed"
+               or (event.get("type") == "result" and event.get("is_error") is True) for event in events)
+
+
 def attempt_evidence(path: Path) -> list[str]:
     return sorted(entry.name for entry in path.iterdir() if entry.name != "candidate-verdict.json")
 
@@ -241,18 +273,25 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     capture = {}
     def execute(argv, files, phase, timeout):
         meter = settings if phase == "candidate" else None
+        if progress := getattr(context, "progress", None):
+            progress("phase", slot=context.slot, phase=phase,
+                     host=(sandbox or {}).get("host", "local"), devices=(sandbox or {}).get("devices", []))
         if sandbox:
             from .command_sandbox import run_docker_phase
             check_command_inputs(controls, context.config_dir)
             extra = {"cache_key": context.cache_key} if context.cache_key and meter is not None else {}
-            return run_docker_phase(argv, files, context, phase, timeout, sandbox=sandbox, artifact=context.artifact,
+            phase_sandbox = sandbox
+            if manifest.get("quickstart"):
+                phase_sandbox = {**sandbox, "network": "relay" if settings.get("metering") else "none"}
+            return run_docker_phase(argv, files, context, phase, timeout, sandbox=phase_sandbox, artifact=context.artifact,
                                     meter=meter, pass_env=manifest.get("pass_env", ()),
                                     capture=capture if meter is not None else None, **extra)
         return run_command(argv, files + controls, context, phase, timeout, meter=meter,
                            pass_env=manifest.get("pass_env", ()), capture=capture if meter is not None else None, adapter=task.get("adapter"),
                            overhead=manifest.get("adapter_overhead_seconds", 0) if phase == "candidate" and task.get("adapter") else 0)
 
-    execution = execute(candidate["entry"], candidate["entry_files"], "candidate", manifest["timeout_seconds"])
+    execution = execute(candidate["entry"], candidate["entry_files"], "candidate",
+                        task.get("timeout_seconds", manifest["timeout_seconds"]))
     if task.get("adapter"):
         execution["duration_scope"] = "adapter_wall"
     timing_file = context.attempt_dir / "candidate-timing.json"
@@ -285,7 +324,9 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         installation = read_json(context.attempt_dir / "skill-installation.json")
     if installation:
         result["activation"] = skill_activation(installation, execution["argv"], context.attempt_dir / "candidate.stdout.log")
-    if execution["status"] == "start_error" or (execution["returncode"] == 70 and execution["status"] == "exited"):
+    native_failed = candidate.get("prompt_stdin") and incomplete_native_candidate(
+        execution, context.attempt_dir / "candidate.stdout.log")
+    if native_failed or execution["status"] == "start_error" or (execution["returncode"] == 70 and execution["status"] == "exited"):
         receipt = context.attempt_dir / "candidate-verdict.json"
         detail = read_json(receipt) if task.get("adapter") and receipt.is_file() else {}
         return {**result, "verdict": "infra_error", "reason": execution.get("reason") or detail.get("reason") or
@@ -296,10 +337,11 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     verifier_usage, verdict_path = phase_paths(context, "verifier")
     verifier_usage.unlink(missing_ok=True)
     verdict_path.unlink(missing_ok=True)
-    verifier_execution = execute(task["verifier"], task["verifier_files"], "verifier", manifest["verifier_timeout_seconds"])
+    verifier_execution = execute(task["verifier"], task["verifier_files"], "verifier",
+                                 task.get("verifier_timeout_seconds", manifest["verifier_timeout_seconds"]))
     verification = collect_verdict(verifier_execution, verdict_path)
     if sandbox and execution.get("isolation") and verifier_execution.get("isolation"):
-        isolation = {"engine": "docker", "image": sandbox["image"], "network": sandbox["network"],
+        isolation = {"engine": "docker", "image": sandbox["image"], "network": execution["isolation"]["network"],
                      "verifier": "separate-container", "home": "per-phase"}
         for key in ("web_search", "host_mode", "remote_host_sha256", "devices", "mounts", "init_shell"):
             if (value := execution["isolation"].get(key)) is not None:
@@ -325,7 +367,8 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     }
 
 
-def prepare_attempt(run_dir: Path, directory: Path, task: dict, plan: Plan, slot: Slot, candidate: dict) -> ExecutionContext:
+def prepare_attempt(run_dir: Path, directory: Path, task: dict, plan: Plan, slot: Slot, candidate: dict,
+                    progress=None) -> ExecutionContext:
     paths = {}
     for key in ("workspace", "prompt", "benchflow_target"):
         if key in task:
@@ -349,7 +392,7 @@ def prepare_attempt(run_dir: Path, directory: Path, task: dict, plan: Plan, slot
         artifact = directory / "artifact"
         copy_pinned(run_dir / "inputs" / pin["path"], artifact, pin["sha256"])
     return ExecutionContext(plan.config_dir, directory, paths["workspace"], prompt,
-                            candidate.get("model", plan.manifest["model"]), slot, artifact, candidate, cache_key)
+                            candidate.get("model", plan.manifest["model"]), slot, artifact, candidate, cache_key, progress)
 
 
 def benchflow_trial(manifest: dict, task: dict, candidate: dict, context: ExecutionContext) -> dict:
@@ -374,12 +417,12 @@ def benchflow_trial(manifest: dict, task: dict, candidate: dict, context: Execut
     return result
 
 
-def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, candidate: dict, jobs=1) -> dict:
+def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, candidate: dict, jobs=1, progress=None) -> dict:
     directory = attempt_path(run_dir, slot, number)
     directory.mkdir(parents=True)
     started_at = now()
     try:
-        context = prepare_attempt(run_dir, directory, task, plan, slot, candidate)
+        context = prepare_attempt(run_dir, directory, task, plan, slot, candidate, progress)
         prompt_digest = file_digest(context.prompt)
         trial = benchflow_trial if task["backend"] == "benchflow" else command_trial
         result = trial(plan.manifest, task, candidate, context)
@@ -410,24 +453,35 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
     return record
 
 
-def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(), jobs=1) -> None:
+def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(), jobs=1, progress=None) -> None:
     manifest = plan.manifest
     tasks = {task["id"]: task for task in manifest["tasks"]}
     candidates = {candidate["id"]: candidate for candidate in manifest["candidates"]}
     def run_slot(slot):
         attempts = read_attempts(run_dir, manifest, slot, finalize_interrupted=True)
         if attempts and attempts[-1].verdict != "infra_error":
+            if progress:
+                progress("slot_finished", verdict=attempts[-1].verdict, reused=True)
             return
         number = next_attempt(attempts)
         allowance = max(0, 1 + manifest["infra_retries"] - len(attempts))
         if retry_infra and attempts:
             allowance = max(allowance, 1)
+        verdict = attempts[-1].verdict if attempts else "missing"
         for offset in range(allowance):
-            result = run_attempt(run_dir, plan, slot, number + offset, tasks[slot.task_id], candidates[slot.candidate_id], jobs)
-            if result["verdict"] != "infra_error":
+            if progress and number + offset > 1:
+                progress("retry", slot=slot)
+            result = run_attempt(run_dir, plan, slot, number + offset, tasks[slot.task_id],
+                                 candidates[slot.candidate_id], jobs, progress)
+            verdict = result["verdict"]
+            if verdict != "infra_error":
                 break
+        if progress:
+            progress("slot_finished", verdict=verdict, reused=not allowance and bool(attempts))
 
     pending = [slot for slot in execution_order(manifest) if not only or slot.candidate_id in only]
+    if progress:
+        progress("start", total=len(pending))
     if jobs == 1:
         for slot in pending:
             run_slot(slot)

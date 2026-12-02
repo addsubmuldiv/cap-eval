@@ -1,0 +1,263 @@
+import json
+import os
+import shlex
+import sys
+
+import pytest
+
+from cap_eval.cli import main
+from cap_eval import quickstart
+from cap_eval.storage import read_json
+
+
+def sample(root):
+    task = root / "tasks" / "one"
+    task.mkdir(parents=True)
+    (task / "prompt.md").write_text("make answer", encoding="utf-8")
+    (task / "task.yaml").write_text("timeout_seconds: 11\nverifier_timeout_seconds: 12\n", encoding="utf-8")
+    (root / "workflow.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "assert os.environ['CAP_EVAL_TIMEOUT_SECONDS'] == '11'\n"
+        "Path('answer').write_text(Path(os.environ['CAP_EVAL_PROMPT_FILE']).read_text())\n",
+        encoding="utf-8",
+    )
+    (root / "verify.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "assert os.environ['CAP_EVAL_TIMEOUT_SECONDS'] == '12'\n"
+        "assert Path(os.environ['CAP_EVAL_WORKSPACE'], 'answer').read_text() == 'make answer'\n"
+        "Path(os.environ['CAP_EVAL_VERDICT_FILE']).write_text('{\"verdict\": \"pass\"}')\n",
+        encoding="utf-8",
+    )
+    config = root / "eval.yaml"
+    config.write_text("workflows:\n  - name: review\n    path: workflow.py\ntasks: tasks\nverifier: verify.py\n",
+                      encoding="utf-8")
+    return config
+
+
+def test_compact_check_run_resume_and_auto(tmp_path, monkeypatch, capsys):
+    config = sample(tmp_path)
+    out = tmp_path / "evaluation"
+    assert main(["check", str(config), "--json"]) == 0
+    check = json.loads(capsys.readouterr().out)
+    assert check["tasks"][0]["timeout_seconds"] == 11
+    assert not out.exists()
+
+    assert main(["run", str(config), "-o", str(out)]) == 0
+    assert main(["run", str(config), "-o", str(out)]) == 0
+    record, = out.glob("trials/*/*/*/*/record.json")
+    assert read_json(record)["verdict"] == "pass"
+    assert read_json(out / "manifest.json")["infra_retries"] == 1
+
+    monkeypatch.chdir(tmp_path)
+    assert main(["auto", "--workflow", "review=workflow.py", "--tasks", "tasks",
+                 "--verifier", "verify.py", "-o", "auto-output"]) == 0
+    assert read_json(tmp_path / "auto-output" / "manifest.json")["fingerprint"] == read_json(out / "manifest.json")["fingerprint"]
+
+
+def test_check_shows_independent_input_errors(tmp_path, capsys):
+    config = tmp_path / "eval.yaml"
+    config.write_text("skills: [missing-skill]\nworkflows:\n  - name: review\n    path: absent.py\n"
+                      "tasks: missing-tasks\nverifier: absent-verifier.py\n", encoding="utf-8")
+    assert main(["check", str(config), "--json"]) == 1
+    issues = json.loads(capsys.readouterr().out)["issues"]
+    assert {item["field"] for item in issues} == {"skills[0]", "workflows[0].path", "tasks", "verifier"}
+
+
+def test_skill_and_baseline_use_isolated_homes_and_stdin(tmp_path, monkeypatch):
+    sample(tmp_path)
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: sample-skill\n---\nUse this.\n", encoding="utf-8")
+    (tmp_path / "verify.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "has_skill = Path(os.environ['CAP_EVAL_WORKSPACE'], 'answer').read_text() == 'True'\n"
+        "assert has_skill == (os.environ['CAP_EVAL_CANDIDATE_ID'] == 'sample-skill')\n"
+        "Path(os.environ['CAP_EVAL_VERDICT_FILE']).write_text('{\"verdict\": \"pass\"}')\n",
+        encoding="utf-8",
+    )
+    cli = tmp_path / "client.py"
+    cli.write_text(
+        "import os, sys\nfrom pathlib import Path\n"
+        "installed = Path(os.environ['CLAUDE_CONFIG_DIR'], 'skills', 'sample-skill', 'SKILL.md').is_file()\n"
+        "prompt = sys.stdin.read()\n"
+        "assert prompt.startswith('make answer') and ('/sample-skill' in prompt) == installed\n"
+        "Path('answer').write_text(str(installed))\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        (tmp_path / "claude.cmd").write_text(f'@"{sys.executable}" "{cli}" %*\n', encoding="utf-8")
+    else:
+        shim = tmp_path / "claude"
+        shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(cli))} \"$@\"\n", encoding="utf-8")
+        shim.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-host-key")
+    monkeypatch.chdir(tmp_path)
+    assert main(["auto", "--skill", "skill", "--harness", "claude-code", "--with-baseline",
+                 "--tasks", "tasks", "--verifier", "verify.py", "-o", "auto-output"]) == 0
+    records = {record["candidate_id"]: record["verdict"] for record in
+               map(read_json, (tmp_path / "auto-output").glob("trials/*/*/*/*/record.json"))}
+    assert records == {"raw-claude-code": "pass", "sample-skill": "pass"}
+
+
+def test_resume_inspects_frozen_id_instead_of_changed_tag(tmp_path, monkeypatch):
+    config = sample(tmp_path)
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write("image: eval:dev\n")
+    calls = []
+    frozen = "sha256:" + "1" * 64
+    tag_value = frozen
+
+    def docker(args):
+        if args[0] == "run":
+            assert args[-1] == "command -v python3"
+            return "python3"
+        target = args[-1]
+        calls.append(target)
+        return tag_value if target == "eval:dev" else target
+
+    monkeypatch.setattr(quickstart, "checked_docker", docker)
+    out = tmp_path / "run"
+    cmd = ["run", str(config), "-o", str(out), "--prepare-only"]
+    assert main(cmd) == 0
+    tag_value = "sha256:" + "2" * 64
+    assert main(cmd) == 0
+    assert calls == ["eval:dev", frozen]
+    assert read_json(out / "manifest.json")["tasks"][0]["sandbox"]["image"] == frozen
+
+
+def test_duplicate_candidate_ids_are_reported_with_other_errors(tmp_path, capsys):
+    config = sample(tmp_path)
+    with config.open("r+", encoding="utf-8") as stream:
+        contents = stream.read()
+        stream.seek(0)
+        stream.write(contents.replace("tasks: tasks", "  - name: Review\n    path: workflow.py\ntasks: tasks")
+                     .replace("verify.py", "missing.py"))
+    assert main(["check", str(config), "--json"]) == 1
+    issues = json.loads(capsys.readouterr().out)["issues"]
+    assert any("Duplicate candidates id: Review" in issue["message"] for issue in issues)
+    assert any(issue["field"] == "verifier" for issue in issues)
+
+
+def test_compact_verifier_cannot_be_part_of_the_candidate_workspace(tmp_path, capsys):
+    config = sample(tmp_path)
+    workspace = tmp_path / "tasks" / "one" / "workspace"
+    workspace.mkdir()
+    (tmp_path / "verify.py").rename(workspace / "verify.py")
+    config.write_text(config.read_text().replace("verifier: verify.py", "verifier: tasks/one/workspace/verify.py"))
+    assert main(["check", str(config), "--json"]) == 1
+    issues = json.loads(capsys.readouterr().out)["issues"]
+    assert any("contains a verifier file" in issue["message"] for issue in issues)
+
+
+def test_terminal_progress_keeps_report_path_on_stdout(tmp_path, monkeypatch, capsys):
+    config = sample(tmp_path)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    out = tmp_path / "run"
+    assert main(["run", str(config), "-o", str(out)]) == 0
+    streams = capsys.readouterr()
+    assert streams.out.strip() == str(out / "report.md")
+    assert "one/review #1  local" in streams.err
+    assert "candidate" in streams.err and "verifier" in streams.err
+    assert "1/1  pass 1" in streams.err
+    assert main(["run", str(config), "-o", str(out)]) == 0
+    assert "reused 1" in capsys.readouterr().err
+
+
+def test_check_rejects_docker_image_without_python(tmp_path, monkeypatch, capsys):
+    config = sample(tmp_path)
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write("image: example:dev\n")
+
+    def docker(args):
+        if args[0] == "image":
+            return "sha256:" + "d" * 64
+        raise quickstart.EvalError("python3 not found")
+
+    monkeypatch.setattr(quickstart, "checked_docker", docker)
+    assert main(["check", str(config), "--json"]) == 1
+    assert any("Install python3" in issue["message"] for issue in json.loads(capsys.readouterr().out)["issues"])
+
+
+def test_check_reports_unavailable_docker_for_standard_config(tmp_path, monkeypatch, capsys):
+    sample(tmp_path)
+    (tmp_path / "workspace").mkdir()
+    image = "sha256:" + "2" * 64
+    config = tmp_path / "standard.yaml"
+    config.write_text(
+        "schema_version: 1\nmodel: local\ntimeout_seconds: 10\n"
+        f"sandbox: {{image: {image}}}\n"
+        "candidates: [{id: review, artifact_ref: v1, entry: ['{python}', '{root}/workflow.py']}]\n"
+        "tasks: [{id: one, prompt: tasks/one/prompt.md, workspace: workspace}]\n",
+        encoding="utf-8",
+    )
+
+    def docker(args):
+        raise FileNotFoundError("no docker")
+
+    monkeypatch.setattr(quickstart, "checked_docker", docker)
+    assert main(["check", str(config), "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["machines"][0]["status"] == "unavailable"
+    assert "Install Docker" in result["issues"][0]["message"]
+
+
+@pytest.mark.parametrize(("network", "extra", "field", "detail"), [
+    ("none", "usage: {metering: openai-relay}\n", "usage", "Set sandbox.network to relay"),
+    ("codex", "usage: {metering: openai-relay}\n", "usage", "Set sandbox.network to relay"),
+    ("relay", "", "credentials", "anthropic-relay"),
+])
+def test_standard_preflight_matches_sandbox_metering_modes(tmp_path, monkeypatch, capsys, network, extra, field, detail):
+    sample(tmp_path)
+    (tmp_path / "workspace").mkdir()
+    image = "sha256:" + "3" * 64
+    config = tmp_path / "standard.yaml"
+    config.write_text(
+        "schema_version: 1\nmodel: local\ntimeout_seconds: 10\n"
+        f"sandbox: {{image: {image}, network: {network}}}\n{extra}"
+        "candidates: [{id: review, artifact_ref: v1, entry: ['{python}', '{root}/workflow.py']}]\n"
+        "tasks: [{id: one, prompt: tasks/one/prompt.md, workspace: workspace}]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(quickstart, "checked_docker", lambda args: image)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-openai-key")
+    assert main(["check", str(config), "--json"]) == 1
+    issues = json.loads(capsys.readouterr().out)["issues"]
+    assert any(issue["field"] == field and detail in issue["message"] for issue in issues)
+
+
+def test_subscription_reuses_login_in_ephemeral_home(tmp_path, monkeypatch):
+    config = sample(tmp_path)
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write("harness: codex\nbaseline: true\nusage: {billing: subscription}\n")
+    auth = tmp_path / "auth.json"
+    auth.write_text('{"tokens":{"access_token":"synthetic-credential"}}', encoding="utf-8")
+    monkeypatch.setenv("CAP_EVAL_CODEX_AUTH_FILE", str(auth))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    cli = tmp_path / "client.py"
+    cli.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "assert 'synthetic-credential' in Path(os.environ['CODEX_HOME'], 'auth.json').read_text()\n"
+        "assert 'OPENAI_API_KEY' not in os.environ\n"
+        "Path('answer').write_text('make answer')\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        (tmp_path / "codex.cmd").write_text(f'@"{sys.executable}" "{cli}" %*\n', encoding="utf-8")
+    else:
+        shim = tmp_path / "codex"
+        shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(cli))} \"$@\"\n", encoding="utf-8")
+        shim.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    out = tmp_path / "run"
+    assert main(["run", str(config), "--only", "raw-codex", "-o", str(out)]) == 1
+    assert not out.exists()
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write("trusted_local_subscription: true\n")
+    assert main(["run", str(config), "--only", "raw-codex", "-o", str(out)]) == 0
+    record, = out.glob("trials/*/*/*/*/record.json")
+    assert read_json(record)["verdict"] == "pass"
+    assert not list(out.rglob("auth.json"))
+    assert "synthetic-credential" not in record.read_text()

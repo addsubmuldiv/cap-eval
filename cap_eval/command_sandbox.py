@@ -334,6 +334,9 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                          and not key.upper().startswith(("ANTHROPIC_", "OPENAI_", "GOOGLE_", "GEMINI_"))}
             forwarded = sorted(inherited)
             settings = (meter or {}) if phase == "candidate" else {}
+            candidate = getattr(context, "candidate", None) or {}
+            if candidate.get("prompt_stdin") and candidate.get("harness") == "codex" and settings.get("metering") == "openai-relay":
+                env["CAP_EVAL_CODEX_HTTP_RELAY"] = "1"
             remote_dir = stack.enter_context(remote.phase_dir(name)) if remote is not None else None
             if remote is not None:
                 uid, gid = remote.remote_ids()
