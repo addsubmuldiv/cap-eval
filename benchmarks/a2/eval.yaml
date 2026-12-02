@@ -13,6 +13,7 @@ pinned_files:
   - verify.py
   - submission_worker.py
   - workflow.sh
+  - ../../scripts/a2_adapter_contract.py
   - ../../scripts/a2-host.sh
   - ../../scripts/a2_container.py
   - ../../scripts/a2_runtime.py

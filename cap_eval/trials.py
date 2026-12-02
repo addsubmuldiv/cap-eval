@@ -225,7 +225,7 @@ def read_attempts(run_dir: Path, manifest: dict, slot: Slot, *, finalize_interru
                 write_json(record_path, record)
         # Older runner records used duration_seconds for the whole adapter command. Its frozen
         # task identifies the clock even when the remote phase receipt was lost.
-        if adapter in ("a2", "fsdp-onboarding") and record.get("source") in ("run", "interrupted"):
+        if adapter and record.get("source") in ("run", "interrupted"):
             if isinstance(record.setdefault("execution", {}), dict):
                 record["execution"].setdefault("duration_scope", "adapter_wall")
         judgment_path = child / "judgment.json"

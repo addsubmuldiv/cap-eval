@@ -246,8 +246,8 @@ def estimate(book: dict, usages: list[dict], expected: int) -> dict:
         samples = usage.get("observations", [])
         requests = usage.get("requests")
         source, provenance = usage.get("source"), usage.get("provenance")
-        controller_zero = ((source == "a2:no_model_call" and provenance == "a2_controller") or
-                           (source == "fsdp:no_model_call" and provenance == "fsdp_controller"))
+        controller_zero = (isinstance(source, str) and source.endswith(":no_model_call")
+                           and isinstance(provenance, str) and provenance.endswith("_controller"))
         free = not usage["by_model"] and not usage.get("reported_amounts") and (
             (source == "benchflow:no_model_call" and provenance != "command_reported")
             or (controller_zero and type(requests) is int and requests == 0)

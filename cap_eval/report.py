@@ -96,8 +96,8 @@ def summarize_duration(records: list[dict], phase: str) -> dict:
 def adapter_wall_clock(execution):
     if execution.get("duration_scope") == "adapter_wall":
         return True
-    # Early archives predate the manifest adapter field. Inspect only the Python script
-    # in the actual candidate invocation, never arbitrary argv text or the candidate name.
+    # Older archives predate duration_scope. Identify host-adapter invocations strictly
+    # through the isolated CapEval adapter launcher rather than specific benchmark scripts.
     argv = execution.get("argv")
     if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv) or len(argv) < 3:
         return False
@@ -107,9 +107,8 @@ def adapter_wall_clock(execution):
     args = argv[2:] if argv[1] == "-I" else argv[1:]
     script = args[0].replace("\\", "/")
     if script.endswith("/cap_eval/adapter_contract.py"):
-        return len(args) >= 3 and args[1] in ("a2", "fsdp-onboarding") and args[2] == "candidate"
-    return (len(args) >= 2 and args[1] == "candidate"
-            and script.endswith(("/scripts/a2_adapter.py", "/benchmarks/fsdp-onboarding/run_trial.py")))
+        return len(args) >= 3 and args[2] == "candidate"
+    return False
 
 
 def trial_timing(record: dict) -> dict:
@@ -602,8 +601,8 @@ def pricing_markdown(report: dict) -> list[str]:
 
 
 def condition_text(keys):
-    names = {"external_judgment": "含外部导入或人工判定的尝试", "mixed_verifier": "部分观测依赖被测进程上报（A2 为启动、dtype 和设备）",
-             "cooperative_verifier": "验收指标依赖被测训练进程上报", "host_dependencies_unrecorded": "宿主依赖记录不全",
+    names = {"external_judgment": "含外部导入或人工判定的尝试", "mixed_verifier": "部分观测依赖被测进程上报",
+             "cooperative_verifier": "验收指标依赖被测进程上报", "host_dependencies_unrecorded": "宿主依赖记录不全",
              "docker_host_unrecorded": "缺少 Docker 宿主记录", "forwarded_env_unverified": "宿主传入的变量只记录了名称",
              "jobs_unrecorded": "缺少并发上限记录", "jobs": "并发上限不同", "timing_unrecorded": "缺少尝试耗时",
              "interrupted_attempt": "含中断后恢复的尝试",

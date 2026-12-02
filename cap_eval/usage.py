@@ -247,8 +247,8 @@ def route_usage(usage: dict, settings: dict) -> dict:
         return usage
     observations = [route_observation(sample, settings) for sample in usage["observations"]]
     result = {**usage, "observations": observations, "by_model": by_model(observations)}
-    # A2's host relay predates provider settings. Recover a missing input total only when
-    # its per-request ledger independently proves all generation requests were accounted for.
+    # Legacy host relays predate provider settings. Recover a missing input total only when
+    # their per-request ledger independently proves all generation requests were accounted for.
     if (usage["source"] == "anthropic_gateway" and usage.get("requests")
             and usage.get("complete_requests", 0) + usage.get("non_billable_requests", 0) == usage["requests"]
             and any(sample["input_tokens"] is None for sample in usage["observations"])

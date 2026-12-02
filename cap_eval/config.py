@@ -239,7 +239,7 @@ def load_tasks(config: dict, config_dir: Path, sources: dict) -> list[dict]:
             task["resources"] = sorted(set(names))
         adapter = entry.get("adapter", suite.get("adapter", config.get("adapter")))
         if adapter is not None:
-            if adapter not in ("a2", "fsdp-onboarding") or sandbox or backend != "command":
+            if not isinstance(adapter, str) or not SAFE_ID.fullmatch(adapter) or sandbox or backend != "command":
                 raise EvalError(f"Unsupported {prefix} host adapter")
             task["adapter"] = adapter
         if "pinned_files" in entry:

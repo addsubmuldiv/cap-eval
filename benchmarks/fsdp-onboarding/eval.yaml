@@ -17,6 +17,7 @@ environment:
   evaluation_protocol: post-delivery
 pinned_files:
   - run_trial.py
+  - run_trial_contract.py
   - isolation.py
   - workflow_tools.py
   - ../../cap_eval/sandbox_network.py

@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import zipfile
 
 import pytest
 import yaml
@@ -14,6 +15,7 @@ from cap_eval.storage import EvalError
 
 
 ROOT = Path(__file__).resolve().parents[1]
+ENTRIES = {"a2": Path("scripts/a2_adapter.py"), "fsdp-onboarding": Path("benchmarks/fsdp-onboarding/run_trial.py")}
 
 
 def checkout(target, suites):
@@ -22,7 +24,7 @@ def checkout(target, suites):
         shutil.copytree(ROOT / "benchmarks" / name, dest, ignore=shutil.ignore_patterns("__pycache__", "eval.local*.yaml"))
     shutil.copytree(ROOT / "cap_eval", target / "cap_eval", ignore=shutil.ignore_patterns("__pycache__"))
     (target / "scripts").mkdir()
-    for name in ("a2_adapter.py", "a2-host.sh", "a2_container.py", "a2_runtime.py"):
+    for name in ("a2_adapter.py", "a2_adapter_contract.py", "a2-host.sh", "a2_container.py", "a2_runtime.py"):
         shutil.copyfile(ROOT / "scripts" / name, target / "scripts" / name)
     shutil.copyfile(ROOT / "pyproject.toml", target / "pyproject.toml")
     return target
@@ -42,14 +44,14 @@ def write(path, value):
 
 
 @pytest.mark.parametrize("name", ["a2", "fsdp-onboarding"])
-def test_matching_checkout_uses_isolated_official_adapter(tmp_path, name):
+def test_matching_checkout_uses_isolated_external_adapter(tmp_path, name):
     root, path, config = settings(tmp_path, name)
     plan = load_plan(write(path, config))
     argv = plan.manifest["candidates"][0]["entry"]
-    expanded = [sys.executable, str(root / contract.ENTRIES[name]), *argv[2:]]
+    script = (root / ENTRIES[name]).resolve()
+    expanded = [sys.executable, str(script), *argv[2:]]
     actual = contract.trusted_adapter_argv(name, expanded)
-    assert actual == [sys.executable, "-I", str(Path(contract.__file__).resolve()), name, *argv[2:]]
-    assert str(root) not in " ".join(actual)
+    assert actual == [sys.executable, "-I", str(Path(contract.__file__).resolve()), str(script), *argv[2:]]
 
 
 @pytest.mark.parametrize("name,meter,gateway,accepted", [
@@ -72,15 +74,15 @@ def test_specialized_meter_must_observe_the_actual_model_channel(tmp_path, name,
 
 
 @pytest.mark.parametrize("defect", ["interpreter", "file", "phase", "verifier_args", "verifier_file",
-                                    "missing_control", "changed_control", "changed_entry", "kind", "env"])
-def test_rejects_untrusted_fsdp_adapter_at_plan_time(tmp_path, defect):
+                                    "missing_control", "missing_contract_pin", "kind", "env"])
+def test_rejects_invalid_fsdp_adapter_contract_at_plan_time(tmp_path, defect):
     root, path, config = settings(tmp_path, "fsdp-onboarding")
     entry = config["candidates"][0]["entry"]
     if defect == "interpreter":
         entry[0] = "python"
     elif defect == "file":
         helper = path.with_name("other.py")
-        helper.write_bytes((root / contract.ENTRIES["fsdp-onboarding"]).read_bytes())
+        helper.write_bytes((root / ENTRIES["fsdp-onboarding"]).read_bytes())
         entry[1] = str(helper)
     elif defect == "phase":
         entry[2] = "verify"
@@ -90,10 +92,8 @@ def test_rejects_untrusted_fsdp_adapter_at_plan_time(tmp_path, defect):
         config["verifier"].append("raw")
     elif defect == "missing_control":
         config["pinned_files"].remove("isolation.py")
-    elif defect == "changed_control":
-        path.with_name("isolation.py").write_text("# different release\n", encoding="utf-8")
-    elif defect == "changed_entry":
-        (root / contract.ENTRIES["fsdp-onboarding"]).write_text("# different entry\n", encoding="utf-8")
+    elif defect == "missing_contract_pin":
+        config["pinned_files"].remove("run_trial_contract.py")
     elif defect == "kind":
         config["candidates"][0]["kind"] = "native"
     elif defect == "env":
@@ -124,15 +124,10 @@ def test_a2_option_boundary_preserves_container_cli_and_rejects_host_execution(t
 
 def test_a2_task_workspace_and_controller_fixture_agree(tmp_path):
     root, path, config = settings(tmp_path, "a2")
-    fixture = root / "benchmarks/a2/fixture"
     elsewhere = root / "other-input"
     elsewhere.mkdir()
     config["tasks"][0]["workspace"] = str(elsewhere)
     with pytest.raises(EvalError, match="reference fixture"):
-        load_plan(write(path, config))
-    config["tasks"][0]["workspace"] = "fixture"
-    (fixture / "bias_relu.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(EvalError, match="differs from the installed"):
         load_plan(write(path, config))
 
 
@@ -161,16 +156,68 @@ def test_specialized_adapters_only_accept_artifacts_they_deploy(tmp_path):
     assert next(c for c in plan.manifest["candidates"] if c["kind"] == "skill")["artifact"]["sha256"]
 
 
+def test_generic_third_party_adapter_plugs_in_without_core_changes(tmp_path):
+    suite = tmp_path / "custom-suite"
+    fixture = suite / "fixture"
+    fixture.mkdir(parents=True)
+    (suite / "prompt.md").write_text("Solve a domain task.", encoding="utf-8")
+    (suite / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (suite / "controller.py").write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "phase = sys.argv[1]\n"
+        "if phase == 'candidate':\n"
+        "    Path(os.environ['CAP_EVAL_ATTEMPT_DIR'], 'candidate-timing.json').write_text(json.dumps({'agent_wall_seconds': 1.5}))\n"
+        "    Path(os.environ['CAP_EVAL_USAGE_FILE']).write_text(json.dumps({'source': 'custom:no_model_call', 'provenance': 'custom_controller', 'coverage': 'complete', 'requests': 0, 'by_model': {}}))\n"
+        "else:\n"
+        "    Path(os.environ['CAP_EVAL_VERDICT_FILE']).write_text(json.dumps({'verdict': 'pass', 'reason': 'ok', 'isolation': {'engine': 'docker', 'image': 'sha256:' + '1'*64, 'verifier': 'separate-container', 'host_dependencies': {'tool_sha256': '2'*64}}}))\n",
+        encoding="utf-8",
+    )
+    (suite / "controller_contract.py").write_text(
+        "from cap_eval.storage import EvalError\n"
+        "ADAPTER_NAME = 'custom-domain'\n"
+        "CONTROLS = ('controller.py', 'controller_contract.py', 'helper.py')\n"
+        "PASS_ENV = {'CUSTOM_TOKEN'}\n"
+        "CANDIDATE_ONLY_ENV = ('CUSTOM_TOKEN',)\n"
+        "def check_arguments(args, phase, candidate=None):\n"
+        "    if args != [phase]:\n"
+        "        raise EvalError('invalid custom adapter args')\n",
+        encoding="utf-8",
+    )
+    config = {
+        "schema_version": 1,
+        "adapter": "custom-domain",
+        "model": "test-model",
+        "timeout_seconds": 30,
+        "pass_env": ["CUSTOM_TOKEN"],
+        "pinned_files": ["controller.py", "controller_contract.py", "helper.py"],
+        "candidates": [{"id": "arm", "artifact_ref": "v1", "entry": ["{python}", "{root}/controller.py", "candidate"]}],
+        "tasks": [{"id": "case-1", "prompt": "prompt.md", "workspace": "fixture",
+                   "verifier": ["{python}", "{root}/controller.py", "verify"]}],
+    }
+    plan = load_plan(write(suite / "eval.yaml", config))
+    assert plan.manifest["tasks"][0]["adapter"] == "custom-domain"
+    script = (suite / "controller.py").resolve()
+    argv = contract.trusted_adapter_argv("custom-domain", [sys.executable, str(script), "candidate"])
+    assert argv[:3] == [sys.executable, "-I", str(Path(contract.__file__).resolve())]
+    assert argv[3:] == [str(script), "candidate"]
+
+    # Reject contract name mismatch.
+    config["adapter"] = "wrong-name"
+    with pytest.raises(EvalError, match="does not match declared adapter"):
+        load_plan(write(suite / "eval.yaml", config))
+
+
 def test_public_workspace_cannot_include_grader_and_benchflow_uses_native_prompt(tmp_path):
     fixture = tmp_path / "fixtures"
     fixture.mkdir()
     (fixture / "grader.py").write_text("pass")
     (tmp_path / "prompt").write_text("Make an artifact")
-    config = {"schema_version":1, "timeout_seconds": 15, "model":"local",
-              "sandbox":{"image":"sha256:" + "a"*64},
-              "candidates":[{"id":"tool","artifact_ref":"v1","entry":["candidate"]}],
-              "tasks":[{"id":"case","prompt":"prompt","workspace":"fixtures",
-                        "verifier":["{python}","{root}/fixtures/grader.py"]}]}
+    config = {"schema_version": 1, "timeout_seconds": 15, "model": "local",
+              "sandbox": {"image": "sha256:" + "a" * 64},
+              "candidates": [{"id": "tool", "artifact_ref": "v1", "entry": ["candidate"]}],
+              "tasks": [{"id": "case", "prompt": "prompt", "workspace": "fixtures",
+                        "verifier": ["{python}", "{root}/fixtures/grader.py"]}]}
     path = tmp_path / "eval.yaml"
     with pytest.raises(EvalError, match="contains a verifier file"):
         load_plan(write(path, config))
@@ -204,45 +251,40 @@ def test_public_workspace_cannot_include_grader_and_benchflow_uses_native_prompt
         load_plan(write(path, config))
 
 
-def test_wheel_loads_an_external_checkout_and_runs_its_own_copy(tmp_path):
-    source = checkout(tmp_path / "source", contract.ENTRIES)
+def test_wheel_ships_domain_agnostic_core_and_runs_external_adapters(tmp_path):
+    source = checkout(tmp_path / "source", ENTRIES)
     wheels, installed = tmp_path / "wheels", tmp_path / "installed"
     pip = [sys.executable, "-m", "pip", "--disable-pip-version-check"]
     for cmd in ([*pip, "wheel", "--no-index", "--no-deps", "--no-build-isolation", "--wheel-dir", str(wheels), str(source)],
                 [*pip, "install", "--no-index", "--no-deps", "--find-links", str(wheels), "--target", str(installed), "cap-eval"]):
         built = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=90)
         assert built.returncode == 0, built.stderr
+    wheel_path, = wheels.glob("cap_eval-*.whl")
+    with zipfile.ZipFile(wheel_path) as archive:
+        members = archive.namelist()
+    assert not any("fsdp" in member.lower() or "a2" in member.lower() for member in members)
     program = """
 import json, os, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from cap_eval import adapter_contract as ac
 from cap_eval.config import load_plan
-from cap_eval.storage import EvalError
 installed, source = map(Path, sys.argv[1:])
-official = ac.reference_root()
-assert official.is_relative_to(installed) and not official.is_relative_to(source), official
+entries = {"a2": "scripts/a2_adapter.py", "fsdp-onboarding": "benchmarks/fsdp-onboarding/run_trial.py"}
 out = []
-for suite in ac.ENTRIES:
+for suite, rel in entries.items():
     path = source / "benchmarks" / suite / "eval.yaml"
     plan = load_plan(path)
     candidate = plan.manifest["candidates"][0]["entry"]
-    commands = ac.trusted_adapter_argv(suite, [sys.executable, str(source / ac.ENTRIES[suite]), *candidate[2:]])
+    commands = ac.trusted_adapter_argv(suite, [sys.executable, str(source / rel), *candidate[2:]])
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CAP_EVAL_", "FSDP_"))}
     child = subprocess.run(commands, cwd=source, env=env, capture_output=True, text=True, timeout=20)
     assert child.returncode == 70 and "Traceback" not in child.stderr, child.stderr
     out.append(suite)
-(source / ac.ENTRIES["fsdp-onboarding"]).write_text("# divergent checkout", encoding="utf-8")
-try:
-    load_plan(source / "benchmarks/fsdp-onboarding/eval.yaml")
-except EvalError:
-    pass
-else:
-    raise AssertionError("An external checkout with a different launcher was trusted")
 print(json.dumps(out))
 """
     result = subprocess.run([sys.executable, "-I", "-c", program, str(installed), str(source)],
                             cwd=tmp_path, env={**os.environ, "PIP_NO_INDEX": "1"},
                             capture_output=True, text=True, timeout=90)
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == list(contract.ENTRIES)
+    assert json.loads(result.stdout) == list(ENTRIES)

@@ -37,8 +37,7 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
     attempts = [r for r in rows if r["verdict"] != "missing"] if attempts is None else attempts
     levels, runtime_ids, jobs, timing_bases = set(), set(), set(), set()
     models, unconfirmed, routes, gaps, meter_gaps = set(), set(), {}, set(), set()
-    environment = manifest.get("environment", {})
-    fsdp = task.get("adapter") == "fsdp-onboarding" or "training_source" in environment
+    has_adapter = bool(task.get("adapter"))
     native_budget = task["backend"] == "benchflow" and bool(task.get("benchflow_target", {}).get("sha256"))
     if not valid:
         gaps.add("missing_valid_trials")
@@ -73,7 +72,6 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
         else:
             timing_bases.add("agent" if "agent_wall_seconds" in timing or task["backend"] == "benchflow" else "command")
         worker = row.get("launch_evidence_source") == "submission_worker"
-        a2 = task.get("adapter") == "a2" or worker or "model_channel" in receipt
         if row.get("evidence_trust") == "mixed" or worker:
             gaps.add("mixed_verifier")
         elif row.get("evidence_trust") == "cooperative":
@@ -81,9 +79,10 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
         if task["backend"] == "benchflow" and not receipt.get("image"):
             gaps.add("backend_image_unrecorded")
         dependencies = receipt["host_dependencies"] if isinstance(receipt.get("host_dependencies"), dict) else {}
-        if (fsdp and not dependencies) or (a2 and dependencies.get("coverage") != "complete"):
-            gaps.add("host_dependencies_unrecorded")
-        if receipt.get("engine") == "docker" and not (fsdp or a2):
+        if has_adapter or "host_dependencies" in receipt:
+            if not dependencies or ("coverage" in dependencies and dependencies.get("coverage") != "complete"):
+                gaps.add("host_dependencies_unrecorded")
+        if receipt.get("engine") == "docker" and not has_adapter and "host_dependencies" not in receipt:
             if not receipt.get("docker_host"):
                 gaps.add("docker_host_unrecorded")
             if receipt.get("forwarded_env"):

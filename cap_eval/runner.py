@@ -90,17 +90,26 @@ def expand_command(argv: list[str], context: ExecutionContext, usage: Path, verd
     return expanded
 
 
-def child_env(context: ExecutionContext, usage: Path, verdict: Path, timeout: int, phase: str, pass_env=()) -> dict:
+def child_env(
+    context: ExecutionContext, usage: Path, verdict: Path, timeout: int, phase: str, pass_env=(),
+    *, candidate_only_env=(), candidate_home_defaults=None, host_system_env=None,
+) -> dict:
     system = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE", "LANG", "LC_ALL",
               "LD_LIBRARY_PATH", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
     allowed = {key.upper() for key in (*system, *pass_env)}
     inherited = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    for key in (host_system_env or {}).get(os.name, ()):
+        if key in os.environ:
+            inherited[key] = os.environ[key]
     if phase == "verifier":
+        blocked = {key.upper() for key in candidate_only_env}
         inherited = {k: v for k, v in inherited.items()
                      if not k.upper().startswith(("ANTHROPIC_", "OPENAI_", "GOOGLE_", "GEMINI_"))
-                     and k not in ("FSDP_CODEX_AUTH", "CAP_EVAL_A2_CODEX_AUTH")}
-    if phase == "candidate" and "FSDP_CODEX_AUTH" in pass_env and "FSDP_CODEX_AUTH" not in inherited:
-        inherited["FSDP_CODEX_AUTH"] = str(Path.home() / ".codex/auth.json")
+                     and k.upper() not in blocked}
+    if phase == "candidate":
+        for key, relative in (candidate_home_defaults or {}).items():
+            if key in pass_env and key not in inherited:
+                inherited[key] = str(Path.home() / relative)
     home = context.attempt_dir / f"{phase}-home"
     dirs = {"HOME": home, "USERPROFILE": home, "CODEX_HOME": home / ".codex",
             "CLAUDE_CONFIG_DIR": home / ".claude", "XDG_CONFIG_HOME": home / ".config",
@@ -141,9 +150,13 @@ def run_command(
     started = time.monotonic()
     usage, verdict = phase_paths(context, phase)
     expanded = expand_command(argv, context, usage, verdict)
+    adapter_options = {"managed_metering": (), "candidate_only_env": (), "candidate_home_defaults": {}, "host_system_env": {}}
     if adapter:
-        from .adapter_contract import trusted_adapter_argv
+        from .adapter_contract import adapter_runtime_options, contract_path, trusted_adapter_argv
+        script = Path(expanded[1]) if len(expanded) > 1 else None
         expanded = trusted_adapter_argv(adapter, expanded)
+        if script is not None and contract_path(script).is_file():
+            adapter_options = adapter_runtime_options(script)
     outcome = {"argv": expanded, "status": "exited", "returncode": None}
     directory = context.attempt_dir
     try:
@@ -154,10 +167,12 @@ def run_command(
             ExitStack() as resources,
         ):
             options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
-            env = child_env(context, usage, verdict, timeout, phase, pass_env)
-            if adapter == "a2" and os.name == "nt" and "ProgramData" in os.environ:
-                # Windows OpenSSH requires this system directory even with the launcher's private HOME.
-                env["ProgramData"] = os.environ["ProgramData"]
+            env = child_env(
+                context, usage, verdict, timeout, phase, pass_env,
+                candidate_only_env=adapter_options["candidate_only_env"],
+                candidate_home_defaults=adapter_options["candidate_home_defaults"],
+                host_system_env=adapter_options["host_system_env"],
+            )
             if phase == "candidate" and context.artifact and not adapter:
                 target = skill_installation(context.candidate or {}, context.artifact, Path(env["HOME"]), local=True)
                 if target is not None:
@@ -165,12 +180,12 @@ def run_command(
                     outcome["skill_installation"] = {"harness": context.candidate["harness"], "name": target.name,
                                                      "path": str(target), "method": "copy", "trigger_status": "unknown"}
             protocol = (meter or {}).get("metering")
-            if protocol and (not adapter or (adapter == "a2" and protocol == "anthropic-relay")):
+            if protocol and (not adapter or protocol in adapter_options["managed_metering"]):
                 keys = {"anthropic-relay": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"),
                         "openai-relay": ("OPENAI_API_KEY", "OPENAI_BASE_URL"),
                         "gemini-relay": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_BASE_URL", "GOOGLE_GEMINI_BASE_URL")}
                 env.update({key: os.environ[key] for key in keys[protocol] if key in os.environ})
-                # A2 forwards its own relay over SSH and archives its ledger on this host.
+                # Host adapters that declare managed_metering operate their own relay and ledger.
                 if not adapter:
                     env = resources.enter_context(local_metering(env, directory, usage, protocol=protocol,
                                                   provider=meter.get("provider"), model_aliases=meter.get("model_aliases"),
@@ -238,7 +253,7 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
                            overhead=manifest.get("adapter_overhead_seconds", 0) if phase == "candidate" and task.get("adapter") else 0)
 
     execution = execute(candidate["entry"], candidate["entry_files"], "candidate", manifest["timeout_seconds"])
-    if task.get("adapter") in ("a2", "fsdp-onboarding"):
+    if task.get("adapter"):
         execution["duration_scope"] = "adapter_wall"
     timing_file = context.attempt_dir / "candidate-timing.json"
     phases = read_json(timing_file) if task.get("adapter") and timing_file.is_file() else {}
@@ -263,14 +278,15 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     else:
         usage = candidate_usage(context.attempt_dir, context.model, settings, partial=execution["status"] != "exited",
                                 trusted_file=bool(task.get("adapter")))
-    if not capture and task.get("adapter") and usage.get("source") in ("codex", "claude-code", "codex_rollouts", "mindspeed_codex_native"):
-        usage["provenance"] = "native_cli"
-    elif task.get("adapter") == "a2" and usage.get("source") == "anthropic_gateway":
-        usage["provenance"] = "host_relay"
+    if not capture and task.get("adapter"):
+        if usage.get("source") in ("codex", "claude-code", "codex_rollouts", "mindspeed_codex_native"):
+            usage["provenance"] = "native_cli"
+        elif str(usage.get("source", "")).endswith("_gateway"):
+            usage["provenance"] = "host_relay"
     isolation = {"engine": "local-process", "home": "per-phase", "filesystem": "host", "network": "host"}
     result = {"usage": usage, "execution": execution, "isolation": isolation}
     installation = execution.get("skill_installation")
-    if task.get("adapter") == "fsdp-onboarding" and (context.attempt_dir / "skill-installation.json").is_file():
+    if task.get("adapter") and (context.attempt_dir / "skill-installation.json").is_file():
         installation = read_json(context.attempt_dir / "skill-installation.json")
     if installation:
         result["activation"] = skill_activation(installation, execution["argv"], context.attempt_dir / "candidate.stdout.log")
@@ -376,7 +392,7 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
         else:
             result["prompt_sha256"] = prompt_digest
             effective = directory / "effective-prompt.txt"
-            if task.get("adapter") == "fsdp-onboarding" and effective.is_file():
+            if task.get("adapter") and effective.is_file():
                 result["effective_prompt_sha256"] = file_digest(effective)
     except Exception as exc:
         write_text(directory / "runner-error.log", traceback.format_exc())

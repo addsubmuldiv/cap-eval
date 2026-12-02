@@ -17,29 +17,3 @@ include = ["cap_eval*"]
 
 [tool.setuptools.package-data]
 cap_eval = ["official-prices.json", "litellm-snapshot.json"]
-
-[tool.setuptools.data-files]
-"share/cap-eval/adapters/scripts" = ["scripts/a2_adapter.py", "scripts/a2-host.sh", "scripts/a2_container.py", "scripts/a2_runtime.py"]
-"share/cap-eval/adapters/cap_eval" = [
-    "cap_eval/__init__.py", "cap_eval/metering.py", "cap_eval/native_usage.py", "cap_eval/relay_protocols.py",
-    "cap_eval/sandbox_network.py", "cap_eval/storage.py", "cap_eval/usage.py",
-]
-"share/cap-eval/adapters/benchmarks/a2" = [
-    "benchmarks/a2/workflow.sh", "benchmarks/a2/verify.py", "benchmarks/a2/submission_worker.py",
-]
-"share/cap-eval/adapters/benchmarks/a2/fixture" = ["benchmarks/a2/fixture/bias_relu.py", "benchmarks/a2/fixture/bias_relu.json"]
-"share/cap-eval/adapters/benchmarks/fsdp-onboarding" = [
-    "benchmarks/fsdp-onboarding/run_trial.py",
-    "benchmarks/fsdp-onboarding/isolation.py", "benchmarks/fsdp-onboarding/workflow_tools.py",
-    "benchmarks/fsdp-onboarding/inputs.py", "benchmarks/fsdp-onboarding/verify.py",
-    "benchmarks/fsdp-onboarding/observe.py", "benchmarks/fsdp-onboarding/observer_support.py",
-    "benchmarks/fsdp-onboarding/template_audit.py",
-    "benchmarks/fsdp-onboarding/preflight.py", "benchmarks/fsdp-onboarding/prepare_cases.py",
-    "benchmarks/fsdp-onboarding/recipe.py", "benchmarks/fsdp-onboarding/native_launch.py",
-    "benchmarks/fsdp-onboarding/freeze.py", "benchmarks/fsdp-onboarding/weights.py", "benchmarks/fsdp-onboarding/reduce_checkpoint.py",
-]
-"share/cap-eval/adapters/benchmarks/fsdp-onboarding/recipes" = [
-    "benchmarks/fsdp-onboarding/recipes/matrix.yaml",
-    "benchmarks/fsdp-onboarding/recipes/text.yaml",
-    "benchmarks/fsdp-onboarding/recipes/minicpmv-full.yaml",
-]
