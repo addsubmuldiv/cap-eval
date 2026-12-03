@@ -97,6 +97,9 @@ def assess_message(message, workspace, tools, original):
     pending = {"verdict": "pending", "reason": "The reviewer did not provide a verdict with verifiable evidence."}
     if not isinstance(message, str) or len(message) > 32_768:
         return pending
+    fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", message.strip(), re.IGNORECASE | re.DOTALL)
+    if fenced:
+        message = fenced[1]
     try:
         response = json.loads(message)
     except (ValueError, RecursionError):

@@ -113,7 +113,8 @@ def test_phase_mounts_and_host_owned_metering(context, monkeypatch, tmp_path):
     assert all(command[command.index("--entrypoint") + 1] == "python3" for command in creates)
 
 
-def test_reviewer_has_readonly_submission_private_skill_and_separate_relay(context, monkeypatch, tmp_path):
+@pytest.mark.parametrize("leased", [False, True])
+def test_reviewer_has_readonly_submission_private_skill_and_separate_relay(context, monkeypatch, tmp_path, leased):
     skill = tmp_path / "skill"
     skill.mkdir()
     (skill / "SKILL.md").write_text("---\nname: separate-review\n---\nReview.\n", encoding="utf-8")
@@ -121,6 +122,14 @@ def test_reviewer_has_readonly_submission_private_skill_and_separate_relay(conte
     context.candidate = {"harness": "codex", "prompt_stdin": True}
     creates = []
     routes = []
+    spec = {
+        "image": IMAGE, "network": "relay", "devices": ["/dev/davinci0"], "device_groups": "auto",
+        "env": {"ASCEND_RT_VISIBLE_DEVICES": "0", "NVIDIA_VISIBLE_DEVICES": "all",
+                "CUDA_VISIBLE_DEVICES": "0", "TRAINING_ENV": "/opt/toolchain"},
+    }
+    lease = object()
+    if leased:
+        spec.update(_lease=lease, _lease_token="a" * 32, _card_keys=["nvidia:card-0"], _gpus=["card-0"])
 
     def network(mode, args, stack, context, meter, capture, inherited, **kwargs):
         routes.append((mode, meter))
@@ -129,13 +138,14 @@ def test_reviewer_has_readonly_submission_private_skill_and_separate_relay(conte
     def execute(create, name, image, env, timeout, stdin, stdout, stderr, outcome, clocks, **kwargs):
         creates.append(create)
         assert stdin.read() == b"public"
+        assert kwargs.get("lease") is (lease if leased else None)
         outcome["returncode"] = 0
 
     monkeypatch.setattr(sandbox, "network_args", network)
     monkeypatch.setattr(sandbox, "execute_container", execute)
     monkeypatch.setattr(sandbox, "docker_host", lambda remote: None)
     outcome = sandbox.run_docker_phase(["codex", "exec", "-"], [], context, "reviewer", 2,
-                                       sandbox={"image": IMAGE, "network": "relay"},
+                                       sandbox=spec,
                                        meter={"metering": "openai-relay"}, review_skills=[(skill, profile)])
     assert outcome["returncode"] == 0
     create, = creates
@@ -144,6 +154,12 @@ def test_reviewer_has_readonly_submission_private_skill_and_separate_relay(conte
     assert create[create.index("--workdir") + 1] == "/tmp"
     assert routes == [("relay", {"metering": "openai-relay"})]
     assert "CAP_EVAL_CODEX_HTTP_RELAY=1" in create
+    assert not {"--device", "--gpus", "--group-add"}.intersection(create)
+    assert all(not arg.startswith("capeval.cards=") for arg in create)
+    assert ("capeval.lease=" + "a" * 32 in create) is leased
+    assert {"NVIDIA_VISIBLE_DEVICES=void", "ASCEND_RT_VISIBLE_DEVICES=", "CUDA_VISIBLE_DEVICES=",
+            "TRAINING_ENV=/opt/toolchain"}.issubset(create)
+    assert "devices" not in outcome["isolation"] and spec["devices"] == ["/dev/davinci0"]
 
 
 def test_review_docker_create_and_attach_share_the_deadline(monkeypatch):

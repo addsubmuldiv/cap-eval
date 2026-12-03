@@ -100,6 +100,22 @@ def test_private_rubric_in_candidate_inputs_is_rejected(configured):
     assert any("private" in issue["message"] for issue in check.issues)
 
 
+@pytest.mark.parametrize(("message", "expected"), [
+    ("```json\n{verdict}\n```", "pass"),
+    (" \n```\r\n{verdict}\r\n```\n", "pass"),
+    ("Explanation\n```json\n{verdict}\n```", "pending"),
+    ("```json\n{verdict}\n```\nExplanation", "pending"),
+    ("```python\n{verdict}\n```", "pending"),
+])
+def test_review_accepts_only_a_whole_message_json_fence(tmp_path, message, expected):
+    result = {"verdict": "pass", "reason": "The check passed", "citations": ["tool:tests"]}
+    assert reviewer.assess_message(message.format(verdict=json.dumps(result)), tmp_path, {"tests"}, tmp_path)[
+        "verdict"] == expected
+    result["citations"] = ["tool:unknown"]
+    assert reviewer.assess_message(message.format(verdict=json.dumps(result)), tmp_path, {"tests"}, tmp_path)[
+        "verdict"] == "pending"
+
+
 def test_compare_detects_review_spec_and_actual_model_changes(configured):
     root, config = configured
     manifest = quickstart.preflight(config, root, credentials=False).require_plan().manifest

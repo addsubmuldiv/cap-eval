@@ -20,10 +20,11 @@ from ..storage import EvalError, path_digest
 from ..accounting.usage import usage_settings
 
 
+CONTAINER_OPTIONS = ("shm_size", "pids_limit", "tmpfs_exec", "init_shell", "env")
 COMPACT_FIELDS = {
     "skills", "workflows", "tasks", "verifier", "baseline", "harness", "machines", "image", "mounts",
     "defaults", "model", "pricing", "repeats", "infra_retries", "schedule", "pinned_files", "usage",
-    "verifier_inputs", "cache_policy", "trusted_local_subscription", "resource_wait_seconds",
+    "verifier_inputs", "cache_policy", "trusted_local_subscription", "resource_wait_seconds", *CONTAINER_OPTIONS,
 }
 BUDGETS = {"cards": 0, "timeout_seconds": 600, "verifier_timeout_seconds": 60}
 HARNESSES = {"codex": ("codex", "openai-relay"), "claude-code": ("claude", "anthropic-relay")}
@@ -199,8 +200,8 @@ def resolve_runtime(config, check, existing, *, connections, dynamic):
     if len(machines) != len(set(host["host"] for host in check.machines)) and len(check.machines) == len(machines):
         check.issue("machines", "Use each machine address once.")
     if "image" not in config:
-        if config.get("mounts") or config.get("verifier_inputs"):
-            check.issue("image", "Read-only mounts and private verifier inputs require a Docker image.")
+        if config.get("mounts") or config.get("verifier_inputs") or any(key in config for key in CONTAINER_OPTIONS):
+            check.issue("image", "Container options, read-only mounts and private verifier inputs require a Docker image.")
         return None
     mounts = config.get("mounts", [])
     if isinstance(mounts, list) and sys.platform == "linux":
@@ -539,6 +540,8 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
     machines_value = config.get("machines", ["local"])
     dynamic = any(task.get("cards") for task in tasks) or machines_value != ["local"]
     sandbox = resolve_runtime(config, check, existing, connections=connections or {}, dynamic=dynamic)
+    if sandbox is not None:
+        sandbox.update({key: config[key] for key in CONTAINER_OPTIONS if key in config})
     needs_harness = bool(config.get("skills")) or config.get("baseline") is True
     template = native_template(config, sandbox, check, existing) if needs_harness and not any(
         issue["field"] in ("image", "harness") for issue in check.issues) else {}

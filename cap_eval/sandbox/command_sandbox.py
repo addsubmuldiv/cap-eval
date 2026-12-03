@@ -112,6 +112,15 @@ def apply_init_shell(args: list[str], init_shell: str | None) -> list[str]:
     return ["/bin/bash", "-c", f"{init_shell} && exec \"$@\"", "capeval-init", *args]
 
 
+def container_limit_flags(sandbox):
+    tmp_mode = "rw,exec" if sandbox.get("tmpfs_exec") else "rw"
+    flags = [f"--pids-limit={sandbox.get('pids_limit', 1024)}",
+             "--tmpfs", f"/tmp:{tmp_mode},nosuid,nodev,mode=1777"]
+    if shm_size := sandbox.get("shm_size"):
+        flags.extend(("--shm-size", shm_size))
+    return flags
+
+
 def output_receipt(source: Path, destination: Path, *, self_report=False) -> None:
     try:
         mode = checked_mode(source)
@@ -335,14 +344,17 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
         remote = sandbox.get("_host")
         if remote is None and host_spec != "local":
             remote = parse_remote_host(host_spec, remote_root=sandbox.get("remote_root"), relay_port=sandbox.get("relay_port"))
+        if phase == "reviewer":
+            from .resource_pool import NO_ACCELERATORS
+
+            # Keep the lease token for fenced Docker creation and cleanup.
+            sandbox = {**sandbox, "devices": [], "device_groups": "none", "_gpus": [], "_card_keys": [],
+                       "env": {**sandbox.get("env", {}), **NO_ACCELERATORS}}
         devices = list(sandbox.get("devices", ()))
         device_groups = sandbox.get("device_groups", "none")
         extra_mounts = list(sandbox.get("mounts", ()))
         static_env = dict(sandbox.get("env", {}))
         init_shell = sandbox.get("init_shell")
-        shm_size = sandbox.get("shm_size")
-        pids_limit = sandbox.get("pids_limit", 1024)
-        tmpfs_exec = bool(sandbox.get("tmpfs_exec", False))
         name = f"capeval-{phase}-{uuid4().hex}"
         with ExitStack() as stack:
             stage = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="capeval-output-")))
@@ -379,17 +391,14 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                                                **network_kwargs)
             if phase == "candidate" and mode == "relay" and web_search == "unverified-custom-command":
                 web_search = "disabled-by-host-relay"
-            tmp_spec = "/tmp:rw,exec,nosuid,nodev,mode=1777" if tmpfs_exec else "/tmp:rw,nosuid,nodev,mode=1777"
             create = ["create", "--pull=never", "--name", name, "--network", "none", "--read-only",
-                      "--cap-drop=ALL", "--security-opt=no-new-privileges", f"--pids-limit={pids_limit}",
-                      "--user", f"{uid}:{gid}", "--tmpfs", tmp_spec,
+                      "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", f"{uid}:{gid}",
+                      *container_limit_flags(sandbox),
                       "--tmpfs", f"{HOME}:rw,nosuid,nodev,mode=0700,uid={uid},gid={gid}",
                       "--workdir", WORK if phase == "candidate" else "/tmp"]
-            if shm_size:
-                create += ["--shm-size", shm_size]
             if "_lease_token" in sandbox:
                 from .resource_pool import device_flags
-                create += device_flags({**sandbox, "env": {}})
+                create += device_flags(sandbox)
             else:
                 for device in devices:
                     create += ["--device", device]

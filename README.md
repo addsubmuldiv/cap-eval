@@ -70,6 +70,8 @@ resource_wait_seconds: 300
 
 `ssh://train-02` 可以引用本机 SSH 配置中的别名。先用 `check` 查看可达机器、镜像摘要和空闲卡。密码登录在运行终端由 SSH 处理。自动分卡要求在 Linux Docker 执行机上安装相应驱动和 `npu-smi` 或 `nvidia-smi`，镜像也需要能验证分到的设备。预检遇到镜像不一致时会排除该机器，续跑仍使用清单固定的镜像 ID。
 
+使用容器的极简配置可以在顶层设置 `shm_size`、`pids_limit`、`tmpfs_exec`、`init_shell` 和 `env`。设备探针和执行阶段使用相同的容器设置。例如镜像需要加载 CANN 环境时，可以把环境脚本放在镜像或只读挂载中，并设置 `init_shell: ". /usr/local/Ascend/ascend-toolkit/set_env.sh"`。镜像需要提供 `/bin/bash`，脚本退出成功后才启动探针或任务命令。
+
 Windows 等无法使用 OpenSSH 连接复用的客户端，可用 `python -m pip install -e '.[ssh]'` 启用交互式密码会话。会话先核对已有的主机密钥。密码只在终端输入，后续命令与转发复用同一条连接。
 
 需要更多卡的任务优先等待同机整组。可在题目的 `task.yaml` 覆盖 `cards`。CapEval 在宿主上持有跨进程租约，并用独立的远端中继端口运行每次尝试。没有指定 `--jobs` 时，多机默认使用与可执行机器数相同的并发上限。等待超时的试验列在 `resource-wait.json`，之后可续跑。断线后续跑同一归档会按 `resource-leases.json` 核对本轮宿主身份与 Docker 容器。如果 Docker 创建结果不明确，终端会列出仍待回收的租约，宿主保留占用，直到能够确认并清理容器。尝试记录包含实际设备和驱动，正式对比会核对这些条件。

@@ -59,18 +59,28 @@ def test_ascend_maps_noncontiguous_cards_and_rechecks_the_final_environment():
         remote = Remote()
 
         def probe_container(self, image, options, entrypoint, command, *, lease):
+            assert entrypoint == "/bin/bash"
+            assert command[:4] == ["-c", '. /opt/ascend/set_env.sh && exec "$@"', "capeval-init", "python3"]
+            assert "LD_LIBRARY_PATH=/opt/ascend/lib" in options
+            assert "/tmp:rw,exec,nosuid,nodev,mode=1777" in options
+            assert "--pids-limit=4096" in options
+            assert options[options.index("--shm-size") + 1] == "8g"
             assert command[-2] == "2"
             variables = [entry for entry in options if entry.startswith("ASCEND_RT_VISIBLE_DEVICES=")]
             if command[-1] == "mapping":
                 assert variables == ["ASCEND_RT_VISIBLE_DEVICES=7,2"]
                 return 'CAPEVAL_ASCEND_MAPPING={"7": 1, "2": 0}\n[WARN] driver message'
             assert command[-1] == "verify"
-            assert variables[-1] == "ASCEND_RT_VISIBLE_DEVICES=0,1"
+            assert variables == ["ASCEND_RT_VISIBLE_DEVICES=0,1"]
             return 'CAPEVAL_ASCEND_MAPPING={"2": 0, "7": 1}'
 
     cards = tuple(Card("ascend", f"pci-{index}", index, "NPU A", "25.5.1", "free") for index in (7, 2))
     lease = Lease(FakeHost(), cards, "a" * 32, "b" * 64)
-    sandbox = selected_sandbox({"image": "image"}, lease)
+    sandbox = selected_sandbox({
+        "image": "image", "init_shell": ". /opt/ascend/set_env.sh",
+        "env": {"LD_LIBRARY_PATH": "/opt/ascend/lib"}, "tmpfs_exec": True,
+        "pids_limit": 4096, "shm_size": "8g",
+    }, lease)
     verify_visible(lease, sandbox)
     assert sandbox["env"]["ASCEND_RT_VISIBLE_DEVICES"] == "0,1"
     assert lease.receipt()["visibility"] == {"ASCEND_RT_VISIBLE_DEVICES": "0,1", "physical_to_logical": {"7": 1, "2": 0}}
@@ -235,6 +245,35 @@ def test_remote_multiplex_forwards_allocate_and_cancel_independent_ports(monkeyp
         ["cancel", "-R", "127.0.0.1:0:127.0.0.1:18002", "alias"],
         ["cancel", "-R", "127.0.0.1:0:127.0.0.1:18001", "alias"],
     ]
+
+
+@pytest.mark.parametrize("failure", [
+    subprocess.CompletedProcess([], 0, b"", b"muxclient: master cancel forward request failed"),
+    subprocess.CompletedProcess([], 255, b"", b"Control socket connect failed"),
+    subprocess.TimeoutExpired("ssh", 5),
+])
+def test_remote_multiplex_logs_cancel_failure_without_masking_trial_error(monkeypatch, caplog, failure):
+    from dataclasses import replace
+    from cap_eval.sandbox import remote_docker
+
+    host = replace(remote_docker.parse_remote_host("ssh://alias", user_config=True), control_path="/tmp/control")
+
+    def ssh(argv, **options):
+        operation = argv[argv.index("-O") + 1]
+        if operation == "forward":
+            return subprocess.CompletedProcess(argv, 0, b"23001\n", b"")
+        assert operation == "cancel" and argv[-2] == "127.0.0.1:0:127.0.0.1:18001"
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(remote_docker.subprocess, "run", ssh)
+    with pytest.raises(RuntimeError, match="trial failed"):
+        with remote_docker.reverse_relay(host, 18001):
+            raise RuntimeError("trial failed")
+    assert "SSH relay port 23001" in caplog.text
+    detail = str(failure) if isinstance(failure, Exception) else failure.stderr.decode()
+    assert detail in caplog.text
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires Linux host file leases")

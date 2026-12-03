@@ -147,6 +147,34 @@ def test_resume_inspects_frozen_id_instead_of_changed_tag(tmp_path, monkeypatch)
     assert read_json(out / "manifest.json")["tasks"][0]["sandbox"]["image"] == frozen
 
 
+@pytest.mark.parametrize("remote", [False, True])
+def test_compact_freezes_training_container_options(tmp_path, monkeypatch, remote):
+    from cap_eval.sandbox.resource_pool import HostStatus
+
+    path = sample(tmp_path)
+    digest = "sha256:" + "1" * 64
+    config = quickstart.load_mapping(path)
+    options = {
+        "shm_size": "8g", "pids_limit": 4096, "tmpfs_exec": True,
+        "init_shell": ". /opt/ascend/set_env.sh", "env": {"CANN_HOME": "/opt/ascend"},
+    }
+    check = quickstart.preflight({**config, **options}, tmp_path, credentials=False)
+    assert any(issue["field"] == "image" for issue in check.issues)
+    config.update(image="eval:dev", **options)
+    if remote:
+        config["machines"] = ["ssh://worker"]
+        monkeypatch.setattr(quickstart.resource_pool, "probe_host",
+                            lambda host, *args, **kwargs: HostStatus(host, digest, (), ("python3",), "a" * 64))
+    else:
+        monkeypatch.setattr(quickstart, "inspect_image", lambda *args: digest)
+        monkeypatch.setattr(quickstart, "docker_program", lambda *args: True)
+
+    sandbox = quickstart.preflight(config, tmp_path, credentials=False).require_plan().manifest["tasks"][0]["sandbox"]
+    assert {key: sandbox[key] for key in options} == options
+    check = quickstart.preflight({**config, "env": {"HOME": "/override"}}, tmp_path, credentials=False)
+    assert any("sandbox.env cannot override reserved variable: HOME" in issue["message"] for issue in check.issues)
+
+
 def test_duplicate_candidate_ids_are_reported_with_other_errors(tmp_path, capsys):
     config = sample(tmp_path)
     with config.open("r+", encoding="utf-8") as stream:

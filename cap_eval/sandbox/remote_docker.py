@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 import io
+import logging
 import os
 from pathlib import Path, PurePosixPath
 from queue import Empty, Queue
@@ -21,6 +22,7 @@ from urllib.parse import urlsplit
 from ..storage import EvalError
 
 
+LOGGER = logging.getLogger(__name__)
 USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$")
 POSIX_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@:+-]+$")
@@ -322,8 +324,18 @@ def reverse_relay(host, local_port):
         try:
             yield port
         finally:
-            subprocess.run([*prefix, "cancel", "-R", requested, host.target], stdin=subprocess.DEVNULL,
-                           capture_output=True, timeout=5, check=False)
+            # The mux matches the original request; it sends the allocated port to the server.
+            try:
+                cancelled = subprocess.run([*prefix, "cancel", "-R", requested, host.target],
+                                           stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                LOGGER.warning("Could not cancel SSH relay port %s on %s: %s", port, host.target, error)
+            else:
+                # OpenSSH can report a mux cancellation failure on stderr and still exit with 0.
+                stderr = (cancelled.stderr or b"").decode("utf-8", errors="replace").strip()
+                if cancelled.returncode or "cancel forward request failed" in stderr:
+                    LOGGER.warning("Could not cancel SSH relay port %s on %s (exit %s): %s",
+                                   port, host.target, cancelled.returncode, stderr[:1000])
         return
     process = subprocess.Popen(["ssh", *host.ssh_options(), "-v", "-N", "-o", "ExitOnForwardFailure=yes",
                                 "-R", requested, host.target], stdin=subprocess.DEVNULL,

@@ -16,6 +16,7 @@ from .remote_docker import RemoteHost
 from ..storage import EvalError, read_json, write_json
 
 
+NO_ACCELERATORS = {"NVIDIA_VISIBLE_DEVICES": "void", "CUDA_VISIBLE_DEVICES": "", "ASCEND_RT_VISIBLE_DEVICES": ""}
 GPU_ID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 PCI_ID = re.compile(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", re.I)
 NVIDIA_QUERY = (
@@ -450,8 +451,7 @@ def allocated_keys(host, *, deadline=None):
 def selected_sandbox(sandbox, lease):
     selected = {**sandbox, "host": lease.host.address, "_host": lease.host.remote, "_lease": lease,
                 "_lease_token": lease.token}
-    env = {**selected.get("env", {}), "NVIDIA_VISIBLE_DEVICES": "void", "CUDA_VISIBLE_DEVICES": "",
-           "ASCEND_RT_VISIBLE_DEVICES": ""}
+    env = {**selected.get("env", {}), **NO_ACCELERATORS}
     selected["env"] = env
     if not lease.cards:
         return selected
@@ -481,52 +481,51 @@ def device_flags(selected):
         flags.extend(("--label", "capeval.lease=" + token))
     if keys := selected.get("_card_keys"):
         flags.extend(("--label", "capeval.cards=" + ",".join(keys)))
-    for name in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES"):
-        if name in selected.get("env", {}):
-            flags.extend(("--env", name + "=" + selected["env"][name]))
     return flags
 
 
 def verify_visible(lease, sandbox):
     if not lease.cards:
         return
-    from .command_sandbox import bind, resolve_device_gids
+    from .command_sandbox import apply_init_shell, bind, container_limit_flags, resolve_device_gids
 
     remote = lease.host.remote
     uid, gid = remote.remote_ids() if remote else (os.getuid(), os.getgid())
-    options = ["--user", f"{uid}:{gid}",
-               "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777", "--env", "HOME=/tmp",
-               "--cap-drop=ALL", "--security-opt=no-new-privileges", *device_flags(sandbox)]
+    options = ["--user", f"{uid}:{gid}", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+               *container_limit_flags(sandbox), *device_flags(sandbox)]
     for group in resolve_device_gids(sandbox.get("devices", []), sandbox.get("device_groups", "none"), remote):
         if group != gid:
             options.extend(("--group-add", str(group)))
     for mount in sandbox.get("mounts", ()):
         options.extend(bind(mount["source"], mount["target"]))
-    image = sandbox["image"]
+    env = {"HOME": "/tmp", **sandbox["env"]}
+
+    def probe(script, *args, env):
+        env_flags = [flag for key, value in env.items() for flag in ("--env", f"{key}={value}")]
+        entrypoint, *command = apply_init_shell(["python3", "-I", "-c", script, *args], sandbox.get("init_shell"))
+        return lease.host.probe_container(sandbox["image"], [*options, *env_flags], entrypoint, command, lease=lease)
+
     if lease.cards[0].vendor == "nvidia":
-        command = ["-I", "-c", NVIDIA_PROBE]
         expected = {card.identity.lower() for card in lease.cards}
-        found = lease.host.probe_container(image, options, "python3", command, lease=lease)
-        if {line.strip().lower() for line in found.splitlines() if line.strip()} != expected:
+        found = probe(NVIDIA_PROBE, env=env)
+        if {line.strip().lower() for line in found.splitlines() if GPU_ID.fullmatch(line.strip())} != expected:
             raise EvalError("The CUDA runtime did not see exactly the leased cards.")
         lease.visibility = {"CUDA_VISIBLE_DEVICES": sandbox["env"]["CUDA_VISIBLE_DEVICES"]}
     else:
-        def inspect_mapping(arguments, operation):
-            command = ["-I", "-c", ASCEND_PROBE, str(len(lease.cards)), operation]
-            found = lease.host.probe_container(image, arguments, "python3", command, lease=lease)
+        def inspect_mapping(operation, runtime_env):
+            found = probe(ASCEND_PROBE, str(len(lease.cards)), operation, env=runtime_env)
             prefix = "CAPEVAL_ASCEND_MAPPING="
             receipts = [line[len(prefix):] for line in found.splitlines() if line.startswith(prefix)]
             return json.loads(receipts[0]) if len(receipts) == 1 else None
 
-        mapping = inspect_mapping(options, "mapping")
+        mapping = inspect_mapping("mapping", env)
         expected = {str(card.index) for card in lease.cards}
         if (not isinstance(mapping, dict) or set(mapping) != set(expected)
                 or any(type(index) is not int or index < 0 for index in mapping.values())
                 or len(set(mapping.values())) != len(lease.cards)):
             raise EvalError("The Ascend runtime did not see exactly the leased physical devices.")
         visible = ",".join(map(str, sorted(mapping.values())))
-        verification = [*options, "--env", f"ASCEND_RT_VISIBLE_DEVICES={visible}"]
-        observed = inspect_mapping(verification, "verify")
+        observed = inspect_mapping("verify", {**env, "ASCEND_RT_VISIBLE_DEVICES": visible})
         if not isinstance(observed, dict) or set(observed) != expected:
             raise EvalError("The final Ascend visibility did not match the leased physical devices.")
         sandbox["env"]["ASCEND_RT_VISIBLE_DEVICES"] = visible
