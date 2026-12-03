@@ -9,21 +9,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .config import load_manifest, load_mapping, prepare_run
-from .external import import_results, judge, known_slot
-from .report import write_report
-from .runner import run_trials
-from .native_usage import read_native_usage
-from .pricing import load_prices, summarize_pricing, validate_prices
+from .planning.config import load_manifest, load_mapping, prepare_run
+from .execution.external import import_results, judge, known_slot
+from .reporting.report import write_report
+from .execution.runner import run_trials
+from .accounting.native_usage import read_native_usage
+from .accounting.pricing import load_prices, summarize_pricing, validate_prices
 from .storage import EvalError, json_digest, read_json, run_lock, write_json, write_text
-from .crossrun import compare_runs, comparison_markdown
-from .litellm import import_catalog
-from .trials import validate_usage
-from .usage import NATIVE_FORMATS, usage_settings
-from .quickstart import Check, is_compact, preflight
-from .progress import TerminalProgress
-from .remote_docker import parse_remote_host
-from .resource_pool import ResourcePool
+from .reporting.crossrun import compare_runs, comparison_markdown
+from .accounting.litellm import import_catalog
+from .execution.trials import validate_usage
+from .accounting.usage import NATIVE_FORMATS, usage_settings
+from .planning.quickstart import Check, is_compact, preflight
+from .execution.progress import TerminalProgress
+from .sandbox.remote_docker import parse_remote_host
+from .sandbox.resource_pool import ResourcePool
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -124,11 +124,29 @@ def auto_config(args):
     return config
 
 
+def machine_connections(config, stack):
+    machines = config.get("machines", [])
+    connections = {}
+    if not (is_compact(config) and isinstance(machines, list) and config.get("image")):
+        return connections
+    for address in machines:
+        if not isinstance(address, str) or address == "local" or address in connections:
+            continue
+        try:
+            host = parse_remote_host(address, user_config=True)
+            connections[address] = stack.enter_context(host.session(interactive=sys.stdin.isatty()))
+        except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
+            connections[address] = error
+    return connections
+
+
 def check_command(args):
     try:
         path = args.config.resolve()
-        result = preflight(load_mapping(path), path.parent, probe_standard=True)
-    except (EvalError, OSError, ValueError) as error:
+        config = load_mapping(path)
+        with ExitStack() as stack:
+            result = preflight(config, path.parent, probe_standard=True, connections=machine_connections(config, stack))
+    except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
         result = Check()
         result.issue("config", error)
     if args.json:
@@ -161,19 +179,8 @@ def run_from_config(args: argparse.Namespace) -> Path:
     run_dir = (args.output or new_run_path(path)).resolve()
     existing = load_manifest(run_dir) if (run_dir / "manifest.json").is_file() else None
     with ExitStack() as stack:
-        connections = {}
-        machines = config.get("machines", [])
-        if is_compact(config) and isinstance(machines, list) and config.get("image"):
-            for address in machines:
-                if not isinstance(address, str) or address == "local" or address in connections:
-                    continue
-                try:
-                    host = parse_remote_host(address, user_config=True)
-                    connections[address] = stack.enter_context(host.session(interactive=sys.stdin.isatty()))
-                except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
-                    connections[address] = error
         check = preflight(config, path.parent, existing=existing, only=set(args.only),
-                          credentials=not args.prepare_only, connections=connections)
+                          credentials=not args.prepare_only, connections=machine_connections(config, stack))
         if (existing and not args.prepare_only and (run_dir / "resource-leases.json").is_file()
                 and (check.plan is None or any(issue["severity"] == "error" for issue in check.issues))):
             with run_lock(run_dir):

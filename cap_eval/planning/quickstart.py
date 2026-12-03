@@ -10,14 +10,14 @@ import shutil
 import subprocess
 import sys
 
-from .command_sandbox import IMAGE, checked_docker
+from ..sandbox.command_sandbox import IMAGE, checked_docker
 from .config import Plan, SCHEMA_VERSION, bounded_int, build_plan, entries, load_mapping, nonempty
-from .harness import skill_name, subscription_file
-from .metering import _gateway
-from .remote_docker import parse_remote_host
-from . import resource_pool
-from .storage import EvalError, path_digest
-from .usage import usage_settings
+from ..execution.harness import skill_name, subscription_file
+from ..accounting.metering import _gateway
+from ..sandbox.remote_docker import parse_remote_host
+from cap_eval.sandbox import resource_pool
+from ..storage import EvalError, path_digest
+from ..accounting.usage import usage_settings
 
 
 COMPACT_FIELDS = {

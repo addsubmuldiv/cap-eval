@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cap_eval import command_sandbox as sandbox
+from cap_eval.sandbox import command_sandbox as sandbox
 from cap_eval.cli import main
 from cap_eval.storage import EvalError, file_digest, path_digest
 
@@ -426,7 +426,7 @@ def test_relay_sandbox_marks_custom_workflow_web_search_disabled_by_host_relay(c
 
 
 def test_sandbox_config_validates_devices_mounts_env_init_shell_and_ssh_host(tmp_path):
-    from cap_eval.config import load_plan
+    from cap_eval.planning.config import load_plan
 
     (tmp_path / "seed").mkdir()
     (tmp_path / "prompt.md").write_text("task", encoding="utf-8")
@@ -522,7 +522,7 @@ def test_local_sandbox_passes_devices_groups_mounts_env_shm_and_init_shell(conte
 
 
 def test_remote_ssh_sandbox_uploads_runs_with_reverse_relay_and_downloads_outputs(context, monkeypatch):
-    from cap_eval import remote_docker
+    from cap_eval.sandbox import remote_docker
 
     creates = []
     env_files = {}
@@ -613,7 +613,7 @@ def test_remote_ssh_sandbox_uploads_runs_with_reverse_relay_and_downloads_output
 def test_remote_download_dir_rejects_tar_path_traversal(tmp_path):
     import io as _io
     import tarfile
-    from cap_eval.remote_docker import RemoteHost
+    from cap_eval.sandbox.remote_docker import RemoteHost
 
     buf = _io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as archive:

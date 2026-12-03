@@ -137,7 +137,8 @@ def model_socket(*, relay_port=None):
     class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         daemon_threads = True
 
-    with tempfile.TemporaryDirectory(prefix="capeval-net-") as directory:
+    # Per-trial TMPDIR can exceed the Linux Unix-domain socket path limit.
+    with tempfile.TemporaryDirectory(prefix="capeval-net-", dir="/tmp") as directory:
         path = Path(directory) / "model.sock"
         with Server(str(path), Handler) as server:
             os.chmod(path, 0o600)

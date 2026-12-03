@@ -58,7 +58,7 @@ Anthropic 兼容中继使用启动端已配置的网关，A2 通过该次试验�
 
 `{model}` 来自运行清单。远程命令可通过 `{a2_workspace}` 和 `{a2_prompt}` 引用本轮工作区和任务提示。MindSpeed 和 CANN Bot 使用 `candidate --workflow <recipe>`。只有显式指定 `--sandbox host` 才会在 A2 宿主运行候选，宿主诊断模式下的 `{a2_sources}` 指向已部署的源码目录。
 
-部署时，按仓库目录结构将 `scripts/a2-host.sh`、`scripts/a2_container.py`、`scripts/a2_runtime.py`、`cap_eval/__init__.py`、`cap_eval/sandbox_network.py` 和 `benchmarks/a2/` 同步到 A2 的 `payload/`。适配器逐次核对需要运行的文件摘要。
+部署时，按仓库目录结构将 `scripts/a2-host.sh`、`scripts/a2_container.py`、`scripts/a2_runtime.py`、`cap_eval/__init__.py`、`cap_eval/sandbox/__init__.py`、`cap_eval/sandbox/sandbox_network.py` 和 `benchmarks/a2/` 同步到 A2 的 `payload/`。适配器逐次核对需要运行的文件摘要。
 
 验收使用该次记录的镜像。准备容器生成输入和独立保存的参考答案，提交只在持有输入的离线工作容器内运行。评分容器校验每组 FP16 原始字节的长度、数值和尾部误差，并写出最终判决。启动 Triton 和使用 NPU 的观测来自工作容器的审计。宿主诊断模式的候选也需要固定镜像才能验收。
 

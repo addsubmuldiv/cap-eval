@@ -11,10 +11,10 @@ import sys
 
 if __name__ == "__main__" and not __package__:
     # The runner starts this exact installed file with python -I; its cwd is a task fixture.
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    __package__ = "cap_eval"
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    __package__ = "cap_eval.adapters"
 
-from .storage import EvalError, checked_mode, file_digest
+from ..storage import EvalError, checked_mode, file_digest
 
 
 def regular_file(path: Path) -> Path:

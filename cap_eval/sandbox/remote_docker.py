@@ -18,7 +18,7 @@ import tempfile
 from threading import Thread
 from urllib.parse import urlsplit
 
-from .storage import EvalError
+from ..storage import EvalError
 
 
 USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")

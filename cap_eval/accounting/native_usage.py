@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .relay_protocols import AnthropicUsage
-from .storage import EvalError
+from ..storage import EvalError
 from .usage import (
     anthropic_sample, cache_ttl, count, decimal_amount, mapping, observation, openai_sample,
     reported_amount, route_observation, usage_result, write_count,

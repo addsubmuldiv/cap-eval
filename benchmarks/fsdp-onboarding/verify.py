@@ -286,14 +286,20 @@ def validate_assets(task):
 def prepare_template_reference(task, out):
     if task.get("official_chat_template") is not True:
         return
+    from isolation import CANN_ENV
+
     script = Path(__file__).with_name("template_audit.py")
     environment = {key: value for key, value in os.environ.items() if key not in {"PYTHONHOME", "PYTHONPATH"}}
-    environment["HF_HUB_OFFLINE"] = "1"
+    # Rendering the published tokenizer template only needs CPU libraries.
+    environment.update(HF_HUB_OFFLINE="1", TORCH_DEVICE_BACKEND_AUTOLOAD="0")
     with tempfile.TemporaryDirectory(prefix="fsdp-template-") as staging:
         task_path = Path(staging) / "task.json"
         json_write(task_path, task)
         try:
-            result = subprocess.run([task["python"], str(script), str(task_path), str(out / "template-reference.json")],
+            # Transformers may still import torch_npu while resolving the tokenizer's model config.
+            command = ["/bin/bash", "-c", CANN_ENV, "template", task["python"], str(script),
+                       str(task_path), str(out / "template-reference.json")]
+            result = subprocess.run(command,
                                     cwd=script.parent, env=environment, capture_output=True, text=True, timeout=120)
         except subprocess.TimeoutExpired:
             raise ValueError("Timed out rendering the published chat template") from None

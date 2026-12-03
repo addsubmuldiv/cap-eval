@@ -11,16 +11,16 @@ import re
 import stat
 import time
 
-from .config import checked_verifier_entry, entries, expand_root, register_input
+from ..planning.config import checked_verifier_entry, entries, expand_root, register_input
 from .harness import skill_name
-from .native_usage import read_events, read_native_usage
-from .storage import EvalError, checked_mode, copy_pinned, write_text
+from ..accounting.native_usage import read_events, read_native_usage
+from ..storage import EvalError, checked_mode, copy_pinned, write_text
 from .trials import evidence_path, validate_usage
-from .usage import route_usage
+from ..accounting.usage import route_usage
 
 
 def freeze_reviewer(spec, task_rubric, base, prefix, sources):
-    from .command_sandbox import phase_target
+    from ..sandbox.command_sandbox import phase_target
 
     root = prefix / "reviewer"
     rubrics = [spec["rubric"]] + ([task_rubric] if task_rubric else [])
@@ -227,7 +227,7 @@ def tool_phase_files(pin, private_inputs):
 
 
 def run_reviewer(task, context, timeout, candidate_isolation):
-    from .command_sandbox import run_docker_phase
+    from ..sandbox.command_sandbox import run_docker_phase
     from .runner import collect_verdict, incomplete_native_candidate
 
     reviewer = task["reviewer"]

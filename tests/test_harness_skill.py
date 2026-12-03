@@ -5,8 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from cap_eval import command_sandbox, runner
-from cap_eval.harness import skill_activation, skill_installation
+from cap_eval.sandbox import command_sandbox
+from cap_eval.execution import runner
+from cap_eval.execution.harness import skill_activation, skill_installation
 from cap_eval.storage import EvalError, path_digest
 
 
@@ -169,7 +170,7 @@ def test_other_commands_and_formats_never_gain_invocations_from_json_looking_std
 
 
 def test_missing_malformed_oversized_and_unpaired_events_stay_unknown(tmp_path, monkeypatch):
-    from cap_eval import harness
+    from cap_eval.execution import harness
     monkeypatch.setattr(harness, "MAX_EVENT_BYTES", 512)
     log = tmp_path / "missing"
     command = [r"C:\Tools\claude.cmd", "--print", "--output-format=stream-json"]

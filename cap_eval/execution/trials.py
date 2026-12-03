@@ -5,9 +5,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
-from .native_usage import read_native_usage
-from .storage import EvalError, now, read_json, write_json
-from .usage import by_model, known_no_write_charge, route_usage, validate_usage_details
+from ..accounting.native_usage import read_native_usage
+from ..storage import EvalError, now, read_json, write_json
+from ..accounting.usage import by_model, known_no_write_charge, route_usage, validate_usage_details
 
 
 VERDICTS = {"pass", "fail", "pending", "infra_error"}
@@ -214,7 +214,7 @@ def read_attempts(run_dir: Path, manifest: dict, slot: Slot, *, finalize_interru
             if not isinstance(record.get("verdict"), str) or record["verdict"] not in VERDICTS:
                 raise EvalError(f"Invalid attempt verdict: {record_path}")
             if isinstance(record.get("execution"), dict) and record["execution"].get("backend") == "benchflow":
-                from .benchflow_backend import restore_native_record
+                from ..adapters.benchflow_backend import restore_native_record
                 candidate = next(c for c in manifest["candidates"] if c["id"] == slot.candidate_id)
                 restore_native_record(record, child, candidate.get("usage", {}))
             record["usage"] = validate_usage(record.get("usage"))

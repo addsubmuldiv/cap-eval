@@ -66,7 +66,8 @@ def serve_call(peer, spec, builders):
 
 @contextmanager
 def tool_service(spec, builders):
-    with tempfile.TemporaryDirectory(prefix="capeval-tools-") as directory:
+    # The host socket must fit even when the trial has a deeply nested TMPDIR.
+    with tempfile.TemporaryDirectory(prefix="capeval-tools-", dir="/tmp") as directory:
         root = Path(directory)
         for mode in builders:
             script = root / mode

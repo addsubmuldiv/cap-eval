@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from decimal import Decimal, InvalidOperation
 
-from .storage import EvalError
+from ..storage import EvalError
 
 
 NATIVE_FORMATS = (

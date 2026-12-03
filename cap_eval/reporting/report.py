@@ -8,12 +8,12 @@ from pathlib import Path, PurePosixPath
 import re
 
 from .conditions import assess, task_conditions, usage_models
-from .pricing import cost_change, summarize_pricing
-from .storage import json_digest, write_json, write_text
+from ..accounting.pricing import cost_change, summarize_pricing
+from ..storage import json_digest, write_json, write_text
 from .task_stats import (delivery, exploratory_merge_evidence, merge_evidence, metric_changes, pareto_outcome,
                          task_difference, task_sample)
-from .usage import INPUT_COMPONENTS, decimal_text
-from .trials import CACHE_FIELDS, TOKEN_FIELDS, VALID_VERDICTS, Attempt, Slot, read_attempts, slots
+from ..accounting.usage import INPUT_COMPONENTS, decimal_text
+from ..execution.trials import CACHE_FIELDS, TOKEN_FIELDS, VALID_VERDICTS, Attempt, Slot, read_attempts, slots
 
 
 def summarize_usage(usage: list[dict], expected: int | None = None) -> dict:
@@ -106,7 +106,7 @@ def adapter_wall_clock(execution):
         return False
     args = argv[2:] if argv[1] == "-I" else argv[1:]
     script = args[0].replace("\\", "/")
-    if script.endswith("/cap_eval/adapter_contract.py"):
+    if script.endswith(("/cap_eval/adapters/adapter_contract.py", "/cap_eval/adapter_contract.py")):
         return len(args) >= 3 and args[2] == "candidate"
     return False
 
@@ -221,6 +221,7 @@ def candidate_summary(candidate: dict, trials: dict[Slot, list[Attempt]], prices
 def attempt_conditions(record):
     verification = record["verification"] if isinstance(record.get("verification"), dict) else {}
     result = {
+        "repeat": record["repeat"],
         "verdict": (record.get("judgment") or record)["verdict"],
         "source": (record.get("judgment") or record)["source"],
         "isolation": record.get("isolation") or verification.get("isolation"),
@@ -618,7 +619,8 @@ def condition_text(keys):
              "metrics": "预先指定的验收指标不同", "reviewer_protocol": "独立验收协议不同",
              "reviewer_models": "验收 Agent 实际模型不同", "reviewer_model_unconfirmed": "验收 Agent 实际模型未确认",
              "reviewer_routes": "验收 Agent 请求渠道不同", "reviewer_route_unconfirmed": "验收 Agent 请求渠道未确认",
-             "observed_placement": "实测机器、设备或驱动不同", "resource_allocation_unrecorded": "缺少实际资源分配回执"}
+             "observed_placement": "同轮实测机器或设备分配不同", "observed_hardware": "实测加速卡规格或驱动不同",
+             "resource_allocation_unrecorded": "缺少实际资源分配回执", "resource_pairing_unrecorded": "缺少同轮资源配对证据"}
     return "、".join(names.get(key, key) for key in keys)
 
 

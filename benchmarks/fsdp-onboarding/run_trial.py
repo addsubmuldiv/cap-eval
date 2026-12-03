@@ -25,10 +25,10 @@ from verify import OUTPUT_MARKER, host_verdict, json_read, json_write, receipt, 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 
-from cap_eval.native_usage import read_native_usage
-from cap_eval.harness import skill_installation
+from cap_eval.accounting.native_usage import read_native_usage
+from cap_eval.execution.harness import skill_installation
 from cap_eval.storage import EvalError, copy_pinned, file_digest, path_digest
-from cap_eval.usage import usage_result
+from cap_eval.accounting.usage import usage_result
 
 TRAINING_REVISION = "4215798dea9e01a45d5ff9b4d0e077a300cd063a"
 SKILL_PATH = ".agents/skills/fsdp-training-model-integration"

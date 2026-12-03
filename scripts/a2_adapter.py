@@ -21,8 +21,8 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from cap_eval.metering import UsageLedger, gateway_credentials, start_relay
-from cap_eval.sandbox_network import fixed_cli_argv
+from cap_eval.accounting.metering import UsageLedger, gateway_credentials, start_relay
+from cap_eval.sandbox.sandbox_network import fixed_cli_argv
 from cap_eval.storage import EvalError, read_json, write_json
 
 if __package__:
@@ -37,7 +37,8 @@ PAYLOAD_FILES = (
     "scripts/a2_container.py",
     "scripts/a2_runtime.py",
     "cap_eval/__init__.py",
-    "cap_eval/sandbox_network.py",
+    "cap_eval/sandbox/__init__.py",
+    "cap_eval/sandbox/sandbox_network.py",
     "benchmarks/a2/workflow.sh",
     "benchmarks/a2/verify.py",
     "benchmarks/a2/submission_worker.py",

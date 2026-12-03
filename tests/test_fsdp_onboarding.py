@@ -111,6 +111,21 @@ def test_official_template_rejects_missing_context_even_when_labels_and_loss_pas
     assert "probe batch 1" in verdict["reason"]
 
 
+def test_official_template_reference_runs_without_npu_backend(verifier, tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "1")
+
+    def render(args, *, env, **kwargs):
+        assert env["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
+        assert env["HF_HUB_OFFLINE"] == "1"
+        assert args[:2] == ["/bin/bash", "-c"]
+        assert "ascend-toolkit/set_env.sh" in args[2]
+        assert Path(args[-1]) == tmp_path / "template-reference.json"
+        return verifier.subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(verifier.subprocess, "run", render)
+    verifier.prepare_template_reference({"official_chat_template": True, "python": sys.executable}, tmp_path)
+
+
 def test_official_template_checks_masked_context_and_allows_only_the_image_slot_to_expand(verifier, tmp_path):
     template_audit = import_module("template_audit")
     matches = template_audit.matches_prefix
@@ -465,6 +480,18 @@ def test_fsdp_installs_the_manifest_skill_commit_or_frozen_directory(verifier, t
     assert info["sha256"] == pin["sha256"] and (Path(info["path"]) / "SKILL.md").read_bytes() == page.read_bytes()
 
 
+def test_standalone_codex_runtime_includes_its_tool_host(verifier, tmp_path):
+    isolation = import_module("isolation")
+    release = tmp_path / "standalone/releases/version-linux"
+    binary = release / "bin/codex"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    helper = binary.with_name("codex-code-mode-host")
+    helper.touch()
+    assert helper.is_relative_to(isolation.codex_runtime(binary))
+    assert isolation.codex_runtime(binary) == release
+
+
 def test_candidate_and_gate_only_receive_assigned_npu_devices(verifier, tmp_path):
     isolation = import_module("isolation")
     reviewed = tmp_path / "checks/reviews/r1"
@@ -536,6 +563,10 @@ def test_verifier_receives_only_delivered_code_private_inputs_and_its_own_output
                                "python": sys.executable})
     info = tmp_path / "install.info"
     info.touch()
+    identity_files = (tmp_path / "passwd", tmp_path / "group")
+    for path in identity_files:
+        path.touch()
+    monkeypatch.setattr(isolation, "HOST_IDENTITY_FILES", identity_files, raising=False)
     monkeypatch.setattr(isolation, "CANN_ROOT", tmp_path / "cann")
     monkeypatch.setattr(isolation, "CANN_INSTALL_INFO", info)
     monkeypatch.setattr(isolation.shutil, "which", lambda _: "docker")
@@ -558,6 +589,9 @@ def test_verifier_receives_only_delivered_code_private_inputs_and_its_own_output
     support = Path(isolation.__file__).parent
     _, _, preflight = isolation.verifier_command(task, repo, attempt, "preflight.py", [])
     for command in (preflight, cmd):
+        assert command[command.index("--user") + 1] == "1000:100"
+        for path in identity_files:
+            assert isolation.bind(path.resolve(), path, True)[1] in command
         for name in ("observe.py", "observer_support.py", "template_audit.py", "reduce_checkpoint.py", "weights.py"):
             assert isolation.bind(support / name, support / name, True)[1] in command
         assert all("verdict.json" not in arg and "verify.py" not in arg for arg in command)

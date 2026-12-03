@@ -14,7 +14,7 @@ import sys
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from cap_eval import sandbox_network
+from cap_eval.sandbox import sandbox_network
 from workflow_tools import TOOL_DIR, tool_service
 
 
@@ -23,6 +23,8 @@ DEFAULT_IMAGE = ("swr.ap-southeast-1.myhuaweicloud.com/atlas-release/"
 CANN_ROOT = Path("/usr/local/Ascend")
 CANN_INSTALL_INFO = Path("/etc/ascend_install.info")
 CANN_ENV = ". /usr/local/Ascend/ascend-toolkit/set_env.sh && exec \"$@\""
+# PyTorch and HCCL resolve the numeric host UID inside the container.
+HOST_IDENTITY_FILES = (Path("/etc/passwd"), Path("/etc/group"))
 FORWARDED_ENV = ("HCCL_CONNECT_TIMEOUT", "CAP_EVAL_MODEL")
 OBSERVER_FILES = ("observe.py", "observer_support.py", "template_audit.py", "reduce_checkpoint.py", "weights.py", "preflight.py")
 DISABLE_SEARCH = 'web_search="disabled"'
@@ -199,7 +201,7 @@ def codex_binary(command):
 
 def codex_runtime(binary):
     bundle = binary.parent.parent
-    if binary.parent.name in {"codex", "bin"} and bundle.parent.name == "vendor":
+    if binary.parent.name in {"codex", "bin"} and bundle.parent.name in {"vendor", "releases"}:
         return bundle
     return binary
 
@@ -225,7 +227,7 @@ def codex_wrapper(attempt, task_path, task, workflow_source, auth, *, private_pa
         Path(task["weights"]), Path(task["data"]).parent, Path(task["turbo"]),
         *(Path(path) for path in public_files),
     }
-    readonly.update(path for path in (Path("/etc/passwd"), Path("/etc/group")) if path.is_absolute())
+    readonly.update(path for path in HOST_IDENTITY_FILES if path.is_absolute())
     if rg := shutil.which("rg"):
         readonly.add(Path(rg))
     if workflow_source is not None:
@@ -303,6 +305,7 @@ def verifier_command(task, repo, attempt, script, arguments, *, controls=(), ran
     readonly = {repo, Path(task["weights"]), Path(task["data"]).parent, Path(task["probe"]).parent, Path(task["turbo"]),
                 CANN_ROOT, CANN_INSTALL_INFO, *(here / name for name in OBSERVER_FILES), *controls,
                 *python_prefixes(python), python.resolve(strict=True)}
+    readonly.update(path for path in HOST_IDENTITY_FILES if path.is_absolute())
     for path in sorted(readonly):
         # No broad staging/runtime directory may also expose peer trials or the orchestration state.
         if path != repo and attempt.is_relative_to(path.resolve(strict=True)):

@@ -4,10 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from cap_eval import command_sandbox, quickstart, reviewer, sandbox_network
-from cap_eval.config import prepare_run
-from cap_eval.conditions import assess, task_conditions
-from cap_eval.runner import run_trials
+from cap_eval.sandbox import command_sandbox, sandbox_network
+from cap_eval.planning import quickstart
+from cap_eval.execution import reviewer
+from cap_eval.planning.config import prepare_run
+from cap_eval.reporting.conditions import assess, task_conditions
+from cap_eval.execution.runner import run_trials
 from cap_eval.storage import EvalError, read_json
 
 

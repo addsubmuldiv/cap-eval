@@ -18,10 +18,12 @@ pinned_files:
   - ../../scripts/a2_container.py
   - ../../scripts/a2_runtime.py
   - ../../cap_eval/__init__.py
-  - ../../cap_eval/sandbox_network.py
-  - ../../cap_eval/metering.py
-  - ../../cap_eval/relay_protocols.py
-  - ../../cap_eval/usage.py
+  - ../../cap_eval/sandbox/__init__.py
+  - ../../cap_eval/sandbox/sandbox_network.py
+  - ../../cap_eval/accounting/__init__.py
+  - ../../cap_eval/accounting/metering.py
+  - ../../cap_eval/accounting/relay_protocols.py
+  - ../../cap_eval/accounting/usage.py
 environment:
   device: Ascend 910B3
   target_arch: arch22

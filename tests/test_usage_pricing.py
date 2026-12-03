@@ -15,7 +15,7 @@ def write_events(path, *events):
 
 
 def test_controller_zero_usage_depends_on_receipt_not_source_name():
-    from cap_eval.pricing import estimate
+    from cap_eval.accounting.pricing import estimate
 
     book = {"providers": {"provider": {"currency": "USD"}}}
     usage = {"coverage": "complete", "source": "custom-preflight", "by_model": {}, "requests": 0}
@@ -27,8 +27,8 @@ def test_controller_zero_usage_depends_on_receipt_not_source_name():
 
 
 def test_freeze_litellm_catalog_prices_request_boundaries_without_charging_a_gateway(tmp_path):
-    from cap_eval.pricing import load_prices, summarize_pricing
-    from cap_eval.usage import observation, usage_result
+    from cap_eval.accounting.pricing import load_prices, summarize_pricing
+    from cap_eval.accounting.usage import observation, usage_result
 
     catalog, snapshot = tmp_path / "catalog.json", tmp_path / "prices.json"
     write_json(catalog, {"sample": {"litellm_provider": "openai", "input_cost_per_token": 0.000001,
@@ -81,7 +81,7 @@ def test_bundled_luna_catalog_distinguishes_partial_billing_and_service_tier(tmp
     ("private", "gpt-5.5", None),
 ])
 def test_codex_missing_cache_counters_require_independent_evidence(tmp_path, provider, model, expected_write):
-    from cap_eval.native_usage import read_native_usage
+    from cap_eval.accounting.native_usage import read_native_usage
 
     source = tmp_path / "codex.jsonl"
     write_events(source, {"type": "turn.completed", "model": model, "usage": {"input_tokens": 50, "output_tokens": 3}})
@@ -92,7 +92,7 @@ def test_codex_missing_cache_counters_require_independent_evidence(tmp_path, pro
 
 @pytest.mark.parametrize("format_name", ["anthropic-api", "claude-code"])
 def test_anthropic_compatible_native_infers_only_a_known_write_channel(tmp_path, format_name):
-    from cap_eval.native_usage import read_native_usage
+    from cap_eval.accounting.native_usage import read_native_usage
 
     path = tmp_path / "claude.json"
     if format_name == "anthropic-api":

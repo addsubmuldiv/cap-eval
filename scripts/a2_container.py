@@ -17,7 +17,7 @@ import time
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cap_eval import sandbox_network
+from cap_eval.sandbox import sandbox_network
 if __package__:
     from . import a2_runtime
 else:

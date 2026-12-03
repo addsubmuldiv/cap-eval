@@ -9,9 +9,9 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import yaml
 
-from .pricing import load_prices, validate_prices
-from .storage import EvalError, copy_pinned, file_digest, json_digest, path_digest, read_json, write_json
-from .usage import usage_settings
+from ..accounting.pricing import load_prices, validate_prices
+from ..storage import EvalError, copy_pinned, file_digest, json_digest, path_digest, read_json, write_json
+from ..accounting.usage import usage_settings
 
 
 SCHEMA_VERSION = 1
@@ -191,7 +191,7 @@ def checked_verifier_entry(argv: list[str] | None) -> list[str] | None:
 
 
 def normalize_sandbox(sandbox, prefix: Path) -> dict:
-    from .remote_docker import parse_remote_host, validate_posix_path
+    from ..sandbox.remote_docker import parse_remote_host, validate_posix_path
 
     allowed_keys = {
         "image", "network", "host", "remote_root", "relay_port",
@@ -340,7 +340,7 @@ def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False) 
             task["sandbox"] = normalize_sandbox(sandbox, prefix)
             task["verifier"] = checked_verifier_entry(verifier)
         if compact and "reviewer" in config:
-            from .reviewer import freeze_reviewer
+            from ..execution.reviewer import freeze_reviewer
             task["reviewer"] = freeze_reviewer(config["reviewer"], entry.get("reviewer_rubric"),
                                                config_dir, prefix, sources)
         verifier_inputs = entry.get("verifier_inputs", suite.get("verifier_inputs", config.get("verifier_inputs")))
@@ -349,7 +349,7 @@ def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False) 
                 raise EvalError("verifier_inputs requires a Docker command verifier")
             extra = pinned_files(verifier_inputs, config_dir, sources, prefix / "verifier-inputs")
             if "reviewer" in task:
-                from .command_sandbox import phase_target
+                from ..sandbox.command_sandbox import phase_target
                 task["reviewer"]["private_inputs"] = [
                     {"path": item["snapshot"], "sha256": item["sha256"],
                      "mount_path": phase_target((config_dir / item["path"]).resolve(), config_dir)}
@@ -458,7 +458,7 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None) -
             raise EvalError("BenchFlow reads its native task and agent package. Configure skills and prompts there.")
         triggers = [candidate["trigger"]] if candidate.get("trigger") else []
         if candidate.get("trigger_mode") == "implicit" and candidate.get("kind") == "skill" and candidate.get("artifact"):
-            from .harness import skill_installation
+            from ..execution.harness import skill_installation
             artifact = sources[Path(candidate["artifact"]["path"])][0]
             install = skill_installation(candidate, artifact, PurePosixPath("/home/candidate"))
             if install is not None:
@@ -510,7 +510,7 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None) -
         manifest["pinned_files"] = pinned_files(config["pinned_files"], config_dir, sources)
     private_entries = {(config_dir / f["path"]).resolve() for t in tasks for f in t["verifier_files"]}
     if any("reviewer" in task for task in tasks):
-        from .reviewer import reviewer_input_paths
+        from ..execution.reviewer import reviewer_input_paths
         for task in tasks:
             if "reviewer" in task:
                 private_entries.update(reviewer_input_paths(task["reviewer"], sources))
@@ -538,7 +538,7 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None) -
         manifest["pricing"] = load_prices(nonempty(config["pricing"], "pricing"), config_dir)
     for task in tasks:
         if adapter := task.get("adapter"):
-            from .adapter_contract import validate_adapter
+            from ..adapters.adapter_contract import validate_adapter
             validate_adapter(adapter, candidates, {**task, "pass_env": manifest.get("pass_env", []),
                              "pinned_files": [*manifest.get("pinned_files", []), *task.get("pinned_files", [])]}, config_dir)
     if compact is not None:

@@ -9,8 +9,8 @@ import zipfile
 import pytest
 import yaml
 
-from cap_eval import adapter_contract as contract
-from cap_eval.config import load_plan
+from cap_eval.adapters import adapter_contract as contract
+from cap_eval.planning.config import load_plan
 from cap_eval.storage import EvalError
 
 
@@ -297,8 +297,8 @@ def test_wheel_ships_domain_agnostic_core_and_runs_external_adapters(tmp_path):
 import json, os, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from cap_eval import adapter_contract as ac
-from cap_eval.config import load_plan
+from cap_eval.adapters import adapter_contract as ac
+from cap_eval.planning.config import load_plan
 installed, source = map(Path, sys.argv[1:])
 entries = {"a2": "scripts/a2_adapter.py", "fsdp-onboarding": "benchmarks/fsdp-onboarding/run_trial.py"}
 out = []

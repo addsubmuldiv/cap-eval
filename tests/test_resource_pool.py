@@ -4,7 +4,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 
-from cap_eval.config import prepare_run
+from cap_eval.planning.config import prepare_run
 from cap_eval.storage import read_json
 
 import pytest
@@ -13,7 +13,7 @@ from cap_eval.cli import main
 
 
 def test_nvidia_inventory_excludes_busy_and_partitioned_cards():
-    from cap_eval.resource_pool import nvidia_cards
+    from cap_eval.sandbox.resource_pool import nvidia_cards
 
     inventory = (
         "0, GPU-01234567-89ab-cdef-0123-456789abcdef, GPU A, 550, 2, 0, [N/A]\n"
@@ -25,7 +25,7 @@ def test_nvidia_inventory_excludes_busy_and_partitioned_cards():
 
 
 def test_ascend_inventory_maps_chip_to_logical_dev_and_excludes_processes():
-    from cap_eval.resource_pool import ascend_cards
+    from cap_eval.sandbox.resource_pool import ascend_cards
 
     mapping = ("NPU ID    Chip ID    Chip Logic ID    Chip Name\n"
                "0         0          4                Ascend 910B\n"
@@ -45,7 +45,7 @@ def test_ascend_inventory_maps_chip_to_logical_dev_and_excludes_processes():
 
 
 def test_ascend_maps_noncontiguous_cards_and_rechecks_the_final_environment():
-    from cap_eval.resource_pool import Card, Lease, selected_sandbox, verify_visible
+    from cap_eval.sandbox.resource_pool import Card, Lease, selected_sandbox, verify_visible
 
     class Remote:
         def remote_ids(self):
@@ -77,7 +77,10 @@ def test_ascend_maps_noncontiguous_cards_and_rechecks_the_final_environment():
 
 
 def test_capacity_is_per_host_and_check_reports_busy_without_blocking(tmp_path, monkeypatch, capsys):
-    from cap_eval import resource_pool
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from cap_eval import cli
+    from cap_eval.sandbox import remote_docker, resource_pool
 
     task = tmp_path / "tasks" / "one"
     task.mkdir(parents=True)
@@ -88,7 +91,27 @@ def test_capacity_is_per_host_and_check_reports_busy_without_blocking(tmp_path, 
     source = ("tasks: tasks\nworkflows: [{name: workflow, path: workflow.py}]\nverifier: verify.py\n"
               "machines: ['ssh://worker-one', 'ssh://worker-two']\nimage: eval:dev\n")
     config.write_text(source + "defaults: {cards: 3}\n", encoding="utf-8")
-    monkeypatch.setattr(resource_pool, "probe_host", resource_pool_test_probe)
+    active = set()
+    sessions = []
+
+    @contextmanager
+    def session(host, *, interactive):
+        assert interactive
+        sessions.append(host.target)
+        transport = object()
+        active.add(transport)
+        try:
+            yield replace(host, transport=transport)
+        finally:
+            active.remove(transport)
+
+    def probe(host, *args, **kwargs):
+        assert host.remote.transport in active
+        return resource_pool_test_probe(host, *args, **kwargs)
+
+    monkeypatch.setattr(remote_docker.RemoteHost, "session", session)
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(resource_pool, "probe_host", probe)
     assert main(["check", str(config), "--json"]) == 1
     payload = json.loads(capsys.readouterr().out)
     assert any("same machine" in issue["message"] for issue in payload["issues"])
@@ -97,10 +120,13 @@ def test_capacity_is_per_host_and_check_reports_busy_without_blocking(tmp_path, 
     payload = json.loads(capsys.readouterr().out)
     assert [host["free"] for host in payload["machines"]] == [1, 1]
     assert any(issue["severity"] == "warning" for issue in payload["issues"])
+    assert main(["run", str(config), "--prepare-only", "-o", str(tmp_path / "run")]) == 0
+    assert sessions == ["worker-one", "worker-two"] * 3
+    assert not active
 
 
 def resource_pool_test_probe(host, requested_image, *, inspect_cards=False, programs=()):
-    from cap_eval.resource_pool import Card, HostStatus
+    from cap_eval.sandbox.resource_pool import Card, HostStatus
 
     return HostStatus(host, "sha256:" + "1" * 64, (
         Card("nvidia", "GPU-01234567-89ab-cdef-0123-456789abcdef", 0, "GPU A", "550", "free"),
@@ -109,8 +135,9 @@ def resource_pool_test_probe(host, requested_image, *, inspect_cards=False, prog
 
 
 def test_dynamic_runner_prioritizes_larger_trial_and_retries_with_fresh_lease(tmp_path, monkeypatch):
-    from cap_eval import command_sandbox, quickstart, resource_pool
-    from cap_eval.runner import run_trials
+    from cap_eval.sandbox import command_sandbox, resource_pool
+    from cap_eval.planning import quickstart
+    from cap_eval.execution.runner import run_trials
 
     for name, count in (("a-small", 1), ("z-large", 2)):
         directory = tmp_path / "tasks" / name
@@ -161,7 +188,7 @@ def test_dynamic_runner_prioritizes_larger_trial_and_retries_with_fresh_lease(tm
 
 def test_resource_pool_only_quarantines_confirmed_faults(monkeypatch):
     from dataclasses import replace
-    from cap_eval import resource_pool as resources
+    from cap_eval.sandbox import resource_pool as resources
 
     status = resource_pool_test_probe(resources.Host("local"), "eval", inspect_cards=True)
     first, second = status.cards
@@ -186,7 +213,7 @@ def test_resource_pool_only_quarantines_confirmed_faults(monkeypatch):
 
 def test_remote_multiplex_forwards_allocate_and_cancel_independent_ports(monkeypatch):
     from dataclasses import replace
-    from cap_eval import remote_docker
+    from cap_eval.sandbox import remote_docker
 
     host = replace(remote_docker.parse_remote_host("ssh://alias", user_config=True), control_path="/tmp/control")
     calls = []
@@ -212,7 +239,7 @@ def test_remote_multiplex_forwards_allocate_and_cancel_independent_ports(monkeyp
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires Linux host file leases")
 def test_host_claim_persists_after_process_exit_and_can_select_later_cards(tmp_path):
-    from cap_eval.resource_pool import LEASE_SCRIPT
+    from cap_eval.sandbox.resource_pool import LEASE_SCRIPT
 
     root = tmp_path / "leases"
     script = LEASE_SCRIPT.replace("/tmp/capeval-device-leases-v2", str(root))
@@ -282,7 +309,7 @@ esac
 
 
 def test_resume_recovers_a_host_excluded_by_preflight_only_when_identity_agrees(tmp_path):
-    from cap_eval.resource_pool import ResourcePool
+    from cap_eval.sandbox.resource_pool import ResourcePool
     from cap_eval.storage import write_json
 
     token = "a" * 32
@@ -311,7 +338,7 @@ def test_resume_recovers_a_host_excluded_by_preflight_only_when_identity_agrees(
 
 
 def test_real_pool_moves_a_cpu_retry_off_the_previous_host(monkeypatch):
-    from cap_eval import resource_pool as resources
+    from cap_eval.sandbox import resource_pool as resources
 
     first = resource_pool_test_probe(resources.Host("first"), "eval")
     second = resource_pool_test_probe(resources.Host("second"), "eval")
@@ -327,7 +354,7 @@ def test_real_pool_moves_a_cpu_retry_off_the_previous_host(monkeypatch):
 
 def test_expired_wait_does_not_create_a_claim_or_request_remote_cleanup(tmp_path):
     import time
-    from cap_eval.resource_pool import ResourcePool
+    from cap_eval.sandbox.resource_pool import ResourcePool
 
     class Host:
         address = "first"
@@ -343,9 +370,9 @@ def test_expired_wait_does_not_create_a_claim_or_request_remote_cleanup(tmp_path
 
 
 def test_rejected_password_command_channel_leaves_other_hosts_eligible():
-    from cap_eval.remote_docker import RemoteHost
-    from cap_eval.resource_pool import Host, ResourcePool
-    from cap_eval.ssh_password import PasswordTransport
+    from cap_eval.sandbox.remote_docker import RemoteHost
+    from cap_eval.sandbox.resource_pool import Host, ResourcePool
+    from cap_eval.sandbox.ssh_password import PasswordTransport
 
     class ChannelRejected(Exception):
         pass
@@ -374,7 +401,7 @@ def test_rejected_password_command_channel_leaves_other_hosts_eligible():
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows OpenSSH does not multiplex")
 def test_windows_password_creates_one_reusable_authenticated_session(monkeypatch):
-    from cap_eval import remote_docker, ssh_password
+    from cap_eval.sandbox import remote_docker, ssh_password
 
     actions = []
 
@@ -401,8 +428,49 @@ def test_windows_password_creates_one_reusable_authenticated_session(monkeypatch
     assert actions == ["authenticated", "first", "second"]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows CreateProcess command line")
+@pytest.mark.parametrize("proxy", [r'C:\Windows\System32\OpenSSH\ssh.exe', r'"C:\Program Files\OpenSSH\ssh.exe"', None])
+def test_windows_password_proxy_preserves_paths_and_generated_jump_arguments(monkeypatch, proxy):
+    from types import SimpleNamespace
+    from cap_eval.sandbox import ssh_password
+
+    options = {"hostname": "target", "user": "user", "port": "2222"}
+    if proxy:
+        options["proxycommand"] = f"{proxy} -W %h:%p %r@jump"
+        expected = f"{proxy} -W target:2222 user@jump"
+    else:
+        options["proxyjump"] = "jump"
+        expected = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                    "-W", "[target]:2222", "--", "jump"]
+
+    @contextmanager
+    def socket_for(command):
+        assert command == expected
+        yield "proxy socket"
+
+    class Client:
+        def load_system_host_keys(self):
+            pass
+
+        def get_host_keys(self):
+            return SimpleNamespace(lookup=lambda name: name == "[target]:2222")
+
+        def connect(self, **kwargs):
+            assert kwargs["sock"] == "proxy socket"
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "paramiko", SimpleNamespace(SSHClient=Client, SSHException=RuntimeError))
+    monkeypatch.setattr(ssh_password, "resolved_ssh_options", lambda _: options)
+    monkeypatch.setattr(ssh_password, "proxy_socket", socket_for)
+    monkeypatch.setattr(ssh_password.getpass, "getpass", lambda _: "unused test password")
+    with ssh_password.password_session(object()):
+        pass
+
+
 def test_password_forwards_route_by_destination_and_cancel_independently(monkeypatch):
-    from cap_eval import sandbox_network, ssh_password
+    from cap_eval.sandbox import sandbox_network, ssh_password
 
     class ForwardTransport:
         handler = None
@@ -472,7 +540,7 @@ def test_password_forwards_route_by_destination_and_cancel_independently(monkeyp
 
 
 def test_proxy_socket_exchanges_data_through_a_windows_compatible_stream():
-    from cap_eval.ssh_password import proxy_socket
+    from cap_eval.sandbox.ssh_password import proxy_socket
 
     program = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read(5)[::-1]); sys.stdout.flush()"
     with proxy_socket([sys.executable, "-I", "-c", program]) as endpoint:

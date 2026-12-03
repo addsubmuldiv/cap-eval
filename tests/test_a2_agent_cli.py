@@ -183,7 +183,7 @@ def test_reports_remote_preflight_diagnostic_without_charging_agent_time(a2, mon
 
 @pytest.mark.parametrize("missing", ["remote timing", "wrong trial", "ssh disconnect"])
 def test_no_zero_inferred_from_a_remote_error_or_missing_samples(a2, monkeypatch, missing):
-    from cap_eval.trials import read_usage
+    from cap_eval.execution.trials import read_usage
 
     host, attempt = a2
     host.candidate_exit = 255 if missing == "ssh disconnect" else 70
@@ -217,8 +217,8 @@ def test_ssh_failure_before_candidate_dispatch_is_measured_as_setup(a2, monkeypa
 ])
 def test_relay_teardown_keeps_observed_usage_and_only_certifies_no_dispatch(
         a2, monkeypatch, agent_dispatched, model_exposed, calls, coverage, source):
-    from cap_eval.metering import AnthropicUsage
-    from cap_eval.trials import read_usage
+    from cap_eval.accounting.metering import AnthropicUsage
+    from cap_eval.execution.trials import read_usage
 
     host, attempt = a2
     host.candidate_exit = 70
@@ -245,7 +245,8 @@ def test_relay_teardown_keeps_observed_usage_and_only_certifies_no_dispatch(
 
 
 def test_normal_trial_and_report_consume_preflight_zero_receipts(a2, monkeypatch):
-    from cap_eval import report, runner
+    from cap_eval.reporting import report
+    from cap_eval.execution import runner
 
     host, attempt = a2
     host.candidate_exit = 70

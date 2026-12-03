@@ -20,7 +20,8 @@ pinned_files:
   - run_trial_contract.py
   - isolation.py
   - workflow_tools.py
-  - ../../cap_eval/sandbox_network.py
+  - ../../cap_eval/sandbox/__init__.py
+  - ../../cap_eval/sandbox/sandbox_network.py
   - inputs.py
   - verify.py
   - observe.py

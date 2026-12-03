@@ -8,12 +8,18 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
-from cap_eval import sandbox_network
+from cap_eval.sandbox import sandbox_network
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires Linux Unix-domain sockets")
 class SandboxTransportTests(unittest.TestCase):
+    def setUp(self):
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory())) / ("trial-" * 24)
+        temp.mkdir()
+        self.enterContext(patch.object(tempfile, "tempdir", str(temp)))
+
     def test_fixed_model_relay_round_trip(self):
         class Echo(socketserver.BaseRequestHandler):
             def handle(self):

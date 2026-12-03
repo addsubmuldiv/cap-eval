@@ -114,7 +114,7 @@ CapEval 用执行环境中的 Python 启动 Workflow 入口。Workflow 从 `CAP_
 - **需要判断的要求** 由独立验收 Agent 按题目标准阅读交付代码和 diff。可装审查 Skill，要求结论引用文件位置、代码或检查结果。证据不足时记为 `pending` 等待复核，测试环境或模型通道故障记为 `infra_error`。
 - **验收输入和用量** 使用只读交付物、仅验收阶段可见的标准和私有样本。顶层 `verifier.rubric` 是共用标准，每题可在 `prompt.md` 旁放一个私有的 `acceptance.md` 补充标准。通过 `verifier_inputs` 提供私有样本，候选只能读到自己的任务输入。固定验收标准、Skill、检查工具及模型配置。验收 Agent 通过独立的宿主中继访问模型，单独记录耗时、用量和证据。同题的 Workflow、Skill 和裸基线使用同一验收协议，最终结论不会回传给候选继续修复。
 
-只需确定性验收的题库可以用 `verifier: ./verify.py`。八道题可共用这个脚本，由 `CAP_EVAL_TASK_ID` 区分题目。脚本读取 `CAP_EVAL_WORKSPACE`，向 `CAP_EVAL_VERDICT_FILE` 写入判决，例如 `{"verdict":"pass"}`。历史题库继续保留自己的验收入口。候选与验收各自记录执行和用量。 [试验记录](cap_eval/runner.py) · [报告](cap_eval/report.py)
+只需确定性验收的题库可以用 `verifier: ./verify.py`。八道题可共用这个脚本，由 `CAP_EVAL_TASK_ID` 区分题目。脚本读取 `CAP_EVAL_WORKSPACE`，向 `CAP_EVAL_VERDICT_FILE` 写入判决，例如 `{"verdict":"pass"}`。历史题库继续保留自己的验收入口。候选与验收各自记录执行和用量。 [试验记录](cap_eval/execution/runner.py) · [报告](cap_eval/reporting/report.py)
 
 ## CLI 与预检
 
@@ -177,7 +177,7 @@ local     Ascend 2,3  lfm3-lora / raw-codex              独立验收  01m12s
 | 验收执行 | 复用独立验收阶段，增加 Agent、离线工具及验收专用中继。 |
 | 资源池 | 复用 Docker 与 SSH Docker 执行层，提供设备探测、租约、故障隔离和设备映射。远端并发使用各自的中继端口。 |
 
-完整 `eval.yaml` 继续通过现有入口解析，保留静态 `resources`、`--jobs`、`--only`、`--prepare-only`、`--retry-infra`、外部 adapter 和 BenchFlow 行为。新增字段只进入启用相应功能的清单，历史归档继续可以用 `report` 和 `compare` 离线读取。框架验收使用极简配置、普通 Python 候选和独立验收脚本。用具体题库做一次评测时，由使用者填写该题库的配置。 [清单解析](cap_eval/config.py) · [试验调度](cap_eval/runner.py) · [远端执行](cap_eval/remote_docker.py) · [对比条件](cap_eval/conditions.py)
+完整 `eval.yaml` 继续通过现有入口解析，保留静态 `resources`、`--jobs`、`--only`、`--prepare-only`、`--retry-infra`、外部 adapter 和 BenchFlow 行为。新增字段只进入启用相应功能的清单，历史归档继续可以用 `report` 和 `compare` 离线读取。框架验收使用极简配置、普通 Python 候选和独立验收脚本。用具体题库做一次评测时，由使用者填写该题库的配置。 [清单解析](cap_eval/planning/config.py) · [试验调度](cap_eval/execution/runner.py) · [远端执行](cap_eval/sandbox/remote_docker.py) · [对比条件](cap_eval/reporting/conditions.py)
 
 ## 分阶段实施和验收
 

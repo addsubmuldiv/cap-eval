@@ -6,14 +6,14 @@ import pytest
 import yaml
 
 from cap_eval.cli import main
-from cap_eval.config import load_plan, prepare_run
-from cap_eval.conditions import assess, task_conditions
-from cap_eval.crossrun import compare_runs, merge_evidence, pareto_outcome
-from cap_eval.report import build_report, markdown
+from cap_eval.planning.config import build_plan, load_plan, prepare_run
+from cap_eval.reporting.conditions import assess, task_conditions
+from cap_eval.reporting.crossrun import compare_runs, merge_evidence, pareto_outcome
+from cap_eval.reporting.report import build_report, markdown
 from cap_eval.storage import read_json, write_json
-from cap_eval.task_stats import task_sign_test
-from cap_eval.trials import Slot, attempt_path, execution_order, record_identity
-from cap_eval.usage import observation, usage_result
+from cap_eval.reporting.task_stats import task_sign_test
+from cap_eval.execution.trials import Slot, attempt_path, execution_order, record_identity
+from cap_eval.accounting.usage import observation, usage_result
 
 
 def write_case(root):
@@ -55,7 +55,7 @@ def test_crossrun_counts_retries_checks_tiers_and_allows_model_routing(tmp_path,
     config = write_case(tmp_path)
     base = tmp_path / "base"
     import_records(config, base, [entry("old", [sample("main", 1100)])])
-    monkeypatch.setattr("cap_eval.config.platform.python_version", lambda: "different-launcher")
+    monkeypatch.setattr("cap_eval.planning.config.platform.python_version", lambda: "different-launcher")
     for name, rows in [
         ("retry", [entry("new", [sample("main", 2200)], "infra_error"), entry("new", [sample("main", 1100)])]),
         ("multi", [entry("new", [sample("main", 500), sample("small", 200)])]),
@@ -128,7 +128,7 @@ def run_record(arm, *, tokens=1000, metrics=None, **override):
     return {**record, **override}
 
 
-def controlled_archive(tmp_path, old, new, metrics=None):
+def controlled_archive(tmp_path, old, new, metrics=None, *, dynamic=False):
     config = write_case(tmp_path)
     raw = yaml.safe_load(config.read_text())
     raw["repeats"] = len(old)
@@ -136,7 +136,12 @@ def controlled_archive(tmp_path, old, new, metrics=None):
     if metrics is not None:
         raw["tasks"][0]["metrics"] = metrics
     config.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    plan = load_plan(config)
+    if dynamic:
+        (tmp_path / "verify.py").write_text("pass", encoding="utf-8")
+        raw["tasks"][0].update(cards=2, verifier=["{python}", "{root}/verify.py"])
+        plan = build_plan(raw, tmp_path, compact={"scheduler": "dynamic-v1"})
+    else:
+        plan = load_plan(config)
     run = tmp_path / "run"
     run.mkdir()
     prepare_run(plan, run)
@@ -154,6 +159,70 @@ def both_comparisons(run, manifest, *, exploratory=False):
     single = build_report(run, manifest, exploratory=exploratory)
     cross = compare_runs([f"old={run}:old", f"new={run}:new"], exploratory=exploratory)
     return single["comparisons"][0], cross["comparisons"][0]
+
+
+def placed_record(arm, host, indexes, *, driver="550", kernel="fixture", lease_id="first", **changes):
+    record = run_record(arm, **changes)
+    device_ids = [f"{host}-gpu-{i}" for i in indexes]
+    record["resource_allocation"] = {
+        "host": host, "lease_id": lease_id, "cards": [
+            {"id": device_id, "index": i, "vendor": "nvidia", "model": "GPU A", "driver": driver}
+            for i, device_id in zip(indexes, device_ids)
+        ],
+        "visibility": {"CUDA_VISIBLE_DEVICES": ",".join(device_ids)},
+    }
+    record["isolation"].update(
+        devices=device_ids, host_mode="ssh", remote_host_sha256=host,
+        docker_host={"daemon_id_sha256": host.removeprefix("worker-") * 64, "architecture": "aarch64",
+                     "cpus": 64, "memory_bytes": 2**38, "kernel": kernel, "server_version": "26.1"},
+    )
+    return record
+
+
+@pytest.mark.parametrize(("change", "conflict"), [
+    ("matched", None),
+    ("matched_after_retry", None),
+    ("different_cards", "observed_placement"),
+    ("swapped_repeats", "observed_placement"),
+    ("different_daemon", "observed_placement"),
+    ("different_driver", "observed_hardware"),
+    ("different_retry_driver", "observed_hardware"),
+    ("different_kernel", "observed_isolation"),
+    ("missing_device", "resource_allocation_unrecorded"),
+    ("missing_repeat", "resource_pairing_unrecorded"),
+])
+def test_dynamic_comparison_pairs_exact_placements_and_checks_equivalent_hardware(tmp_path, change, conflict):
+    assignments = [("worker-a", (0, 1)), ("worker-b", (2, 3))]
+    other = assignments[::-1] if change == "swapped_repeats" else assignments
+    old = [[placed_record("old", host, cards)] for host, cards in assignments]
+    new = [[placed_record("new", host, cards, lease_id="second")] for host, cards in other]
+    if change == "different_cards":
+        new[1][0] = placed_record("new", "worker-b", (4, 5))
+    elif change in ("matched_after_retry", "different_retry_driver"):
+        driver = "551" if change == "different_retry_driver" else "550"
+        new[1].insert(0, placed_record("new", "worker-a", (4, 5), driver=driver, verdict="infra_error"))
+    elif change == "different_daemon":
+        new[1][0]["isolation"]["docker_host"]["daemon_id_sha256"] = "c" * 64
+    elif change == "different_driver":
+        old[1][0] = placed_record("old", *assignments[1], driver="551")
+        new[1][0] = placed_record("new", *assignments[1], driver="551")
+    elif change == "different_kernel":
+        old[1][0] = placed_record("old", *assignments[1], kernel="other")
+        new[1][0] = placed_record("new", *assignments[1], kernel="other")
+    elif change == "missing_device":
+        del new[1][0]["resource_allocation"]["cards"][0]["id"]
+    elif change == "missing_repeat":
+        new[1] = []
+
+    run, manifest = controlled_archive(tmp_path, old, new, dynamic=True)
+    for pair in both_comparisons(run, manifest):
+        row, = pair["tasks"]
+        if conflict is None:
+            assert row["evidence_grade"] == "controlled"
+        elif change in ("missing_device", "missing_repeat"):
+            assert conflict in row["limitations"] and row["evidence_grade"] != "controlled"
+        else:
+            assert conflict in row["incompatible"] and row["evidence_grade"] == "incompatible"
 
 
 @pytest.mark.parametrize(("change", "field", "expected"), [
@@ -315,7 +384,7 @@ def test_single_tier_model_omitting_service_tier_keeps_formal_cost_and_pareto(tm
 
 
 def test_exploratory_mode_provides_labeled_regressions_pareto_and_arm_summary(tmp_path):
-    from cap_eval.crossrun import comparison_markdown
+    from cap_eval.reporting.crossrun import comparison_markdown
 
     old_rec = run_record("old", tokens=2000, verification={"evidence_trust": "cooperative", "metrics": {"quality": 10}})
     new_rec = run_record("new", tokens=1000, verification={"evidence_trust": "cooperative", "metrics": {"quality": 12}})
@@ -341,7 +410,7 @@ def test_exploratory_mode_provides_labeled_regressions_pareto_and_arm_summary(tm
 
 
 def test_trial_prefix_handles_utf8_bom_cleanly(tmp_path):
-    from cap_eval.runner import prepare_attempt
+    from cap_eval.execution.runner import prepare_attempt
 
     config = write_case(tmp_path)
     (tmp_path / "prompt").write_bytes(b"\xef\xbb\xbfHello prompt")

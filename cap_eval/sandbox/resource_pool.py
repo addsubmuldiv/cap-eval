@@ -13,7 +13,7 @@ import time
 from uuid import uuid4
 
 from .remote_docker import RemoteHost
-from .storage import EvalError, read_json, write_json
+from ..storage import EvalError, read_json, write_json
 
 
 GPU_ID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)

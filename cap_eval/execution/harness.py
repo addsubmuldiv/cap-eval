@@ -10,8 +10,8 @@ import stat
 
 import yaml
 
-from .config import ConfigLoader
-from .storage import EvalError, checked_mode, path_digest
+from ..planning.config import ConfigLoader
+from ..storage import EvalError, checked_mode, path_digest
 
 
 SKILL_ROOT = {"codex": ".agents", "claude-code": ".claude", "claude": ".claude"}

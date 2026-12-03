@@ -2,10 +2,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from cap_eval import report, runner
+from cap_eval.reporting import report
+from cap_eval.execution import runner
 from cap_eval.storage import read_json, write_json
-from cap_eval.task_stats import task_sample
-from cap_eval.trials import Slot, attempt_path, read_attempts, record_identity
+from cap_eval.reporting.task_stats import task_sample
+from cap_eval.execution.trials import Slot, attempt_path, read_attempts, record_identity
 
 
 @pytest.mark.parametrize("adapter", ["a2", "fsdp-onboarding", "custom-domain"])
@@ -28,8 +29,9 @@ def test_normal_adapter_trial_records_only_its_own_clock_without_phase_receipt(
 
 @pytest.mark.parametrize("argv", [
     ["python", "-I", "/opt/pkg/cap_eval/adapter_contract.py", "/opt/suite/controller.py", "candidate"],
-    [r"C:\Python312\python.exe", "-I", r"D:\pkg\cap_eval\adapter_contract.py", "a2", "candidate"],
-    ["/opt/python3.12", "/opt/pkg/cap_eval/adapter_contract.py", "custom-domain", "candidate", "raw"],
+    ["python", "-I", "/opt/pkg/cap_eval/adapters/adapter_contract.py", "/opt/suite/controller.py", "candidate"],
+    [r"C:\Python312\python.exe", "-I", r"D:\pkg\cap_eval\adapters\adapter_contract.py", "a2", "candidate"],
+    ["/opt/python3.12", "/opt/pkg/cap_eval/adapters/adapter_contract.py", "custom-domain", "candidate", "raw"],
 ])
 def test_legacy_record_with_isolated_adapter_launcher_separates_outer_time(argv):
     execution = {"argv": argv, "duration_seconds": 27}
@@ -41,8 +43,8 @@ def test_legacy_record_with_isolated_adapter_launcher_separates_outer_time(argv)
 
 @pytest.mark.parametrize("argv", [
     ["python", "/local/run_trial.py", "candidate"], ["python", "main.py", "/scripts/controller.py", "candidate"],
-    ["python", "/opt/cap_eval/adapter_contract.py", "/opt/suite/controller.py", "verify"],
-    ["bash", "/opt/cap_eval/adapter_contract.py", "/opt/suite/controller.py", "candidate"],
+    ["python", "/opt/cap_eval/adapters/adapter_contract.py", "/opt/suite/controller.py", "verify"],
+    ["bash", "/opt/cap_eval/adapters/adapter_contract.py", "/opt/suite/controller.py", "candidate"],
     [],
 ])
 def test_local_or_unidentified_archived_command_preserves_command_timing(argv):

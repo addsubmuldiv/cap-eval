@@ -17,10 +17,12 @@ CONTROLS = (
     "../benchmarks/a2/submission_worker.py",
     "../benchmarks/a2/workflow.sh",
     "../cap_eval/__init__.py",
-    "../cap_eval/sandbox_network.py",
-    "../cap_eval/metering.py",
-    "../cap_eval/relay_protocols.py",
-    "../cap_eval/usage.py",
+    "../cap_eval/sandbox/__init__.py",
+    "../cap_eval/sandbox/sandbox_network.py",
+    "../cap_eval/accounting/__init__.py",
+    "../cap_eval/accounting/metering.py",
+    "../cap_eval/accounting/relay_protocols.py",
+    "../cap_eval/accounting/usage.py",
 )
 PASS_ENV = {
     "CAP_EVAL_A2_TARGET", "CAP_EVAL_A2_ROOT", "CAP_EVAL_A2_DEVICE", "CAP_EVAL_A2_SSH_PORT",

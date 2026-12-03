@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from .relay_protocols import AnthropicUsage, GeminiJSONArray, GeminiUsage, OpenAIUsage, label
-from .storage import EvalError, json_digest, now, write_json, write_text
+from ..storage import EvalError, json_digest, now, write_json, write_text
 from .usage import RELAY_MODES, count, mapping, usage_result, validate_observation
 
 

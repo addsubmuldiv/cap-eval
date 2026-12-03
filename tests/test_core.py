@@ -81,7 +81,8 @@ def record_dir(output, candidate, attempt=1):
 ])
 def test_adapter_usage_survives_post_dispatch_failure(tmp_path, monkeypatch, source, provenance):
     from types import SimpleNamespace
-    from cap_eval import adapter_contract, runner
+    from cap_eval.adapters import adapter_contract
+    from cap_eval.execution import runner
 
     receipt = {"coverage": "complete", "source": source, "requests": 1,
                "by_model": {"model": {"input_tokens": 100, "output_tokens": 8}}}
@@ -351,7 +352,7 @@ def test_compare_reuses_baseline_and_reports_changed_protocol(fixture):
 
 
 def test_repeated_samples_do_not_pair_by_repeat_number():
-    from cap_eval.report import compare
+    from cap_eval.reporting.report import compare
 
     def row(verdict, seconds):
         return {"verdict": verdict, "timing": {"candidate_status": "exited", "candidate_returncode": 0,

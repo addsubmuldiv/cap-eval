@@ -15,17 +15,17 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
-from .config import Plan, expand_root
+from ..planning.config import Plan, expand_root
 from .harness import AUTH_FILES, skill_activation, skill_installation, subscription_file
-from .metering import local_metering
-from .native_usage import read_events, read_native_usage
-from .storage import EvalError, copy_pinned, file_digest, now, read_json, write_json, write_text
+from ..accounting.metering import local_metering
+from ..accounting.native_usage import read_events, read_native_usage
+from ..storage import EvalError, copy_pinned, file_digest, now, read_json, write_json, write_text
 from .trials import (
     VERDICTS, Slot, attempt_path, candidate_usage, evidence_list, next_attempt, read_attempts, read_usage,
     execution_order, interrupted_usage, record_identity, validate_usage,
 )
-from .usage import route_usage
-from .windows_job import WindowsJob
+from ..accounting.usage import route_usage
+from ..sandbox.windows_job import WindowsJob
 
 
 @dataclass(frozen=True)
@@ -159,7 +159,7 @@ def run_command(
             expanded[0] = str(Path(executable).resolve())
     adapter_options = {"managed_metering": (), "candidate_only_env": (), "candidate_home_defaults": {}, "host_system_env": {}}
     if adapter:
-        from .adapter_contract import adapter_runtime_options, contract_path, trusted_adapter_argv
+        from ..adapters.adapter_contract import adapter_runtime_options, contract_path, trusted_adapter_argv
         script = Path(expanded[1]) if len(expanded) > 1 else None
         expanded = trusted_adapter_argv(adapter, expanded)
         if script is not None and contract_path(script).is_file():
@@ -209,7 +209,7 @@ def run_command(
                                                   provider=meter.get("provider"), model_aliases=meter.get("model_aliases"),
                                                   capture=capture, cache_key=context.cache_key))
                     if candidate.get("prompt_stdin") and candidate.get("harness") == "codex" and protocol == "openai-relay":
-                        from .sandbox_network import fixed_codex_relay
+                        from ..sandbox.sandbox_network import fixed_codex_relay
                         expanded = fixed_codex_relay(expanded, env["OPENAI_BASE_URL"])
                         outcome["argv"] = expanded
             stdin = subprocess.DEVNULL
@@ -279,7 +279,7 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
                      host=(sandbox or {}).get("host", "local"),
                      devices=(sandbox or {}).get("_card_keys", (sandbox or {}).get("devices", [])))
         if sandbox:
-            from .command_sandbox import run_docker_phase
+            from ..sandbox.command_sandbox import run_docker_phase
             check_command_inputs(controls, context.config_dir)
             extra = {"cache_key": context.cache_key} if context.cache_key and meter is not None else {}
             phase_sandbox = sandbox
@@ -409,7 +409,7 @@ def prepare_attempt(run_dir: Path, directory: Path, task: dict, plan: Plan, slot
 
 
 def benchflow_trial(manifest: dict, task: dict, candidate: dict, context: ExecutionContext) -> dict:
-    from .benchflow_backend import run_benchflow
+    from ..adapters.benchflow_backend import run_benchflow
 
     native_task = {
         **task,
@@ -437,7 +437,7 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
     started_at = now()
     try:
         if lease is not None:
-            from .resource_pool import selected_sandbox, verify_visible
+            from ..sandbox.resource_pool import selected_sandbox, verify_visible
             sandbox = selected_sandbox(task["sandbox"], lease)
             verify_visible(lease, sandbox)
             task = {**task, "sandbox": sandbox}

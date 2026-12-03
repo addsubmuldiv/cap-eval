@@ -6,7 +6,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import time
 
-from .storage import write_json
+from ..storage import write_json
 from .trials import next_attempt, read_attempts, slots
 
 

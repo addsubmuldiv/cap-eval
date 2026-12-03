@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 from tempfile import TemporaryDirectory
 
-from cap_eval.benchflow_backend import run_benchflow
+from cap_eval.adapters.benchflow_backend import run_benchflow
 
 
 class BenchFlowBackendTests(unittest.TestCase):
@@ -50,8 +50,8 @@ class BenchFlowBackendTests(unittest.TestCase):
                 (trial / "verifier" / "reward.txt").write_text(reward_text, encoding="utf-8")
             return subprocess.CompletedProcess(args, jobs_exit)
 
-        with patch("cap_eval.benchflow_backend.shutil.which", return_value="benchflow"), patch(
-            "cap_eval.benchflow_backend.subprocess.run", side_effect=run_cli
+        with patch("cap_eval.adapters.benchflow_backend.shutil.which", return_value="benchflow"), patch(
+            "cap_eval.adapters.benchflow_backend.subprocess.run", side_effect=run_cli
         ):
             return run_benchflow(
                 task={"id": "orders", "benchflow_target": str(self.task)},

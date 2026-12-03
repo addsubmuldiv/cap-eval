@@ -14,7 +14,7 @@ CONTROLS = (
         "observer_support", "template_audit", "preflight", "prepare_cases", "recipe", "native_launch",
         "freeze", "weights", "reduce_checkpoint")),
     *(f"recipes/{name}" for name in ("matrix.yaml", "text.yaml", "minicpmv-full.yaml")),
-    "../../cap_eval/sandbox_network.py",
+    "../../cap_eval/sandbox/__init__.py", "../../cap_eval/sandbox/sandbox_network.py",
 )
 PASS_ENV = {
     "FSDP_EVAL_ROOT", "FSDP_MINDSPEED_SOURCE", "FSDP_CODEX_AUTH",

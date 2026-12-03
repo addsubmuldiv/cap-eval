@@ -2,6 +2,19 @@
 
 CapEval 比较同一批任务上不同 Agent、Skill 和 Workflow 的完成情况、耗时和 token 消耗。候选接收同一份任务描述，任务方提供验收入口。
 
+## 源码目录
+
+| 目录 | 职责 |
+| --- | --- |
+| [`cap_eval/planning/`](cap_eval/planning/) | 读取配置、预检、冻结任务清单 |
+| [`cap_eval/execution/`](cap_eval/execution/) | 调度试次、执行候选和验收、导入结果 |
+| [`cap_eval/sandbox/`](cap_eval/sandbox/) | 容器隔离、SSH、模型中继和加速卡租约 |
+| [`cap_eval/reporting/`](cap_eval/reporting/) | 报告、对照条件与统计 |
+| [`cap_eval/accounting/`](cap_eval/accounting/) | 原生用量、计量协议和定价 |
+| [`cap_eval/adapters/`](cap_eval/adapters/) | 外部评测适配器契约和 BenchFlow 后端 |
+
+命令行入口在 [`cap_eval/cli.py`](cap_eval/cli.py)。具体题库与宿主脚本分别在 [`benchmarks/`](benchmarks/) 和 [`scripts/`](scripts/)。
+
 ## 运行与报告
 
 通用命令评测只需要任务输入、候选入口和验收命令。仓库里的 A2、FSDP 题库及其宿主适配器仅在运行对应配置时使用。
@@ -212,7 +225,7 @@ cap-eval run benchmarks/files/benchflow.yaml -o runs/benchflow-files
 
 `benchmarks/a2/eval.yaml` 固定了 MindSpeed-Agent、CANN Bot 的版本和共同的 FP16 BiasReLU 任务。运行前在目标主机的专用目录准备下列内容。
 
-- 将本项目的 `benchmarks/a2/`、`scripts/a2-host.sh`、`scripts/a2_container.py`、`scripts/a2_runtime.py`、`cap_eval/__init__.py` 和 `cap_eval/sandbox_network.py` 按相对路径同步到 `payload/`。适配器会核对两端文件摘要。
+- 将本项目的 `benchmarks/a2/`、`scripts/a2-host.sh`、`scripts/a2_container.py`、`scripts/a2_runtime.py`、`cap_eval/__init__.py`、`cap_eval/sandbox/__init__.py` 和 `cap_eval/sandbox/sandbox_network.py` 按相对路径同步到 `payload/`。适配器会核对两端文件摘要。
 - `sources/` 包含 `mindspeed`、`cannbot`、`cannbot-skills` 和 `cannbot-knowledge` 四个 Git 仓库。受控运行会用 `git archive` 提取该候选所需的固定提交，给每轮单独的副本。
 - `venv/bin/python` 可导入 PyTorch、torch_npu、Triton-Ascend、PyYAML 和 requests。`node-tools/node_modules/.bin/claude` 为 Claude Code 2.1.332。运行环境需要 Node、Git、jq、C++ 编译器和与其兼容的运行库。专用工具可放在 `bin/`，兼容运行库可放在 `host-libs/`。同时安装通用 Triton 和 Triton-Ascend 时，先安装 PyTorch 及其依赖，最后安装 Triton-Ascend，再检查可导入昇腾后端。
 

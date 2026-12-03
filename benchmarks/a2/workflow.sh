@@ -71,7 +71,7 @@ export CANNBOT_KNOWLEDGE_ROOT="$sources/cannbot-knowledge"
 if [[ -f /opt/capeval/model_network.py ]]; then
     export CAP_EVAL_CLI_POLICY=/opt/capeval/model_network.py
 else
-    export CAP_EVAL_CLI_POLICY="$suite/../../cap_eval/sandbox_network.py"
+    export CAP_EVAL_CLI_POLICY="$suite/../../cap_eval/sandbox/sandbox_network.py"
 fi
 if [[ "$mode" != --agent ]]; then
     mkdir -p "$workspace/reference" "$CLAUDE_CONFIG_DIR" "$HOME/.a2-cli"

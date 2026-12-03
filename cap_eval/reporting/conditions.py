@@ -2,8 +2,8 @@
 
 import re
 
-from .pricing import model_has_multiple_tiers, select_rule
-from .storage import json_digest
+from ..accounting.pricing import model_has_multiple_tiers, select_rule
+from ..storage import json_digest
 
 
 def isolation_level(receipt):
@@ -31,6 +31,38 @@ def usage_models(usage):
     return names - {"unknown-model"}, names & {"unknown-model"}
 
 
+def accelerator_profile(allocation, count):
+    """Describe the measured hardware without the physical device identifiers."""
+    if not isinstance(allocation, dict) or not isinstance(allocation.get("host"), str) or not allocation["host"].strip():
+        return None
+    cards = allocation.get("cards")
+    if not isinstance(cards, list) or len(cards) != count:
+        return None
+    fields = ("vendor", "model", "driver")
+    for card in cards:
+        if (not isinstance(card, dict) or type(card.get("index")) is not int or card["index"] < 0
+                or any(not isinstance(card.get(key), str) or card[key].strip().lower() in ("", "unknown")
+                       for key in (*fields, "id"))):
+            return None
+    if len({card["id"] for card in cards}) != count or len({card["index"] for card in cards}) != count:
+        return None
+    return sorted(tuple(card[key] for key in fields) for card in cards)
+
+
+def scored_placement(row, count):
+    """Bind the scored attempt to the exact host and allocation for its repeat."""
+    allocation = row.get("resource_allocation")
+    receipt = row["isolation"] if isinstance(row.get("isolation"), dict) else {}
+    host = receipt.get("docker_host")
+    if not isinstance(host, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(host.get("daemon_id_sha256"))):
+        return None
+    if accelerator_profile(allocation, count) is None:
+        return None
+    return json_digest({"allocation": {key: value for key, value in allocation.items() if key != "lease_id"},
+                        "daemon": host["daemon_id_sha256"], "endpoint": receipt.get("remote_host_sha256"),
+                        "devices": receipt.get("devices", [])})
+
+
 def task_conditions(manifest, task, rows, prices, attempts=None):
     pins = [*manifest.get("pinned_files", []), *task.get("pinned_files", [])]
     valid = [row for row in rows if row["verdict"] in ("pass", "fail")]
@@ -40,7 +72,9 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
     reviewer_models = set()
     reviewer_routes = set()
     scheduler = manifest.get("quickstart", {}).get("scheduler")
+    cards = task.get("cards", 0)
     placements = set()
+    hardware = set()
     native_budget = task["backend"] == "benchflow" and bool(task.get("benchflow_target", {}).get("sha256"))
     if not valid:
         gaps.add("missing_valid_trials")
@@ -52,10 +86,25 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
         receipt = row["isolation"] if isinstance(row.get("isolation"), dict) else {}
         level = isolation_level(receipt)
         levels.add(level)
+        if scheduler:
+            allocation = row.get("resource_allocation")
+            if isinstance(allocation, dict) and allocation:
+                placements.add(json_digest({key: value for key, value in allocation.items() if key != "lease_id"}))
+            profile = accelerator_profile(allocation, cards)
+            if profile is None:
+                gaps.add("resource_allocation_unrecorded")
+            else:
+                hardware.add(json_digest(profile))
         if level == "container":
             protocol = dict(receipt)
             if str(protocol.get("web_search", "")).startswith("disabled-by-"):
                 protocol["web_search"] = "disabled"
+            if scheduler and isinstance(protocol.get("docker_host"), dict):
+                # Exact placement is checked separately within each scored pair.
+                protocol.pop("devices", None)
+                protocol.pop("remote_host_sha256", None)
+                protocol["docker_host"] = {key: value for key, value in protocol["docker_host"].items()
+                                           if key != "daemon_id_sha256"}
             runtime_ids.add(json_digest(protocol))
         else:
             gaps.add("isolation_unverified")
@@ -63,12 +112,6 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
             gaps.add("interrupted_attempt")
         elif row.get("source") != "run":
             gaps.add("external_judgment")
-        if scheduler:
-            placement = row.get("resource_allocation")
-            if placement:
-                placements.add(json_digest({key: value for key, value in placement.items() if key != "lease_id"}))
-            else:
-                gaps.add("resource_allocation_unrecorded")
         if receipt.get("web_search") == "unverified-custom-command" and receipt.get("network") != "none":
             gaps.add("search_policy_unverified")
         if type(row.get("jobs")) is int and row["jobs"] > 0:
@@ -137,6 +180,15 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
             if (not service and not sample.get("price_tier") and tier in (None, "standard")
                     and model_has_multiple_tiers(prices, sample)):
                 meter_gaps.add("service_tier_unrecorded")
+    paired = {}
+    if scheduler:
+        for row in valid:
+            repeat = row.get("repeat")
+            placement = scored_placement(row, cards)
+            if type(repeat) is not int or repeat < 1 or str(repeat) in paired or placement is None:
+                gaps.add("resource_pairing_unrecorded")
+            else:
+                paired[str(repeat)] = placement
     result = {
         "inputs": {key: task[key]["sha256"] for key in (
             ("benchflow_target",) if task["backend"] == "benchflow" else ("prompt", "workspace")) if key in task},
@@ -163,16 +215,18 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
         result["reviewer_models"] = sorted(reviewer_models)
         result["reviewer_routes"] = sorted(reviewer_routes)
     if scheduler:
-        result["cards"] = task.get("cards", 0)
+        result["cards"] = cards
         result["allocation_policy"] = scheduler
         result["observed_placement"] = sorted(placements)
+        result["paired_placement"] = paired
+        result["observed_hardware"] = sorted(hardware)
     return result
 
 
 def assess(left, right):
     observed = {"observed_models", "unconfirmed_models", "routes", "gaps", "meter_limitations", "isolation_levels",
                 "observed_isolation", "runtime", "timing_basis", "jobs", "reviewer_models", "reviewer_routes",
-                "observed_placement"}
+                "observed_placement", "paired_placement", "observed_hardware"}
     conflicts = [key for key in dict.fromkeys((*left, *right))
                  if key not in observed and left.get(key) != right.get(key)]
     gaps = set(left["gaps"]) | set(right["gaps"])
@@ -191,9 +245,14 @@ def assess(left, right):
     a, b = left.get("reviewer_routes", []), right.get("reviewer_routes", [])
     if len(a) > 1 or len(b) > 1 or (a and b and a != b):
         conflicts.append("reviewer_routes")
-    a, b = left.get("observed_placement", []), right.get("observed_placement", [])
+    a, b = left.get("observed_hardware", []), right.get("observed_hardware", [])
     if len(a) > 1 or len(b) > 1 or (a and b and a != b):
+        conflicts.append("observed_hardware")
+    a, b = left.get("paired_placement", {}), right.get("paired_placement", {})
+    if any(a[repeat] != b[repeat] for repeat in a.keys() & b.keys()):
         conflicts.append("observed_placement")
+    if a.keys() != b.keys():
+        gaps.add("resource_pairing_unrecorded")
     for model in left["routes"].keys() & right["routes"].keys():
         a, b = left["routes"][model], right["routes"][model]
         for i, key in enumerate(("provider", "service_tier", "price_tier", "billing_mode")):

@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from cap_eval.cli import main
-from cap_eval import quickstart
+from cap_eval.planning import quickstart
 from cap_eval.storage import read_json
 
 

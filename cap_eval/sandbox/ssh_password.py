@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 import getpass
 import io
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import shlex
@@ -13,7 +14,7 @@ import subprocess
 from threading import Lock, Thread
 import time
 
-from .storage import EvalError
+from ..storage import EvalError
 
 
 class ChannelProcess:
@@ -175,9 +176,9 @@ def request(operation, timeout, abort):
 
 
 @contextmanager
-def proxy_socket(argv):
+def proxy_socket(command):
     client, relay = socket.socketpair()
-    with client, relay, subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as process:
+    with client, relay, subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as process:
         def from_child():
             try:
                 for data in iter(lambda: process.stdout.read(65_536), b""):
@@ -258,20 +259,23 @@ def password_session(host):
 
     proxy = options.get("proxycommand")
     jump = options.get("proxyjump")
-    if jump and jump.lower() != "none" and (not proxy or proxy.lower() == "none"):
+    command = None
+    if proxy and proxy.lower() != "none":
+        expanded = proxy.replace("%h", hostname).replace("%p", str(port)).replace("%r", username)
+        # CreateProcess consumes the Windows command line directly, preserving quoted paths and backslashes.
+        command = expanded if os.name == "nt" else shlex.split(expanded)
+    elif jump and jump.lower() != "none":
         hops = jump.split(",")
-        jump_args = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"]
+        command = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"]
         if len(hops) > 1:
-            jump_args.extend(("-J", ",".join(hops[:-1])))
-        jump_args.extend(("-W", f"[{hostname}]:{port}", "--", hops[-1]))
-        proxy = shlex.join(jump_args)
+            command.extend(("-J", ",".join(hops[:-1])))
+        command.extend(("-W", f"[{hostname}]:{port}", "--", hops[-1]))
     with ExitStack() as stack:
         stack.callback(client.close)
         try:
             sock = None
-            if proxy and proxy.lower() != "none":
-                command = proxy.replace("%h", hostname).replace("%p", str(port)).replace("%r", username)
-                sock = stack.enter_context(proxy_socket(shlex.split(command)))
+            if command:
+                sock = stack.enter_context(proxy_socket(command))
             elif key_name != hostname:
                 sock = stack.enter_context(socket.create_connection((hostname, port), timeout=12))
             password = getpass.getpass(f"SSH password for {username}@{hostname}: ")
