@@ -1,20 +1,37 @@
 # 可运行示例
 
-## Python Workflow
+本目录提供两个开箱即用的示例，帮助你快速验证 CapEval 的基本流程。
 
-在仓库根目录运行。两个候选都写出结果，独立验收脚本会判一组通过、一组失败。这个示例使用本机 Python。
+## 1. Python Workflow 示例（本机直接运行）
+
+无需 Docker 或模型 API Key，仅需本机 Python。示例包含两个候选：
+- `workflow`：统计 `sample.txt` 的词数并写入 `result.txt`（验收通过）
+- `baseline`：统计行数并写入 `result.txt`（验收失败）
+
+在仓库根目录执行：
 
 ```sh
 python -m pip install -e .
 cap-eval run examples/workflow/eval.yaml -o runs/example-workflow
 ```
 
-查看 `runs/example-workflow/report.md` 和 `report.json`。
+运行结束后查看生成的报告：
+- `runs/example-workflow/report.md`
+- `runs/example-workflow/report.json`
 
-## BenchFlow
+相关文件：[eval.yaml](workflow/eval.yaml) · [workflow.py](workflow/workflow.py) · [verify.py](workflow/verify.py)
 
-在装有 Docker 和 BenchFlow 的 Linux 环境运行。订单汇总题用 `oracle` 和 `nop` 演示 BenchFlow 自带的候选和验收。
+---
+
+## 2. BenchFlow 文件任务示例（Linux + Docker）
+
+在已安装 Docker 和 BenchFlow（例如 `0.9.3`）的 Linux 环境中运行。示例以订单汇总题 `order-totals` 演示 BenchFlow 内置的 `oracle`（标准解，通过）和 `nop`（空操作，失败）候选与原生验收器：
 
 ```sh
+bench --version
 cap-eval run examples/benchflow/eval.yaml -o runs/example-benchflow
 ```
+
+如 `bench` 不在默认 `PATH` 中，可通过环境变量 `CAP_EVAL_BENCHFLOW_BIN` 指定其可执行路径。BenchFlow 任务包使用其自身的验收时限；普通命令任务使用 CapEval 配置中的 `verifier_timeout_seconds`。
+
+相关文件：[eval.yaml](benchflow/eval.yaml) · [order-totals/task.md](benchflow/order-totals/task.md)
