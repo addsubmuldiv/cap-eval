@@ -47,6 +47,11 @@ def configured(tmp_path, monkeypatch):
 def test_agent_review_preserves_tool_gate_private_inputs_and_evidence(configured, monkeypatch, mandatory, message, expected, stages):
     root, config = configured
     config["verifier_inputs"] = ["test.py"]
+    config["cache_policy"] = "trial_prefix"
+    (root / "candidate-skill").mkdir()
+    (root / "candidate-skill" / "SKILL.md").write_text(
+        "---\nname: candidate-only\n---\nCandidate skill", encoding="utf-8")
+    config.update(workflows=[], skills=["candidate-skill"], harness="codex")
     plan = quickstart.preflight(config, root, credentials=False).require_plan()
     out = root / "run"
     out.mkdir()
@@ -56,9 +61,11 @@ def test_agent_review_preserves_tool_gate_private_inputs_and_evidence(configured
     def docker(argv, files, context, phase, timeout, **options):
         trace.append(phase)
         if phase == "candidate":
-            assert context.prompt.read_text() == "public prompt"
-            assert options["sandbox"]["network"] == "none"
+            assert "public prompt" in context.prompt.read_text()
+            assert "Use $candidate-only" in context.prompt.read_text()
+            assert options["sandbox"]["network"] == "relay"
             assert all("rubric.md" not in entry["path"] for entry in files)
+            (context.attempt_dir / "candidate.stdout.log").write_text('{"type":"turn.completed"}', encoding="utf-8")
             (context.workspace / "answer.txt").write_text("candidate's code", encoding="utf-8")
         elif phase == "verifier":
             assert options["sandbox"]["network"] == "none"
@@ -71,6 +78,8 @@ def test_agent_review_preserves_tool_gate_private_inputs_and_evidence(configured
             prompt = context.prompt.read_text()
             assert "private rubric" in prompt and "private task criterion" in prompt
             assert "public prompt" in prompt and "tests" in prompt
+            assert "Use $candidate-only" not in prompt and "[CapEval trial" not in prompt
+            assert "CAP_EVAL_CANDIDATE_ID" not in command_sandbox.phase_env(context, phase, timeout, None)
             assert "code-review" in str(options["review_skills"])
             event = {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(message)}}
             terminal = {"type": "turn.completed"}
@@ -84,7 +93,7 @@ def test_agent_review_preserves_tool_gate_private_inputs_and_evidence(configured
     run_trials(out, plan)
     record_file, = out.glob("trials/*/*/*/*/record.json")
     record = read_json(record_file)
-    assert record["verdict"] == expected and trace == stages
+    assert record["verdict"] == expected and trace == stages, record.get("reason")
     assert record["verification"]["evidence_trust"] == "independent"
     if "reviewer" in stages:
         assert record["verifier_usage"]["source"] == "mock_relay"

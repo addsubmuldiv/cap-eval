@@ -76,10 +76,20 @@ def create_rejected(stderr):
             return True
         if line.startswith(b'docker: '):
             line = line[len(b'docker: '):]
+        # A Unix socket connect failure occurs before the create request is sent.
+        connect_failure = re.fullmatch(
+            rb'(?:permission denied while trying to connect to the docker daemon socket at unix://[^:]+: )?'
+            rb'(?:(?:get|post|head) "[^"]+": )?dial unix .+: connect: '
+            rb'(?:permission denied|connection refused|no such file or directory)',
+            line, re.IGNORECASE,
+        )
+        if connect_failure:
+            return True
         prefix = b'Error response from daemon: '
         if line.startswith(prefix) and line[len(prefix):].lower().startswith((
             b'no such image:', b'invalid mount config for type', b'invalid reference format',
             b'error gathering device information while adding custom device', b'could not select device driver',
+            b'conflict. the container name ',
         )):
             return True
     return False
@@ -95,14 +105,28 @@ if action == 'docker-create':
         raise RuntimeError('invalid CapEval container name')
     store(token_fd, 'creating:' + name)
     # Retain the fence if this Python process disappears before its Docker client exits.
-    result = subprocess.run(['docker', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            pass_fds=(token_fd,), start_new_session=True)
-    if result.returncode == 0 or (result.returncode > 0 and create_rejected(result.stderr)):
+    try:
+        client = subprocess.Popen(['docker', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  pass_fds=(token_fd,), start_new_session=True)
+    except OSError:
+        # The client could not be started; nothing was sent to the daemon.
         store(token_fd, 'active')
-    # A failed client may have lost the daemon response while creation was still in progress.
-    sys.stdout.buffer.write(result.stdout)
-    sys.stderr.buffer.write(result.stderr)
-    raise SystemExit(result.returncode)
+        raise
+    try:
+        stdout, stderr = client.communicate(timeout=25)
+    except (OSError, subprocess.TimeoutExpired):
+        # I/O failures after launch leave creation uncertain.
+        client.kill()
+        client.wait(timeout=5)
+        raise
+    finally:
+        client.stdout.close()
+        client.stderr.close()
+    if client.returncode == 0 or (client.returncode > 0 and create_rejected(stderr)):
+        store(token_fd, 'active')
+    sys.stdout.buffer.write(stdout)
+    sys.stderr.buffer.write(stderr)
+    raise SystemExit(client.returncode)
 
 if action not in ('acquire', 'release'):
     raise RuntimeError('unknown CapEval lease operation')
@@ -116,7 +140,7 @@ if action == 'release':
     if any(len(row) != 2 or not re.fullmatch(r'[0-9a-f]{64}', row[0]) for row in rows):
         raise RuntimeError('Docker returned an invalid CapEval container ID')
     if pending and not any(name == pending for _, name in rows):
-        raise RuntimeError('Docker did not confirm completion of the pending CapEval create')
+        raise RuntimeError('Docker did not confirm completion of the pending CapEval create: ' + pending)
     store(token_fd, 'cancelled')
     ids = [identifier for identifier, _ in rows]
     if ids:
@@ -375,7 +399,7 @@ def inventory(host, *, deadline=None):
     return cards + (ascend_cards(ascend, mapping) if mapping else ())
 
 
-def probe_host(host, requested_image, *, inspect_cards=False, programs=()):
+def probe_host(host, requested_image, *, inspect_cards=False, programs=(), sandbox=None):
     if requested_image.startswith("-"):
         raise EvalError("Use a Docker image name or immutable image ID.")
     resolved = host.docker(("image", "inspect", "--format", "{{.Id}}", requested_image))
@@ -388,7 +412,14 @@ def probe_host(host, requested_image, *, inspect_cards=False, programs=()):
         if any(name not in ("python3", "codex", "claude") for name in programs):
             raise EvalError("Unsupported runtime probe.")
         script = "for name; do if command -v \"$name\" >/dev/null; then printf '%s\\n' \"$name\"; fi; done"
-        result = host.probe_container(resolved, (), "/bin/sh", ("-c", script, "capeval", *programs))
+        from .command_sandbox import apply_init_shell, probe_options
+
+        sandbox = sandbox or {}
+        options = probe_options(sandbox)
+        if host.remote is not None and sandbox.get("mounts"):
+            host.remote.check_mounts(sandbox["mounts"])
+        entry, *argv = apply_init_shell(["/bin/sh", "-c", script, "capeval", *programs], sandbox.get("init_shell"))
+        result = host.probe_container(resolved, options, entry, argv)
         found = [name for name in result.splitlines() if name in programs]
     identity = host.command(("python3", "-I", "-c", LEASE_SCRIPT, "identity", "", ""))
     if not re.fullmatch(r"[0-9a-f]{64}", identity):
@@ -569,6 +600,7 @@ class ResourcePool:
             self.cleanup_errors[token] = detail[0][:300] if detail else type(error).__name__
             return False
         self.reservations.pop(token, None)
+        self.held.difference_update((host.address, key) for key in document["keys"])
         self.cleanup_errors.pop(token, None)
         self.save()
         return True
@@ -625,6 +657,8 @@ class ResourcePool:
                     self.reservations.pop(token, None)
                     self.save()
                     continue
+                self.reservations[token]["keys"] = lease.keys
+                self.save()
                 if cards:
                     held = {card.key for card in inventory(host, deadline=deadline) if card.state == "free"}
                     if not set(lease.keys).issubset(held) or set(lease.keys) & allocated_keys(host, deadline=deadline):
@@ -646,5 +680,4 @@ class ResourcePool:
                         self.quarantined.add((lease.host.address, card.key))
         finally:
             self.active[lease.host.address] -= 1
-            self.held.difference_update((lease.host.address, key) for key in lease.keys)
             self.clear(lease.host, lease.token)

@@ -117,8 +117,8 @@ def run_dynamic_trials(run_dir, plan, pending, tasks, candidates, run_attempt, r
                     verdict = record["verdict"]
                     item.last_verdict = verdict
                     key = (item.slot.task_id, item.slot.repeat)
-                    if verdict in ("pass", "fail"):
-                        preferred.setdefault(key, placement(record))
+                    if verdict in ("pass", "fail") and (found := placement(record)):
+                        preferred.setdefault(key, found)
                     if verdict == "infra_error" and item.allowance > 1:
                         item.allowance -= 1
                         item.number += 1

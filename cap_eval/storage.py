@@ -43,7 +43,7 @@ def read_json(path: Path):
             object_pairs_hook=unique_fields,
             parse_constant=reject_constant,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise EvalError(f"Cannot read {path}: {exc}") from exc
 
 

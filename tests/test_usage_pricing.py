@@ -316,3 +316,38 @@ def test_native_usage_formats(tmp_path, format_name, events, input_tokens, outpu
     assert usage["by_model"]["actual"]["input_tokens"] == input_tokens
     assert usage["by_model"]["actual"]["output_tokens"] == output_tokens
     assert [amount["kind"] for amount in usage.get("reported_amounts", [])] == ([kind] if kind else [])
+
+
+def test_zero_usage_can_be_compared_to_single_currency_cost():
+    from cap_eval.accounting.pricing import cost_change
+
+    assert cost_change({"USD": "0", "CNY": "0"}, {"USD": "1"}) == {
+        "currency": "USD", "delta": "1", "percent": None,
+    }
+    assert cost_change({"USD": "1"}, {"USD": "0", "CNY": "0"}) == {
+        "currency": "USD", "delta": "-1", "percent": -100.0,
+    }
+    assert cost_change({"USD": "1", "CNY": "2"}, {"USD": "0"}) is None
+
+
+@pytest.mark.parametrize("inherited_time", ["2026-11-01T00:00:00Z", "2026-11-01T08:00:00+08:00"])
+def test_codex_fork_excludes_inherited_events_at_their_actual_time(inherited_time):
+    from cap_eval.accounting.native_usage import codex_rollout
+
+    events = [{"type": "session_meta", "timestamp": "2026-11-01T00:00:00.500Z",
+               "payload": {"forked_from_id": "parent"}}]
+    for when, name in [(inherited_time, "inherited"), ("2026-11-01T00:00:01Z", "child")]:
+        events.append({"type": "token_usage_record", "timestamp": when,
+                       "payload": {"response_id": name, "usage": {"input_tokens": 12, "output_tokens": 3}}})
+    got = codex_rollout(events, {"model": "test"})
+    assert [item["request_id"] for item in got.observations] == ["child"]
+
+
+def test_deep_native_event_preserves_other_usage_evidence(tmp_path):
+    from cap_eval.accounting.native_usage import read_events
+
+    logfile = tmp_path / "events.jsonl"
+    good = '{"type":"turn.completed"}'
+    nested = '{"detail":' + '[' * 3000 + '0' + ']' * 3000 + '}'
+    logfile.write_text(nested + "\n" + good + "\n", encoding="utf-8")
+    assert read_events(logfile) == ([{"type": "turn.completed"}], True)

@@ -4,7 +4,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from ..planning.config import SAFE_ID, load_manifest
-from .report import (amount_list, assessment_markdown, cache_fraction, compare_task_evidence, condition_text,
+from .report import (amount_list, assessment_markdown, cache_fraction, compare_task_evidence, condition_text, cost_delta_text,
                      efficiency_markdown, matrix_rows, number, observed_tokens, percent, seconds_text, skill_note,
                      table_value, task_evidence)
 from ..storage import EvalError, json_digest
@@ -75,10 +75,9 @@ def compare_runs(arms, baseline=None, prices=None, *, exploratory=False):
 
 
 def _arm_summary_rows(result):
-    compatible_tasks = sorted({
-        row["task_id"] for pair in result["comparisons"] for row in pair["tasks"]
-        if not row["incompatible"]
-    })
+    pair_tasks = [{row["task_id"] for row in pair["tasks"] if not row["incompatible"]}
+                  for pair in result["comparisons"]]
+    compatible_tasks = sorted(set.intersection(*pair_tasks)) if pair_tasks else []
     if not compatible_tasks:
         return []
     lines = ["", "## 各候选跨题汇总（共同可比题）", "",
@@ -155,7 +154,7 @@ def comparison_markdown(result):
             seconds = " → ".join(seconds_text(o["median_seconds"]) for o in (old, new))
             cost = row["cost_delta"]
             lines.append(f"| {name} | {passes} | {percent(row['pass_delta_pp'], ' 个百分点')} | {seconds} | "
-                         f"{number(row['token_delta'])} | {amount_list({cost['currency']: cost['delta']} if cost else None)} |")
+                         f"{number(row['token_delta'])} | {cost_delta_text(cost)} |")
         labels = {"candidate_dominates": "对照占优", "baseline_dominates": "基线占优", "tied": "持平",
                   "tradeoff": "各有取舍", "insufficient_evidence": "证据不足"}
         pareto_lines = []

@@ -10,8 +10,8 @@ import shutil
 import subprocess
 import sys
 
-from ..sandbox.command_sandbox import IMAGE, checked_docker
-from .config import Plan, SCHEMA_VERSION, bounded_int, build_plan, entries, load_mapping, nonempty
+from ..sandbox.command_sandbox import IMAGE, apply_init_shell, checked_docker, probe_options
+from .config import Plan, SCHEMA_VERSION, bounded_int, build_plan, entries, load_mapping, nonempty, normalize_sandbox
 from ..native_harness import skill_name, subscription_file
 from ..accounting.metering import _gateway
 from ..sandbox.remote_docker import parse_remote_host
@@ -180,8 +180,14 @@ def inspect_image(image, frozen):
 
 
 def resolve_runtime(config, check, existing, *, connections, dynamic):
+    try:
+        options = normalize_sandbox({key: config[key] for key in ("mounts", *CONTAINER_OPTIONS) if key in config},
+                                    "config", require_image=False)
+    except EvalError as error:
+        check.issue("config", error)
+        return None
     if dynamic:
-        return resolve_pool(config, check, existing, connections)
+        return resolve_pool(config, check, existing, connections, options)
     machines = config.get("machines", ["local"])
     if not isinstance(machines, list) or not machines:
         check.issue("machines", "Provide a nonempty list of local or ssh:// addresses.")
@@ -203,12 +209,11 @@ def resolve_runtime(config, check, existing, *, connections, dynamic):
         if config.get("mounts") or config.get("verifier_inputs") or any(key in config for key in CONTAINER_OPTIONS):
             check.issue("image", "Container options, read-only mounts and private verifier inputs require a Docker image.")
         return None
-    mounts = config.get("mounts", [])
-    if isinstance(mounts, list) and sys.platform == "linux":
-        for index, mount in enumerate(mounts):
-            source = mount.get("source") if isinstance(mount, dict) else None
-            if isinstance(source, str) and Path(source).is_absolute() and not Path(source).is_dir():
-                check.issue(f"mounts[{index}].source", f"Create or correct the read-only directory on local: {source}")
+    if sys.platform == "linux":
+        for index, mount in enumerate(options.get("mounts", ())):
+            source = Path(mount["source"])
+            if not (source.is_dir() or source.is_file()):
+                check.issue(f"mounts[{index}].source", f"Read-only mount source is not a local file or directory: {source}")
     try:
         image = nonempty(config["image"], "image")
         frozen = None
@@ -218,13 +223,13 @@ def resolve_runtime(config, check, existing, *, connections, dynamic):
         for machine in check.machines:
             if machine["host"] == "local":
                 machine.update(image=image_id, status="ready")
-        return {"image": image_id, "mounts": mounts}
+        return {**options, "image": image_id}
     except (EvalError, OSError, subprocess.SubprocessError) as error:
         check.issue("image", error)
         return None
 
 
-def resolve_pool(config, check, existing, connections):
+def resolve_pool(config, check, existing, connections, options):
     machines = config.get("machines", ["local"])
     if not isinstance(machines, list) or not machines or any(not isinstance(host, str) for host in machines):
         check.issue("machines", "Provide a nonempty list of local or ssh:// addresses.")
@@ -260,18 +265,13 @@ def resolve_pool(config, check, existing, connections):
         check.recovery_hosts.append(host)
         try:
             status = resource_pool.probe_host(host, frozen or tag, inspect_cards=inspect_cards,
-                                              programs=("python3", "codex", "claude"))
+                                              programs=("python3", "codex", "claude"), sandbox=options)
             if resolved is None:
                 resolved = status.image
             if status.image != resolved:
                 raise EvalError("The image tag resolves to a different ID. Load the same image on this host.")
             if "python3" not in status.programs:
                 raise EvalError("Install python3 in the selected image.")
-            mounts = config.get("mounts", [])
-            for mount in mounts if isinstance(mounts, list) else []:
-                path = mount.get("source") if isinstance(mount, dict) else None
-                if isinstance(path, str) and path.startswith("/"):
-                    host.command(("test", "-d", path))
             check.hosts.append(status)
             machine = {"host": address, "status": "ready", "image": status.image}
             if inspect_cards:
@@ -286,7 +286,7 @@ def resolve_pool(config, check, existing, connections):
     if not check.hosts or resolved is None:
         check.issue("machines", "No execution machine has the requested Docker image and runtime prerequisites.")
         return None
-    return {"image": resolved, "mounts": config.get("mounts", [])}
+    return {**options, "image": resolved}
 
 
 def harness_executable(harness, sandbox, hosts=()):
@@ -295,13 +295,15 @@ def harness_executable(harness, sandbox, hosts=()):
         return executable if any(executable in host.programs for host in hosts) else None
     if not sandbox:
         return executable if shutil.which(executable) else None
-    return executable if docker_program(sandbox["image"], executable) else None
+    return executable if docker_program(sandbox, executable) else None
 
 
-def docker_program(image, executable):
+def docker_program(sandbox, executable):
+    entry, *argv = apply_init_shell(["/bin/sh", "-c", 'command -v "$1"', "capeval", executable],
+                                   sandbox.get("init_shell"))
     try:
         checked_docker(["run", "--rm", "--pull=never", "--network", "none", "--read-only",
-                        "--entrypoint", "/bin/sh", image, "-c", f"command -v {executable}"])
+                        *probe_options(sandbox), "--entrypoint", entry, sandbox["image"], *argv])
     except (OSError, EvalError, subprocess.SubprocessError):
         return False
     return True
@@ -459,6 +461,11 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
                         "gemini-relay": ("gemini", "GOOGLE_API_KEY or GEMINI_API_KEY")}[meter]
             check.issue("credentials", f"Configure {names} and any provider base URL for {meter} on the launch host.")
             warned.add(meter)
+    if sandbox and all_metered:
+        for candidate in candidates:
+            if candidate["kind"] == "workflow" and not candidate["usage"].get("metering"):
+                check.issue("usage", f"{candidate['id']} is offline. Set usage.metering to share a model relay.",
+                            severity="warning")
     if credentials and sandbox and active_metered and sys.platform != "linux" and not check.hosts:
         check.issue("image", "A local model relay requires a Linux Docker host.")
     return all_metered
@@ -540,11 +547,10 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
     machines_value = config.get("machines", ["local"])
     dynamic = any(task.get("cards") for task in tasks) or machines_value != ["local"]
     sandbox = resolve_runtime(config, check, existing, connections=connections or {}, dynamic=dynamic)
-    if sandbox is not None:
-        sandbox.update({key: config[key] for key in CONTAINER_OPTIONS if key in config})
     needs_harness = bool(config.get("skills")) or config.get("baseline") is True
     template = native_template(config, sandbox, check, existing) if needs_harness and not any(
-        issue["field"] in ("image", "harness") for issue in check.issues) else {}
+        issue["severity"] == "error" and issue["field"] in ("config", "image", "harness", "machines")
+        for issue in check.issues) else {}
     candidates = resolve_candidates(config, base, template, check)
     check.candidates = candidates
     reviewer = None
@@ -557,11 +563,13 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
                 row["verifier"] = reviewer["agent"] + " (agent)"
         else:
             verifier = verifier_command(value, base)
+            for row in check.tasks:
+                row["verifier"] = value
     except (OSError, EvalError, ValueError) as error:
         check.issue("verifier", error)
         verifier = None
     if sandbox and not dynamic and (verifier or reviewer or any(c["kind"] == "workflow" for c in candidates)):
-        if not docker_program(sandbox["image"], "python3"):
+        if not docker_program(sandbox, "python3"):
             check.issue("image", "Install python3 in the evaluation image to run Python Workflows and verifiers.")
     metered = inspect_credentials(candidates, config, sandbox, check, only, credentials=credentials)
     if sandbox:

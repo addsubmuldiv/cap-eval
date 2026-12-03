@@ -159,7 +159,7 @@ def workspace_diff(before, after):
     return "".join(lines) or "No changes found in the inspected files."
 
 
-def judge_prompt(context, reviewer, archives, results, changes):
+def judge_prompt(context, reviewer, archives, results, changes, public_task):
     details = []
     for index, pin in enumerate(reviewer["rubrics"]):
         frozen = archives / pin["path"]
@@ -167,7 +167,6 @@ def judge_prompt(context, reviewer, archives, results, changes):
         copy_pinned(frozen, copy, pin["sha256"])
         details.append(copy.read_text(encoding="utf-8-sig"))
     rubric = "\n\n".join(details)
-    task = context.prompt.read_text(encoding="utf-8-sig")
     skills = ", ".join(item["name"] for item in reviewer["skills"]) or "none"
     private_files = ", ".join(item["mount_path"] for item in reviewer.get("private_inputs", [])) or "none"
     return (
@@ -180,7 +179,7 @@ def judge_prompt(context, reviewer, archives, results, changes):
         "a removed original file as deleted:<path>, or an executed check as tool:<name>. "
         "Choose pending when evidence is insufficient. Do not include surrounding formatting.\n\n"
         f"Review skills: {skills}\nPrivate files: {private_files}\nMandatory checks: {json.dumps(results, ensure_ascii=False)}\n\n"
-        f"Private review criteria:\n{rubric}\n\nPublic task:\n{task}\n\n"
+        f"Private review criteria:\n{rubric}\n\nPublic task:\n{public_task}\n\n"
         f"CapEval workspace changes:\n{changes}\n"
     )
 
@@ -205,6 +204,8 @@ def run_reviewer(task, context, timeout, candidate_isolation):
     root.mkdir()
     archives = context.inputs
     checks = {}
+    trust_order = {"independent": 0, "mixed": 1, "cooperative": 2}
+    blind_context = replace(context, model=reviewer["model"], slot=context.slot._replace(candidate_id="review"))
     execution = {"status": "exited", "returncode": 0, "duration_seconds": 0}
     usage = None
     agent_started = False
@@ -230,7 +231,7 @@ def run_reviewer(task, context, timeout, candidate_isolation):
                 raise EvalError("Verifier budget expired before mandatory checks completed.")
             script = "{root}/" + pin["path"]
             files = tool_phase_files(pin, reviewer.get("private_inputs", []))
-            tool_context = replace(context, attempt_dir=target, config_dir=archives)
+            tool_context = replace(blind_context, attempt_dir=target, config_dir=archives)
             execution = run_docker_phase(["{python}", script], files, tool_context, "verifier", time_left(),
                                          sandbox={**task["sandbox"], "network": "none"}, deadline=deadline)
             if time.monotonic() >= deadline:
@@ -242,7 +243,7 @@ def run_reviewer(task, context, timeout, candidate_isolation):
             if isinstance(result.get("metrics"), dict):
                 checks[tool["id"]]["metrics"] = result["metrics"]
             tool_trust = result.get("evidence_trust")
-            if tool_trust == "mixed" or tool_trust == "cooperative" and evidence_trust == "independent":
+            if isinstance(tool_trust, str) and trust_order.get(tool_trust, 0) > trust_order[evidence_trust]:
                 evidence_trust = tool_trust
             if result["verdict"] != "pass":
                 return verified(result), execution, usage
@@ -252,7 +253,11 @@ def run_reviewer(task, context, timeout, candidate_isolation):
         original = archives / task["workspace"]["path"]
         changes = workspace_diff(original, context.workspace)
         write_text(root / "workspace.diff", changes)
-        write_text(prompt, judge_prompt(context, reviewer, archives, checks, changes))
+        public_pin = task["prompt"]
+        public_prompt = root / "public-task.md"
+        copy_pinned(archives / public_pin["path"], public_prompt, public_pin["sha256"])
+        write_text(prompt, judge_prompt(context, reviewer, archives, checks, changes,
+                                        public_prompt.read_text(encoding="utf-8-sig")))
         skills = []
         for skill in reviewer["skills"]:
             pin = skill["artifact"]
@@ -260,7 +265,7 @@ def run_reviewer(task, context, timeout, candidate_isolation):
             copy_pinned(archives / pin["path"], copy, pin["sha256"])
             skills.append((copy, {"kind": "skill", "harness": reviewer["agent"], "artifact": pin}))
         capture = {}
-        review_context = replace(context, attempt_dir=root, prompt=prompt, config_dir=archives,
+        review_context = replace(blind_context, attempt_dir=root, prompt=prompt, config_dir=archives,
                                  model=reviewer["model"], candidate={"harness": reviewer["agent"], "prompt_stdin": True},
                                  cache_key=None)
         sandbox = {**task["sandbox"], "network": "relay"}
@@ -278,9 +283,13 @@ def run_reviewer(task, context, timeout, candidate_isolation):
         elif stdout.is_file():
             usage = {**read_native_usage(stdout, reviewer["usage"], partial=execution["status"] != "exited"),
                      "provenance": "native_cli"}
+        over_budget = time.monotonic() >= deadline
+        if usage and (over_budget or execution["status"] != "exited"):
+            from .trials import incomplete_usage
+            usage = incomplete_usage(usage)
         if not same_host(execution):
             raise EvalError("Docker host changed between candidate and Agent review.")
-        if time.monotonic() >= deadline:
+        if over_budget:
             raise EvalError("Verifier budget expired during Agent review.")
         if incomplete_native_candidate(execution, stdout):
             raise EvalError(execution.get("reason") or "Independent reviewer did not finish successfully.")

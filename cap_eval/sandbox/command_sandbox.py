@@ -55,6 +55,15 @@ def bind(source: Path | str, destination: str, *, writable: bool = False) -> lis
     return ["--mount", value.getvalue().rstrip("\n")]
 
 
+def probe_options(sandbox):
+    options = ["--cap-drop=ALL", "--security-opt=no-new-privileges", *container_limit_flags(sandbox)]
+    for mount in sandbox.get("mounts", ()):
+        options.extend(bind(mount["source"], mount["target"]))
+    for key, value in {"HOME": "/tmp", **sandbox.get("env", {})}.items():
+        options.extend(("--env", f"{key}={value}"))
+    return options
+
+
 def phase_target(host, config_dir):
     if host.is_relative_to(config_dir):
         return f"{ROOT}/{host.relative_to(config_dir).as_posix()}"
@@ -146,9 +155,11 @@ def phase_env(context, phase, timeout, artifact):
         "CAP_EVAL_ROOT": ROOT, "CAP_EVAL_WORKSPACE": WORK, "CAP_EVAL_ATTEMPT_DIR": OUTPUT,
         "CAP_EVAL_USAGE_FILE": f"{OUTPUT}/usage.json", "CAP_EVAL_VERDICT_FILE": f"{OUTPUT}/verdict.json",
         "CAP_EVAL_MODEL": context.model, "CAP_EVAL_PHASE": phase, "CAP_EVAL_TASK_ID": context.slot.task_id,
-        "CAP_EVAL_CANDIDATE_ID": context.slot.candidate_id, "CAP_EVAL_REPEAT": str(context.slot.repeat),
+        "CAP_EVAL_REPEAT": str(context.slot.repeat),
         "CAP_EVAL_TIMEOUT_SECONDS": str(timeout),
     }
+    if phase != "reviewer":
+        env["CAP_EVAL_CANDIDATE_ID"] = context.slot.candidate_id
     # Suppress proxy injection by the Docker client when its user configuration contains proxies.
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY"):
         env[name] = env[name.lower()] = ""
@@ -295,6 +306,7 @@ def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, 
         create_container(create, name, image, env, remote=remote, deadline=deadline, lease=lease)
         created = True
         clocks["attached"] = time.monotonic()
+        outcome["candidate_started"] = None
         try:
             attach = ["docker", "start", "--attach"]
             if stdin != subprocess.DEVNULL:
@@ -314,8 +326,12 @@ def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, 
         options = {"timeout": phase_timeout(deadline, 30)} if deadline is not None else {}
         state = run_docker(["inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.Error}}", name], **options)
         status, _, details = state.partition(" ")
-        code = details.partition(" ")[0]
-        if status != "exited" or not code.isdecimal():
+        code, _, start_error = details.partition(" ")
+        if status == "created" and start_error:
+            outcome["candidate_started"] = False
+        elif status == "exited" and code.isdecimal():
+            outcome["candidate_started"] = True
+        if outcome["candidate_started"] is not True or start_error:
             raise EvalError(f"Docker did not report a completed command: {state[:2000]}")
         outcome["returncode"] = int(code)
     finally:
@@ -332,7 +348,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                      pass_env=(), capture=None, cache_key=None, review_skills=(), review_base=None, deadline=None) -> dict:
     started = time.monotonic()
     clocks = {}
-    outcome = {"argv": list(argv), "status": "exited", "returncode": None}
+    outcome = {"argv": list(argv), "status": "exited", "returncode": None, "candidate_started": False}
     directory = context.attempt_dir
     try:
         image = sandbox.get("image")
@@ -353,6 +369,8 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
         devices = list(sandbox.get("devices", ()))
         device_groups = sandbox.get("device_groups", "none")
         extra_mounts = list(sandbox.get("mounts", ()))
+        if remote is not None and extra_mounts:
+            remote.check_mounts(extra_mounts)
         static_env = dict(sandbox.get("env", {}))
         init_shell = sandbox.get("init_shell")
         name = f"capeval-{phase}-{uuid4().hex}"
@@ -473,6 +491,8 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                 if remote is not None:
                     assert remote_dir is not None
                     remote_env_file = f"{remote_dir}/phase.env"
+                    if any(any(char in value for char in "\r\n\0") for value in inherited.values()):
+                        raise EvalError("Forwarded environment values must occupy one env-file line.")
                     payload = "".join(f"{key}={value}\n" for key, value in inherited.items())
                     remote.write_text(remote_env_file, payload, mode="600")
                     create += ["--env-file", remote_env_file]
@@ -489,12 +509,17 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                               outcome, clocks, remote=remote, **execution_options)
             if remote is not None:
                 assert remote_dir is not None
+                verifier_exited = phase == "verifier" and outcome["status"] == "exited"
                 if phase == "candidate":
                     remote.download_dir(f"{remote_dir}/workspace", context.workspace)
-                    remote.download_file(f"{remote_dir}/output/usage.json", stage / "usage.json", max_bytes=MAX_RECEIPT)
-                elif phase == "verifier" and outcome["status"] == "exited":
+                elif verifier_exited:
                     remote.download_file(f"{remote_dir}/output/verdict.json", stage / "verdict.json", max_bytes=MAX_RECEIPT)
-                    remote.download_file(f"{remote_dir}/output/usage.json", stage / "usage.json", max_bytes=MAX_RECEIPT)
+                if phase == "candidate" or verifier_exited:
+                    try:
+                        remote.download_file(f"{remote_dir}/output/usage.json", stage / "usage.json", max_bytes=MAX_RECEIPT)
+                    except (EvalError, OSError, subprocess.SubprocessError) as exc:
+                        field = "self_report_error" if phase == "candidate" else "usage_error"
+                        outcome[field] = str(exc)
             outcome["isolation"] = {"engine": "docker", "image": image, "network": mode,
                                     "workspace": "read-write" if phase == "candidate" else "read-only",
                                     "home": "per-phase", "filesystem": "explicit-mounts"}
@@ -526,9 +551,14 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                     outcome["self_report_error"] = str(exc)
             elif phase == "verifier" and outcome["status"] == "exited":
                 output_receipt(stage / "verdict.json", directory / "verdict.json")
-                output_receipt(stage / "usage.json", directory / "verifier-usage.json")
+                try:
+                    output_receipt(stage / "usage.json", directory / "verifier-usage.json")
+                except (OSError, ValueError, EvalError, RecursionError) as exc:
+                    outcome["usage_error"] = str(exc)
     except (AttributeError, OSError, ValueError, EvalError, subprocess.SubprocessError, RecursionError) as exc:
         outcome.update(status="start_error", reason=str(exc))
+    if phase != "candidate":
+        outcome.pop("candidate_started", None)
     finished = time.monotonic()
     outcome["duration_seconds"] = round(finished - started, 3)
     if phase == "candidate" and "detached" in clocks:

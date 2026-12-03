@@ -19,11 +19,11 @@ from ..planning.config import Plan, expand_root
 from ..native_harness import AUTH_FILES, skill_installation, subscription_file
 from .harness import skill_activation
 from ..accounting.metering import local_metering
-from ..accounting.native_usage import read_events, read_native_usage
+from ..accounting.native_usage import read_events
 from ..storage import EvalError, copy_pinned, file_digest, now, read_json, write_json, write_text
 from .trials import (
     VERDICTS, Slot, attempt_path, candidate_usage, evidence_list, next_attempt, read_attempts, read_usage,
-    execution_order, interrupted_usage, record_identity,
+    execution_order, incomplete_usage, interrupted_usage, record_identity, unstarted_usage,
 )
 from ..accounting.usage import route_usage, validate_usage
 from ..sandbox.windows_job import WindowsJob
@@ -166,6 +166,8 @@ def run_command(
         if script is not None and contract_path(script).is_file():
             adapter_options = adapter_runtime_options(script)
     outcome = {"argv": expanded, "status": "exited", "returncode": None}
+    if phase == "candidate":
+        outcome["candidate_started"] = False
     directory = context.attempt_dir
     try:
         check_command_inputs(files, context.config_dir)
@@ -220,6 +222,8 @@ def run_command(
                 expanded, cwd=context.workspace, env=env,
                 stdin=stdin, stdout=stdout, stderr=stderr, **options,
             )
+            if phase == "candidate":
+                outcome["candidate_started"] = True
             job = None
             try:
                 if os.name == "nt":
@@ -303,33 +307,29 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         value = phases.get(key)
         if type(value) in (int, float) and 0 <= value < float("inf"):
             execution[key] = value
-    if capture:
+    partial = execution["status"] != "exited"
+    if execution.get("candidate_started") is False and not capture.get("requests"):
+        usage = unstarted_usage()
+    elif capture:
         usage = {**route_usage(validate_usage(capture), settings), "provenance": "host_relay"}
-        if execution["status"] != "exited" and usage["coverage"] == "complete":
-            usage = {**usage, "coverage": "partial", "reason": "The candidate stopped before coverage was confirmed"}
+        if partial:
+            usage = incomplete_usage(usage)
         write_json(context.attempt_dir / "usage.json", usage)
-    elif sandbox:
-        usage = route_usage(read_usage(context.attempt_dir / "usage.json"), settings)
-        cli = Path(candidate["entry"][0]).stem.lower()
-        native = settings.get("format")
-        if (usage["coverage"] == "unknown" and (cli, native) in (("codex", "codex"), ("claude", "claude-code"))
-                and (context.attempt_dir / "candidate.stdout.log").is_file()):
-            usage = read_native_usage(context.attempt_dir / "candidate.stdout.log", {"model": context.model, **settings},
-                                      partial=execution["status"] != "exited")
-            usage["provenance"] = "native_cli"
     else:
-        usage = candidate_usage(context.attempt_dir, context.model, settings, partial=execution["status"] != "exited",
-                                trusted_file=bool(task.get("adapter")))
-    isolation = {"engine": "local-process", "home": "per-phase", "filesystem": "host", "network": "host"}
+        usage = candidate_usage(context.attempt_dir, context.model, settings, partial=partial,
+                                trusted_file=bool(task.get("adapter")), docker=bool(sandbox))
+    if sandbox:
+        isolation = {"engine": "docker", **execution.get("isolation", {})}
+    else:
+        isolation = {"engine": "local-process", "home": "per-phase", "filesystem": "host", "network": "host"}
     result = {"usage": usage, "execution": execution, "isolation": isolation}
     installation = execution.get("skill_installation")
     if task.get("adapter") and (context.attempt_dir / "skill-installation.json").is_file():
         installation = read_json(context.attempt_dir / "skill-installation.json")
     if installation:
         result["activation"] = skill_activation(installation, execution["argv"], context.attempt_dir / "candidate.stdout.log")
-    native_failed = candidate.get("prompt_stdin") and incomplete_native_candidate(
-        execution, context.attempt_dir / "candidate.stdout.log")
-    if native_failed or execution["status"] == "start_error" or (execution["returncode"] == 70 and execution["status"] == "exited"):
+    reported_infra_error = not candidate.get("prompt_stdin") and execution["status"] == "exited" and execution["returncode"] == 70
+    if execution["status"] == "start_error" or reported_infra_error:
         receipt = context.attempt_dir / "candidate-verdict.json"
         detail = read_json(receipt) if task.get("adapter") and receipt.is_file() else {}
         return {**result, "verdict": "infra_error", "reason": execution.get("reason") or detail.get("reason") or
@@ -436,6 +436,7 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
     directory = attempt_path(run_dir, slot, number)
     directory.mkdir(parents=True)
     started_at = now()
+    dispatching = False
     try:
         if lease is not None:
             from ..sandbox.resource_pool import selected_sandbox, verify_visible
@@ -445,6 +446,7 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
         context = prepare_attempt(run_dir, directory, task, plan, slot, candidate, progress)
         prompt_digest = file_digest(context.prompt)
         trial = benchflow_trial if task["backend"] == "benchflow" else command_trial
+        dispatching = True
         result = trial(plan.manifest, task, candidate, context)
         if task["backend"] == "benchflow":
             result["benchflow_target_sha256"] = task["benchflow_target"]["sha256"]
@@ -457,8 +459,11 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
         write_text(directory / "runner-error.log", traceback.format_exc())
         result = {
             "verdict": "infra_error", "reason": str(exc),
-            "usage": interrupted_usage(directory, plan.manifest, task, candidate),
+            "usage": (interrupted_usage(directory, plan.manifest, task, candidate)
+                      if dispatching else unstarted_usage()),
         }
+        if not dispatching:
+            result["execution"] = {"status": "start_error", "candidate_started": False}
     record = {
         **result,
         **record_identity(plan.manifest, slot, number),

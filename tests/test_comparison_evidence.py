@@ -429,3 +429,49 @@ def test_trial_prefix_handles_utf8_bom_cleanly(tmp_path):
     assert content.decode("utf-8").startswith("[CapEval trial ")
     assert content.decode("utf-8").endswith("Hello prompt")
     assert ctx.cache_key and ctx.cache_key.startswith("capeval-")
+
+
+def test_confirmed_prelaunch_retry_preserves_scoring_conditions_and_retry_accounting(tmp_path):
+    retry = run_record("new", verdict="infra_error", isolation=None,
+                       execution={"status": "start_error", "candidate_started": False, "duration_seconds": 4})
+    run, manifest = controlled_archive(tmp_path, [[run_record("old")]], [[retry, run_record("new")]])
+    for pair in both_comparisons(run, manifest):
+        row, = pair["tasks"]
+        assert row["evidence_grade"] == "controlled"
+    cross = compare_runs([f"old={run}:old", f"new={run}:new"])
+    result = cross["evidence"]["new"]["task"]["all_attempts"]
+    assert result["attempts"] == 2 and result["infra_attempts"] == 1
+    assert result["prelaunch_seconds"] == 4
+
+
+def test_multi_arm_summary_requires_tasks_comparable_across_all_arms():
+    from cap_eval.reporting.crossrun import _arm_summary_rows
+
+    pair = {"tasks": [{"task_id": "task", "incompatible": []}]}
+    other = {"tasks": [{"task_id": "task", "incompatible": ["inputs"]}]}
+    # Empty evidence keeps this test focused on selection and the displayed header.
+    assert _arm_summary_rows({"comparisons": [pair, other], "evidence": {}}) == []
+
+
+def test_confirmed_zero_cost_is_a_tie_under_the_mixed_currency_catalog(tmp_path):
+    from cap_eval.execution.trials import unstarted_usage
+
+    free = {**unstarted_usage(), "source": "host-offline-check"}
+    old = run_record("old", usage=free)
+    new = run_record("new", usage=free)
+    run, manifest = controlled_archive(tmp_path, [[old]], [[new]])
+    # Exercise the built-in mixed-currency price book through both reporting entry points.
+    from cap_eval.accounting.pricing import load_prices
+    from cap_eval.reporting.crossrun import comparison_markdown
+    from cap_eval.reporting.report import markdown
+    from pathlib import Path
+
+    prices = load_prices(Path(__file__).resolve().parents[1] / "cap_eval/accounting/official-prices.json")
+    result = build_report(run, manifest, prices=prices)
+    comparison = compare_runs([f"old={run}:old", f"new={run}:new"], prices=prices)
+    for report in (result, comparison):
+        row, = report["comparisons"][0]["tasks"]
+        assert row["cost_delta"] == {"currency": None, "delta": "0", "percent": None}
+        assert row["pareto"] == "tied"
+    assert "0（双方为零）" in markdown(result)
+    assert "0（双方为零）" in comparison_markdown(comparison)

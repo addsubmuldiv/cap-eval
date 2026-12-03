@@ -34,8 +34,12 @@ def read_events(path: Path) -> tuple[list[dict], bool]:
     content = path.read_bytes()
     encoding = "utf-16" if content.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
     text = content.decode(encoding, errors="replace")
+    truncated = False
     try:
         parsed = json.loads(text, parse_constant=reject_constant)
+    except RecursionError:
+        parsed = None
+        truncated = True
     except ValueError:
         parsed = None
     if isinstance(parsed, dict):
@@ -43,7 +47,7 @@ def read_events(path: Path) -> tuple[list[dict], bool]:
     if isinstance(parsed, list):
         events = objects(parsed)
         return events, len(events) != len(parsed)
-    events, truncated = [], False
+    events = []
     for line in text.split("\n"):
         line = line.strip()
         if line.startswith("data:"):
@@ -52,7 +56,7 @@ def read_events(path: Path) -> tuple[list[dict], bool]:
             continue
         try:
             events.append(json.loads(line, parse_constant=reject_constant))
-        except ValueError:
+        except (ValueError, RecursionError):
             truncated = True
     return events, truncated
 
@@ -104,6 +108,16 @@ def codex_sample(model: str, usage: dict, settings: dict, **metadata) -> dict:
     )
 
 
+def rollout_instant(stamp: str | None) -> datetime | None:
+    if stamp is None:
+        return None
+    try:
+        instant = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    return instant if instant.tzinfo is not None else None
+
+
 def codex_rollout(events: list[dict], settings: dict) -> Measurement:
     rows = {}
     model = model_id(None, settings)
@@ -113,9 +127,9 @@ def codex_rollout(events: list[dict], settings: dict) -> Measurement:
     provenance = mapping(meta.get("payload"))
     spawned = mapping(mapping(provenance.get("source")).get("subagent")).get("thread_spawn")
     forked = bool(provenance.get("forked_from_id") or spawned)
-    fork_timestamp = timestamp(meta)
+    fork_timestamp = rollout_instant(timestamp(meta)) if forked else None
     if forked and fork_timestamp is None:
-        raise EvalError("A copied Codex rollout needs a session timestamp to exclude inherited requests")
+        raise EvalError("A copied Codex rollout needs a valid session timestamp with a timezone to exclude inherited requests")
     for event in events:
         kind, payload = event.get("type"), mapping(event.get("payload"))
         if kind == "turn_context":
@@ -130,8 +144,13 @@ def codex_rollout(events: list[dict], settings: dict) -> Measurement:
         if kind != "token_usage_record" or not (usage := mapping(payload.get("usage"))):
             continue
         stamp, identifier = timestamp(event), payload.get("response_id")
-        if forked and (stamp is None or stamp < fork_timestamp):
-            continue
+        if forked:
+            instant = rollout_instant(stamp)
+            if instant is None:
+                missing_ids = True  # Cannot assign this request to the parent or child session.
+                continue
+            if instant < fork_timestamp:
+                continue
         if not isinstance(identifier, str) or not identifier:
             missing_ids = True
             continue

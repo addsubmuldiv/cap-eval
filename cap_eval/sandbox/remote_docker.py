@@ -224,6 +224,18 @@ class RemoteHost:
         local_path.write_bytes(proc.stdout)
         return True
 
+    def check_mounts(self, mounts):
+        script = (
+            "from os.path import commonpath, isdir, isfile, realpath; import sys\n"
+            "scratch = realpath(sys.argv[1])\n"
+            "for path in sys.argv[2:]:\n"
+            "    source = realpath(path)\n"
+            "    if not (isdir(source) or isfile(source)): sys.exit('Mount source is unavailable: ' + path)\n"
+            "    if commonpath((source, scratch)) in (source, scratch):\n"
+            "        sys.exit('Mount source overlaps CapEval remote work directory: ' + path)\n"
+        )
+        self.run(["python3", "-I", "-c", script, self.work_root, *(m["source"] for m in mounts)], timeout=15)
+
     @contextmanager
     def phase_dir(self, name: str):
         path = f"{self.work_root.rstrip('/')}/{name}"
@@ -249,49 +261,51 @@ class RemoteHost:
                         "-R", f"127.0.0.1:{self.relay_port}:127.0.0.1:{local_relay_port}",
                         self.target,
                     ],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 target_arg = str(self.relay_port)
             else:
                 target_arg = "codex"
-            bridge = subprocess.Popen(
-                self.ssh_argv(["python3", "-I", remote_script, "bridge", remote_socket, target_arg]),
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
-            ready = bridge.stdout.readline().decode("utf-8", errors="replace").strip() if bridge.stdout else ""
-            if ready != "READY":
-                detail = bridge.stderr.read().decode("utf-8", errors="replace").strip()[:2000] if bridge.stderr else ""
-                raise EvalError(f"Remote model socket bridge failed to start: {detail or ready}")
+            bridge = self.spawn(["python3", "-I", remote_script, "bridge", remote_socket, target_arg])
+            wait_bridge(bridge)
             if tunnel is not None and tunnel.poll() is not None:
-                detail = tunnel.stderr.read().decode("utf-8", errors="replace").strip()[:2000] if tunnel.stderr else ""
-                raise EvalError(f"SSH reverse relay tunnel failed: {detail}")
+                raise EvalError("SSH reverse relay tunnel failed to start.")
             yield remote_socket
         finally:
-            for proc in (bridge, tunnel):
-                if proc is not None:
-                    if proc.poll() is None:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait()
+            for process in (bridge, tunnel):
+                if process is not None:
+                    stop_process(process)
+                    if process.stdout is not None:
+                        process.stdout.close()
 
     @contextmanager
     def dynamic_socket(self, remote_script, remote_socket, *, local_relay_port):
         with reverse_relay(self, local_relay_port) as port:
             target = str(port) if port else "codex"
             with self.spawn(["python3", "-I", remote_script, "bridge", remote_socket, target]) as bridge:
-                ready = Queue(maxsize=1)
-                Thread(target=lambda: ready.put(bridge.stdout.readline()), daemon=True).start()
                 try:
-                    if ready.get(timeout=15).strip() != b"READY":
-                        raise EvalError("Remote model bridge failed to start.")
+                    wait_bridge(bridge)
                     yield remote_socket
-                except Empty as error:
-                    raise EvalError("Remote model bridge did not become ready.") from error
                 finally:
                     stop_process(bridge)
+
+
+def wait_bridge(bridge, timeout=15):
+    ready = Queue(maxsize=1)
+
+    def read_ready():
+        try:
+            ready.put(bridge.stdout.readline())
+        except (OSError, ValueError):
+            ready.put(b"")
+
+    Thread(target=read_ready, daemon=True).start()
+    try:
+        line = ready.get(timeout=timeout)
+    except Empty as error:
+        raise EvalError("Remote model bridge did not become ready.") from error
+    if line.strip() != b"READY":
+        raise EvalError("Remote model bridge failed to start.")
 
 
 def stop_process(process):

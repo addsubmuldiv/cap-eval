@@ -54,7 +54,8 @@ def fixed_cli_argv(argv):
         fixed = [args[0], "--disallowedTools=" + denied]
         # Commander accepts both spellings and uses the last occurrence of the option.
         # Keep any additional user restrictions while ensuring every occurrence includes both tools.
-        for index, arg in enumerate(args[1:], 1):
+        options = iter(enumerate(args[1:], 1))
+        for index, arg in options:
             if arg == "--":
                 fixed.extend(args[index:])
                 break
@@ -63,7 +64,10 @@ def fixed_cli_argv(argv):
                 if sep:
                     fixed.append(option + "=" + denied + ("," + value if value else ""))
                 else:
-                    fixed.extend((option, denied))
+                    _, value = next(options, (None, ""))
+                    if value.startswith("-"):
+                        raise ValueError("Claude tool denial must be followed by a list of rules.")
+                    fixed.extend((option, denied + ("," + value if value else "")))
             else:
                 fixed.append(arg)
         return fixed, "disabled-by-claude-cli"

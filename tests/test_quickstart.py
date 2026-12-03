@@ -131,7 +131,7 @@ def test_resume_inspects_frozen_id_instead_of_changed_tag(tmp_path, monkeypatch)
 
     def docker(args):
         if args[0] == "run":
-            assert args[-1] == "command -v python3"
+            assert args[-3:] == ['command -v "$1"', "capeval", "python3"]
             return "python3"
         target = args[-1]
         calls.append(target)
@@ -310,3 +310,28 @@ def test_subscription_reuses_login_in_ephemeral_home(tmp_path, monkeypatch):
     assert read_json(record)["verdict"] == "pass"
     assert not list(out.rglob("auth.json"))
     assert "synthetic-credential" not in record.read_text()
+
+
+def test_unavailable_remote_does_not_probe_local_harness(tmp_path, monkeypatch):
+    path = sample(tmp_path)
+    config = quickstart.load_mapping(path)
+    config.update(machines=["ssh://worker"], image="eval:dev", baseline=True, harness="codex")
+    monkeypatch.setattr(quickstart.shutil, "which", lambda *_: pytest.fail("unexpected local CLI probe"))
+    result = quickstart.preflight(config, tmp_path, connections={"ssh://worker": OSError("offline")})
+    assert any(issue["field"] == "machines" and issue["severity"] == "error" for issue in result.issues)
+
+
+def test_linux_local_preflight_accepts_single_file_mount(tmp_path, monkeypatch):
+    path = sample(tmp_path)
+    config = quickstart.load_mapping(path)
+    asset = tmp_path / "runtime.txt"
+    asset.write_text("runtime settings", encoding="utf-8")
+    # The configuration uses POSIX Docker paths. Only the existence check needs a Windows mapping.
+    source = "/assets/runtime.txt"
+    from pathlib import Path
+    monkeypatch.setattr(quickstart, "Path", lambda value: asset if value == source else Path(value))
+    monkeypatch.setattr(quickstart.sys, "platform", "linux")
+    monkeypatch.setattr(quickstart, "checked_docker", lambda argv: "sha256:" + "a" * 64)
+    config.update(image="test", mounts=[{"source": source, "target": "/runtime.txt"}])
+    check = quickstart.preflight(config, tmp_path, credentials=False)
+    assert check.require_plan().manifest["tasks"][0]["sandbox"]["mounts"][0]["source"] == source

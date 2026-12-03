@@ -365,7 +365,7 @@ def test_claude_denials_survive_later_cli_options_and_wrappers_are_unverified(co
                                       [], context, "candidate", 2, sandbox={"image": IMAGE})
     assert result["isolation"]["web_search"] == "disabled-by-claude-cli"
     assert "--disallowed-tools=WebSearch,WebFetch,Bash" in commands[0]
-    assert commands[0][-3:] == ["--disallowedTools", "WebSearch,WebFetch", "Write"]
+    assert commands[0][-2:] == ["--disallowedTools", "WebSearch,WebFetch,Write"]
     assert sandbox.sandbox_network.fixed_cli_argv(["custom-workflow", "codex", "exec"])[1] == "unverified-custom-command"
 
 
@@ -413,7 +413,9 @@ def test_cli_uses_separate_phase_files_and_reports_only_the_trusted_verdict(tmp_
     assert main(["run", str(config), "-o", str(run_dir)]) == 0
     record = json.loads(next(run_dir.rglob("record.json")).read_text(encoding="utf-8"))
     assert record["verdict"] == "fail" and record["reason"] == "independent score"
-    assert record["usage"]["coverage"] == "unknown"
+    assert record["usage"]["coverage"] == "complete"
+    assert record["usage"]["provenance"] == "native_cli"
+    assert record["usage"]["by_model"]["m"]["input_tokens"] == 123
     assert record["isolation"]["web_search"] == "unverified-custom-command"
     assert record["isolation"]["image"] == IMAGE and record["isolation"]["verifier"] == "separate-container"
     assert main(["report", str(run_dir)]) == 0 and len(created) == 2
@@ -537,7 +539,8 @@ def test_local_sandbox_passes_devices_groups_mounts_env_shm_and_init_shell(conte
     assert len(result["isolation"]["init_shell"]) == 64
 
 
-def test_remote_ssh_sandbox_uploads_runs_with_reverse_relay_and_downloads_outputs(context, monkeypatch):
+@pytest.mark.parametrize("bad_usage", [False, True])
+def test_remote_ssh_sandbox_uploads_runs_with_reverse_relay_and_downloads_outputs(context, monkeypatch, bad_usage):
     from cap_eval.sandbox import remote_docker
 
     creates = []
@@ -577,6 +580,9 @@ def test_remote_ssh_sandbox_uploads_runs_with_reverse_relay_and_downloads_output
             (local_dir / "result.txt").write_text("from-remote", encoding="utf-8")
 
         def download_file(self, remote_path, local_path, *, max_bytes):
+            if bad_usage and len(creates) == 1 and remote_path.endswith("/output/usage.json"):
+                assert (context.workspace / "result.txt").is_file()
+                raise sandbox.EvalError("Receipt exceeds size limit")
             if remote_path.endswith("verdict.json"):
                 local_path.write_text('{"verdict":"pass","reason":"remote ok"}', encoding="utf-8")
                 return True
@@ -606,6 +612,8 @@ def test_remote_ssh_sandbox_uploads_runs_with_reverse_relay_and_downloads_output
         context, "candidate", 10, sandbox=spec, meter={"metering": "anthropic-relay"},
     )
     assert cand["status"] == "exited" and cand["returncode"] == 0
+    if bad_usage:
+        assert cand["self_report_error"] == "Receipt exceeds size limit"
     assert (context.workspace / "result.txt").read_text(encoding="utf-8") == "from-remote"
     assert len(sockets) == 1 and sockets[0][2] == 43210
     assert "ephemeral-secret" not in " ".join(creates[0])
@@ -647,3 +655,19 @@ def test_remote_download_dir_rejects_tar_path_traversal(tmp_path):
     with pytest.raises(EvalError, match="Unsafe path"):
         MaliciousRemote("host").download_dir("/tmp/remote", dest)
     assert not (tmp_path / "escape.txt").exists()
+
+
+@pytest.mark.parametrize(("engine_state", "started"), [
+    ("created 128 fixture runtime could not start", False),
+    ("created 0", None),
+    ("exited 128 fixture engine error", True),
+])
+def test_docker_keeps_launch_errors_distinct_from_candidate_exits(context, monkeypatch, engine_state, started):
+    def docker(args, **options):
+        return engine_state if args[0] == "inspect" else ""
+
+    monkeypatch.setattr(sandbox, "checked_docker", docker)
+    monkeypatch.setattr(sandbox.subprocess, "run", lambda args, **options: subprocess.CompletedProcess(args, 128))
+    outcome = sandbox.run_docker_phase(["claude", "-p"], [], context, "candidate", 3, sandbox={"image": IMAGE})
+    assert outcome["status"] == "start_error"
+    assert outcome["candidate_started"] is started

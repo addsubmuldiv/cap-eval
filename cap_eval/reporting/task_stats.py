@@ -122,10 +122,17 @@ def pareto_outcome(row, left, right, *, exploratory=False):
     for arm in (left, right):
         total, stats = arm["all_attempts"], arm["outcomes"]
         costs = total["cost_per_pass"] or {}
-        if currency not in costs or total["seconds_per_pass"] is None or stats["unknown_delivery_passes"]:
+        if not costs or total["seconds_per_pass"] is None or stats["unknown_delivery_passes"]:
             return "insufficient_evidence"
-        sides.append((stats["pass_rate"], stats["clean_passes"] / stats["valid"],
-                      -Decimal(costs[currency]), -total["seconds_per_pass"]))
+        if currency is None:
+            if any(Decimal(amount) != 0 for amount in costs.values()):
+                return "insufficient_evidence"
+            cost = Decimal(0)
+        elif currency in costs:
+            cost = Decimal(costs[currency])
+        else:
+            return "insufficient_evidence"
+        sides.append((stats["pass_rate"], stats["clean_passes"] / stats["valid"], -cost, -total["seconds_per_pass"]))
     changes = [(b > a) - (b < a) for a, b in zip(*sides)]
     changes.extend({"improved": 1, "unchanged": 0, "regressed": -1}[change] for change in metric_dirs)
     if not any(changes):

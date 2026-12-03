@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from contextlib import contextmanager
+from dataclasses import replace
 
 from cap_eval.planning.config import prepare_run
 from cap_eval.storage import read_json
@@ -135,7 +136,7 @@ def test_capacity_is_per_host_and_check_reports_busy_without_blocking(tmp_path, 
     assert not active
 
 
-def resource_pool_test_probe(host, requested_image, *, inspect_cards=False, programs=()):
+def resource_pool_test_probe(host, requested_image, *, inspect_cards=False, programs=(), sandbox=None):
     from cap_eval.sandbox.resource_pool import Card, HostStatus
 
     return HostStatus(host, "sha256:" + "1" * 64, (
@@ -292,7 +293,10 @@ case "$1" in
     info) echo local-daemon ;;
     create)
         case "$3" in
-            capeval-delayed) exit 50 ;;
+            capeval-delayed) echo 'Error response from daemon: no space left on device' >&2; exit 50 ;;
+            capeval-permission) echo 'permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: dial unix /var/run/docker.sock: connect: permission denied' >&2; exit 1 ;;
+            capeval-refused) echo 'docker: dial unix /var/run/docker.sock: connect: connection refused' >&2; exit 1 ;;
+            capeval-conflict) echo 'Error response from daemon: Conflict. The container name is already in use' >&2; exit 1 ;;
             capeval-missing) echo 'Error response from daemon: No such image: sha256:missing' >&2; exit 1 ;;
             capeval-bad-mount) echo 'docker: Error response from daemon: invalid mount config for type "bind"' >&2; exit 1 ;;
         esac ;;
@@ -340,7 +344,10 @@ esac
     assert not state.exists()
     assert json.loads(command("acquire", identity, "e" * 32, "1", *offered).stdout) == [offered[4]]
 
-    for token, name in (("f" * 32, "capeval-missing"), ("0" * 32, "capeval-bad-mount")):
+    rejected_creates = (("f" * 32, "capeval-missing"), ("0" * 32, "capeval-bad-mount"),
+                        ("9" * 32, "capeval-conflict"), ("8" * 32, "capeval-permission"),
+                        ("7" * 32, "capeval-refused"))
+    for token, name in rejected_creates:
         assert json.loads(command("acquire", identity, token, "0").stdout) == []
         denied = ("create", "--name", name, "--label", "capeval.lease=" + token)
         assert command("docker-create", identity, token, *denied, check=False).returncode == 1
@@ -591,3 +598,56 @@ def test_proxy_socket_exchanges_data_through_a_windows_compatible_stream():
             assert chunk
             received.extend(chunk)
     assert received == b"olleh"
+
+
+def test_pool_keeps_only_confirmed_cards_and_holds_them_until_release(tmp_path, monkeypatch):
+    from cap_eval.sandbox import resource_pool as resources
+
+    status = resource_pool_test_probe(resources.Host("host"), "eval")
+    cards = tuple(replace(card, state="free") for card in status.cards)
+    pool = resources.ResourcePool([replace(status, cards=cards)])
+    pool.bind(tmp_path)
+    monkeypatch.setattr(resources, "inventory", lambda host, **kw: cards)
+    monkeypatch.setattr(resources, "allocated_keys", lambda host, **kw: set())
+    monkeypatch.setattr(resources, "try_lease", lambda host, options, count, token, identity, **kw:
+                        resources.Lease(host, options[:count], token, identity))
+    lease = pool.acquire(1)
+    document = read_json(tmp_path / "resource-leases.json")["leases"][lease.token]
+    assert document["keys"] == list(lease.keys)
+
+    def unavailable(*args, **kwargs):
+        raise resources.EvalError("Docker unavailable")
+
+    monkeypatch.setattr(resources, "clear_lease", unavailable)
+    pool.release(lease, {"verdict": "pass"})
+    assert (status.host.address, lease.keys[0]) in pool.held
+    assert lease.token in pool.reservations and lease.token in pool.cleanup_errors
+
+    monkeypatch.setattr(resources, "clear_lease", lambda *args, **kwargs: None)
+    assert pool.clear(lease.host, lease.token)
+    assert (status.host.address, lease.keys[0]) not in pool.held
+    assert not pool.reservations and not pool.cleanup_errors
+
+
+def test_remote_program_probe_uses_mounts_environment_and_init(tmp_path, monkeypatch):
+    from cap_eval.sandbox import resource_pool as resources
+
+    image = "sha256:" + "1" * 64
+    observed = []
+    monkeypatch.setattr(resources.Host, "docker", lambda *a, **kw: image)
+    monkeypatch.setattr(resources.Host, "command", lambda *a, **kw: "a" * 64)
+
+    def probe(host, image, options, entrypoint, argv, **kwargs):
+        observed.append((options, entrypoint, argv))
+        return "python3"
+
+    monkeypatch.setattr(resources.Host, "probe_container", probe)
+    sandbox = {"mounts": [{"source": "/training", "target": "/opt/training"}],
+               "env": {"CANN_HOME": "/opt/training"}, "init_shell": ". /opt/training/set_env.sh"}
+    host = resources.Host("ssh://worker")
+    result = resources.probe_host(host, image, programs=("python3",), sandbox=sandbox)
+    assert result.programs == ("python3",)
+    options, entrypoint, argv = observed[0]
+    assert "CANN_HOME=/opt/training" in options
+    assert any("src=/training,dst=/opt/training" in word for word in options)
+    assert entrypoint == "/bin/bash" and any(". /opt/training/set_env.sh" in word for word in argv)

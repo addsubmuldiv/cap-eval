@@ -141,7 +141,10 @@ def resource_summary(attempt_lists, prices, passed, fully_judged):
     usage = summarize_usage(usages, expected)
     pricing = summarize_pricing(usages, prices, expected=expected)
     costs = (pricing["estimated"] or {}).get("total")
-    times = [trial_timing(a.record)["candidate_seconds"] for a in attempts]
+    prelaunch = [a for a in attempts if confirmed_prelaunch(a.record)]
+    times = [0 if confirmed_prelaunch(a.record) else trial_timing(a.record)["candidate_seconds"] for a in attempts]
+    prelaunch_times = [duration_seconds(a.record.get("execution")) for a in prelaunch]
+    prelaunch_seconds = round(sum(prelaunch_times), 3) if all(t is not None for t in prelaunch_times) else None
     measured = [value for value in times if value is not None]
     observed = round(sum(measured), 3) if measured else None
     elapsed = observed if len(measured) == expected else None
@@ -149,6 +152,7 @@ def resource_summary(attempt_lists, prices, passed, fully_judged):
     return {"attempts": len(attempts), "infra_attempts": sum(a.verdict == "infra_error" for a in attempts),
             "usage": usage, "pricing": pricing, "seconds": elapsed,
             "timed_attempts": len(measured), "observed_seconds": observed,
+            "prelaunch_attempts": len(prelaunch), "prelaunch_seconds": prelaunch_seconds,
             "tokens_per_pass": round(usage["total_tokens"] / denominator, 2) if denominator and usage["total_tokens"] is not None else None,
             "cost_per_pass": {c: decimal_text(Decimal(v) / denominator) for c, v in costs.items()} if denominator and costs else None,
             "seconds_per_pass": round(elapsed / denominator, 3) if denominator and elapsed is not None else None}
@@ -218,6 +222,11 @@ def candidate_summary(candidate: dict, trials: dict[Slot, list[Attempt]], prices
     }, judged_usage, prices, expected=len(by_slot))
 
 
+def confirmed_prelaunch(record):
+    return (record.get("source") == "run" and record.get("verdict") == "infra_error"
+            and (record.get("execution") or {}).get("candidate_started") is False)
+
+
 def attempt_conditions(record):
     verification = record["verification"] if isinstance(record.get("verification"), dict) else {}
     result = {
@@ -267,7 +276,8 @@ def task_evidence(manifest, task, rows, attempt_lists, prices):
     outcomes = task_sample(rows)
     outcomes["skill_activity"] = skill_activity([row for row in rows if row["verdict"] != "missing"])
     usages = [row["usage"] for row in rows if row["verdict"] in VALID_VERDICTS]
-    attempts = [attempt_conditions(a.record) for values in attempt_lists for a in values]
+    attempts = [attempt_conditions(a.record) for values in attempt_lists for a in values
+                if not confirmed_prelaunch(a.record)]
     conditions = task_conditions(manifest, task, rows, prices, attempts)
     return {"conditions": conditions, "fingerprint": json_digest(conditions), "outcomes": outcomes,
             "usage": summarize_usage(usages, expected=len(rows)),
@@ -447,6 +457,8 @@ def build_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, e
             result.update(token_delta=None, token_savings_percent=None, effective_token_delta=None)
             if "actual_model_unconfirmed" in meter_gaps:
                 result["token_status"] = "actual_model_unconfirmed"
+            elif result["token_status"] == "complete":
+                result["token_status"] = "client_metering"
         comparisons.append(result)
     report = {
         "schema_version": 1,
@@ -482,6 +494,12 @@ def table_value(value) -> str:
 
 def amount_list(values: dict | None) -> str:
     return " / ".join(f"{unit} {amount}" for unit, amount in (values or {}).items()) or "—"
+
+
+def cost_delta_text(cost) -> str:
+    if cost and cost["currency"] is None:
+        return "0（双方为零）"
+    return amount_list({cost["currency"]: cost["delta"]} if cost else None)
 
 
 def seconds_text(value) -> str:
@@ -729,7 +747,7 @@ def markdown(report: dict) -> str:
                   "| 基线 | 对照 | 双方有效轮次 | 通过率上升题数 | 通过率下降题数 | 平均逐题通过率差值 | 双方用量完整轮次 | token 节省 | 可比较耗时的题数 | 执行耗时节省 | API 等价费用差值 |",
                   "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
         reasons = {"missing_pairs": "有缺失配对", "incomplete_usage": "有用量缺口", "different_models": "模型组合不同",
-                   "actual_model_unconfirmed": "缺少实测模型"}
+                   "actual_model_unconfirmed": "缺少实测模型", "client_metering": "仅候选侧计量"}
         for row in report["comparisons"]:
             token = percent(row["token_savings_percent"])
             if row["token_status"] in reasons:
@@ -741,7 +759,7 @@ def markdown(report: dict) -> str:
             lines.append(f"| {row['baseline']} | {row['candidate']}（{grade}） | {row['valid_pairs']}/{row['planned_pairs']} "
                          f"| {number(row['improved'])} | {number(row['regressed'])} | {points} | {row['complete_usage_pairs']} | {token} "
                          f"| {timing['measured_pairs']}/{row['timing_eligible_tasks']} | {percent(timing['savings_percent'])} "
-                         f"| {amount_list({cost['currency']: cost['delta']} if cost else None)} |")
+                         f"| {cost_delta_text(cost)} |")
         for row in report["comparisons"]:
             lines += ["", f"### {row['baseline']} 与 {row['candidate']}", "", *assessment_markdown(row)]
             labels = {"candidate_dominates": "对照占优", "baseline_dominates": "基线占优", "tied": "持平",

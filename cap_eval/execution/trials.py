@@ -60,22 +60,25 @@ def attempt_path(run_dir: Path, slot: Slot, number: int) -> Path:
     return slot_path(run_dir, slot) / f"attempt-{number:04d}"
 
 
-def read_usage(path: Path) -> dict:
+def read_usage(path: Path, *, provenance=None) -> dict:
     if not path.is_file():
         return unknown_usage(f"No {path.name} was recorded")
     try:
-        return validate_usage(read_json(path))
-    except EvalError as exc:
+        usage = validate_usage(read_json(path))
+        return {**usage, "provenance": provenance} if provenance else usage
+    except (EvalError, OSError, ValueError, RecursionError) as exc:
         return unknown_usage(f"Invalid {path.name}: {exc}")
 
 
-def candidate_usage(directory: Path, model: str, settings: dict, *, partial: bool = False, trusted_file=False) -> dict:
-    usage = read_usage(directory / "usage.json")
+def candidate_usage(directory: Path, model: str, settings: dict, *, partial: bool = False,
+                    trusted_file=False, docker=False) -> dict:
+    usage_path = directory / ("candidate-reported-usage.json" if docker else "usage.json")
+    usage = read_usage(usage_path, provenance="command_reported" if docker and not trusted_file else None)
     log = directory / "candidate.stdout.log"
     if "format" in settings and log.is_file():
         try:
             native = validate_usage(read_native_usage(log, {"model": model, **settings}, partial=partial))
-        except (EvalError, OSError, ValueError) as exc:
+        except (EvalError, OSError, ValueError, RecursionError) as exc:
             native = unknown_usage(f"Invalid native usage log: {exc}")
         if not trusted_file and (native.get("observations") or native.get("reported_amounts")):
             return {**native, "provenance": "native_cli"}
@@ -84,7 +87,7 @@ def candidate_usage(directory: Path, model: str, settings: dict, *, partial: boo
         if native.get("reported_amounts") and not usage.get("reported_amounts"):
             usage = {**usage, "reported_amounts": native["reported_amounts"]}
     usage = route_usage(usage, settings)
-    if usage["coverage"] != "unknown" and not trusted_file:
+    if not docker and not trusted_file and usage["coverage"] != "unknown":
         usage = {**usage, "provenance": "command_reported"}
     return incomplete_usage(usage) if partial else usage
 
@@ -98,10 +101,18 @@ def incomplete_usage(usage):
     return usage
 
 
+def unstarted_usage():
+    return {"source": "capeval:prelaunch", "coverage": "complete", "by_model": {},
+            "provenance": "host_controller", "requests": 0}
+
+
 def interrupted_usage(path, manifest, task, candidate):
     settings = candidate.get("usage", {})
     if task.get("sandbox"):
-        return incomplete_usage(route_usage(read_usage(path / "usage.json"), settings))
+        relay = read_usage(path / "usage.json")
+        if relay.get("provenance") == "host_relay" or relay.get("requests") or relay["coverage"] != "unknown":
+            return incomplete_usage({**route_usage(relay, settings), "provenance": "host_relay"})
+        return candidate_usage(path, candidate.get("model", manifest["model"]), settings, partial=True, docker=True)
     return candidate_usage(path, candidate.get("model", manifest["model"]), settings, partial=True,
                            trusted_file=bool(task.get("adapter")))
 

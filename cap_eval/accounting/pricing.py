@@ -209,10 +209,20 @@ def write_charges(sample: dict, rule: dict) -> list[tuple[int | None, object]]:
 
 
 def cost_change(left, right):
-    if not left or not right or len(left) != 1 or left.keys() != right.keys():
+    if not left or not right:
         return None
-    currency, value = next(iter(left.items()))
-    old = Decimal(value)
+    if len(left) == 1:
+        currency = next(iter(left))
+    elif len(right) == 1:
+        currency = next(iter(right))
+    elif all(Decimal(amount) == 0 for total in (left, right) for amount in total.values()):
+        return {"currency": None, "delta": "0", "percent": None}
+    else:
+        return None
+    for total in (left, right):
+        if total.keys() != {currency} and (currency not in total or any(Decimal(value) for value in total.values())):
+            return None
+    old = Decimal(left[currency])
     delta = Decimal(right[currency]) - old
     return {"currency": currency, "delta": decimal_text(delta),
             "percent": round(float(100 * delta / old), 4) if old else None}

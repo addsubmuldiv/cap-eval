@@ -168,12 +168,15 @@ def checked_verifier_entry(argv: list[str] | None) -> list[str] | None:
     if not python and name not in ("sh", "bash", "dash", "node", "nodejs", "perl", "ruby"):
         return argv
     options = iter(args)
+    isolated = False
     for word in options:
         if word in ("-W", "-X", "--require"):
             next(options, None)
+        elif python and word == "-I":
+            isolated = True
         elif python and (word.startswith("-m") or word.startswith("-c")):
             # Image modules and inline checks must not import from the submitted workspace.
-            return argv if "-I" in args[:args.index(word)] else [program, "-I", *args]
+            return argv if isolated else [program, "-I", *args]
         elif word in ("-c", "-e", "--eval", "-m") or (name in ("sh", "bash", "dash") and word.startswith("-") and "c" in word):
             return argv
         elif word != "--" and not word.startswith("-"):
@@ -183,7 +186,7 @@ def checked_verifier_entry(argv: list[str] | None) -> list[str] | None:
     return argv
 
 
-def normalize_sandbox(sandbox, prefix: Path) -> dict:
+def normalize_sandbox(sandbox, prefix: Path, *, require_image=True) -> dict:
     from ..sandbox.remote_docker import parse_remote_host, validate_posix_path
 
     allowed_keys = {
@@ -192,10 +195,12 @@ def normalize_sandbox(sandbox, prefix: Path) -> dict:
         "shm_size", "pids_limit", "tmpfs_exec",
     }
     if (not isinstance(sandbox, dict) or sandbox.keys() - allowed_keys
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(sandbox.get("image", "")))
+            or (require_image and not re.fullmatch(r"sha256:[0-9a-f]{64}", str(sandbox.get("image", ""))))
             or sandbox.get("network", "none") not in ("none", "codex", "relay")):
         raise EvalError(f"{prefix} sandbox needs an immutable Docker image and a supported network mode")
-    normalized: dict = {"image": sandbox["image"], "network": sandbox.get("network", "none")}
+    normalized: dict = {"network": sandbox.get("network", "none")}
+    if require_image:
+        normalized["image"] = sandbox["image"]
     host = sandbox.get("host", "local")
     if host != "local":
         if not isinstance(host, str) or not host.startswith("ssh://"):
@@ -269,6 +274,8 @@ def normalize_sandbox(sandbox, prefix: Path) -> dict:
         for key, value in env.items():
             if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key) or not isinstance(value, str):
                 raise EvalError(f"{prefix} sandbox.env requires valid environment variable names and string values")
+            if "\0" in value:
+                raise EvalError(f"{prefix} sandbox.env contains a NUL in {key}")
             upper = key.upper()
             if upper in blocked_names or upper.startswith(("CAP_EVAL_", "ANTHROPIC_", "OPENAI_", "GOOGLE_", "GEMINI_")):
                 raise EvalError(f"{prefix} sandbox.env cannot override reserved variable: {key}")
@@ -552,7 +559,7 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None) -
             if any(any((config_dir / f["path"]).resolve().is_relative_to(item) for item in private_entries) and
                    (config_dir / f["path"]).resolve() != Path(sys.executable).resolve() for f in candidate["entry_files"]):
                 raise EvalError(f"Candidate {candidate['id']} exposes a private verifier file")
-        if compact is not None and (sandbox := task.get("sandbox")):
+        if compact is not None and (sandbox := task.get("sandbox")) and "local" in compact.get("machines", ["local"]):
             for mount in sandbox.get("mounts", []):
                 mounted = Path(mount["source"]).resolve()
                 if any(item.is_relative_to(mounted) or mounted.is_relative_to(item) for item in private):
@@ -587,7 +594,8 @@ def load_manifest(run_dir: Path) -> dict:
 def prepare_run(plan: Plan, run_dir: Path) -> None:
     output = run_dir.resolve()
     for task in plan.manifest["tasks"]:
-        if "reviewer" not in task:
+        if ("reviewer" not in task or task["sandbox"].get("host", "local") != "local"
+                or "local" not in plan.manifest.get("quickstart", {}).get("machines", ["local"])):
             continue
         for mount in task["sandbox"].get("mounts", []):
             source = Path(mount["source"]).resolve()
