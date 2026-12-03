@@ -1,9 +1,8 @@
-"""Exercise the same Unix sockets and file-descriptor exchange used on the A2 host."""
+"""Exercise the Unix-socket model relay."""
 
 from pathlib import Path
 import socket
 import socketserver
-import subprocess
 import sys
 import tempfile
 import threading
@@ -43,22 +42,3 @@ class SandboxTransportTests(unittest.TestCase):
             client.connect(str(endpoint))
             client.sendall(b"CONNECT unlisted.example:443 HTTP/1.1\r\n\r\n")
             self.assertIn(b"403", client.recv(256))
-
-    def test_workflow_tool_preserves_streams_and_exit_status(self):
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks/fsdp-onboarding"))
-        try:
-            import workflow_tools
-        finally:
-            sys.path.pop(0)
-        with tempfile.TemporaryDirectory() as work:
-            def command(spec, args, *, name):
-                self.assertEqual(spec["cwd"], work)
-                self.assertEqual(args, ["smoke"])
-                return [sys.executable, "-c", "import sys; print(input()); print('audit', file=sys.stderr); sys.exit(3)"]
-
-            with workflow_tools.tool_service({"work": work}, {"train": command}) as root:
-                script = ("import sys; sys.path.insert(0, sys.argv[1]); import client; "
-                          "client.SOCKET=sys.argv[2]; sys.exit(client.call('train', ['smoke']))")
-                proc = subprocess.run([sys.executable, "-B", "-c", script, str(root), str(root / "tools.sock")],
-                                      cwd=work, input="payload\n", text=True, capture_output=True, timeout=8)
-                self.assertEqual((proc.returncode, proc.stdout.strip(), proc.stderr.strip()), (3, "payload", "audit"))

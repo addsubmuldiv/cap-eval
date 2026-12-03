@@ -1,0 +1,18 @@
+schema_version: 1
+model: local
+timeout_seconds: 10
+
+candidates:
+  - id: workflow
+    kind: workflow
+    artifact_ref: example-workflow
+    entry: ['{python}', '{root}/workflow.py', words]
+  - id: baseline
+    artifact_ref: example-baseline
+    entry: ['{python}', '{root}/workflow.py', lines]
+
+tasks:
+  - id: count-words
+    prompt: prompt.md
+    workspace: input
+    verifier: ['{python}', '{root}/verify.py']

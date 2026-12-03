@@ -1,4 +1,3 @@
-import importlib.util
 import json
 from pathlib import Path
 
@@ -330,36 +329,6 @@ def test_metrics_include_failed_acceptance_and_remain_descriptive_for_imports(tm
         row, = pair["tasks"]
         assert row["metric_changes"]["quality"]["change"] == "unassessed"
         assert pair["assessment"]["metric_regressions"] == {} and pair["assessment"]["task_sign_test"] is None
-
-
-def test_fsdp_report_keeps_versions_and_rebased_evidence(tmp_path):
-    filename = Path(__file__).resolve().parents[1] / "benchmarks/fsdp-onboarding/report.py"
-    spec = importlib.util.spec_from_file_location("fsdp_delivery_report", filename)
-    report = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(report)
-    sources = []
-    for version, arm, verdict in (("v1", "raw-codex", "pass"), ("v2", "mindspeed-workflow", "infra_error"),
-                                  ("v3", "raw-codex", "fail")):
-        run = tmp_path / version
-        run.mkdir()
-        manifest = run / "manifest.json"
-        manifest.write_text(json.dumps({"environment": {"evaluation_protocol": "post-delivery"},
-                                        "candidates": [{"id": arm, "artifact_ref": version}]}))
-        (run / "execution-scope.json").write_text(json.dumps({"selected": [arm]}))
-        record = run / "record.json"
-        record.write_text(json.dumps({"candidate_id": arm, "task_id": "lfm3-full", "manifest_fingerprint": version,
-                                      "repeat": 1, "attempt": 1, "execution_id": version}))
-        output = tmp_path / f"{version}-offline.json"
-        values = {a: {"verdict":"missing"} for a in ("raw-codex", "mindspeed-workflow")}
-        values[arm] = {"verdict":verdict, "record":record.as_uri()}
-        output.write_text(json.dumps({"matrix":[{"task_id":"lfm3-full","repeat":1,"results":values}],
-                                      "source_manifest_uri":manifest.as_uri()}))
-        sources.append((version, output))
-    result = report.markdown([*sources, ("duplicate", sources[0][1])], {}, tmp_path/"out.md")
-    assert result.count("全参 1/1 通过") == 1 and "全参 0/1 通过" in result
-    assert "全参 0/0 通过（计划 1，环境故障 1" in result
-    assert "原生 Agent v1" in result and "原生 Agent v3" in result and "原生 Agent v2" not in result
-    assert "file%3A" not in result and "duplicate" not in result
 
 
 def test_single_tier_model_omitting_service_tier_keeps_formal_cost_and_pareto(tmp_path):

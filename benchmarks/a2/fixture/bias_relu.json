@@ -1,5 +1,0 @@
-{"id":"aligned","seed":1231,"inputs":[{"name":"x","type":"tensor","required":true,"dtype":"float16","shape":[64,256]},{"name":"bias","type":"tensor","required":true,"dtype":"float16","shape":[256]}]}
-{"id":"column_tail","seed":1237,"inputs":[{"name":"x","type":"tensor","required":true,"dtype":"float16","shape":[17,129]},{"name":"bias","type":"tensor","required":true,"dtype":"float16","shape":[129]}]}
-{"id":"row_and_column_tail","seed":1249,"inputs":[{"name":"x","type":"tensor","required":true,"dtype":"float16","shape":[33,513]},{"name":"bias","type":"tensor","required":true,"dtype":"float16","shape":[513]}]}
-{"id":"single_row","seed":1259,"inputs":[{"name":"x","type":"tensor","required":true,"dtype":"float16","shape":[1,37]},{"name":"bias","type":"tensor","required":true,"dtype":"float16","shape":[37]}]}
-{"id":"singleton","seed":1277,"inputs":[{"name":"x","type":"tensor","required":true,"dtype":"float16","shape":[1,1]},{"name":"bias","type":"tensor","required":true,"dtype":"float16","shape":[1]}]}

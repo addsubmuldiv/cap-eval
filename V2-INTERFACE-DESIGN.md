@@ -194,4 +194,4 @@ local     Ascend 2,3  lfm3-lora / raw-codex              独立验收  01m12s
 | 通用化清理 | `83682a1` 已提交。 |
 | 阶段 1 | `a92fcbb` 已提交。 |
 | 阶段 2 | `87d2061` 已提交。 |
-| 阶段 3 | 动态分卡通过独立代码复审。同一份 Windows 本机极简 YAML 启动 Python Workflow、裸 Codex 和 Codex Skill，三组均通过独立验收，Skill 组另有专属产物。`auto` 免 YAML 的 Workflow 路径也通过。H20 和 A2-3 各完成候选与独立验收烟测。A2-2 在本次测试镜像中返回 Ascend 初始化错误。 |
+| 阶段 3 | 动态分卡通过独立代码复审。同一份 Windows 本机极简 YAML 启动 Python Workflow、裸 Codex 和 Codex Skill，三组均通过独立验收，Skill 组另有专属产物。`auto` 免 YAML 的 Workflow 路径也通过。NVIDIA 和 Ascend 执行机各完成候选与独立验收烟测。另一台 Ascend 执行机在测试镜像中返回初始化错误。 |

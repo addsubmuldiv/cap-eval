@@ -13,11 +13,11 @@ CapEval 比较同一批任务上不同 Agent、Skill 和 Workflow 的完成情�
 | [`cap_eval/accounting/`](cap_eval/accounting/) | 原生用量、计量协议和定价 |
 | [`cap_eval/adapters/`](cap_eval/adapters/) | 外部评测适配器契约和 BenchFlow 后端 |
 
-命令行入口在 [`cap_eval/cli.py`](cap_eval/cli.py)。具体题库与宿主脚本分别在 [`benchmarks/`](benchmarks/) 和 [`scripts/`](scripts/)。
+命令行入口在 [`cap_eval/cli.py`](cap_eval/cli.py)。可运行示例在 [`examples/`](examples/)。
 
 ## 运行与报告
 
-通用命令评测只需要任务输入、候选入口和验收命令。仓库里的 A2、FSDP 题库及其宿主适配器仅在运行对应配置时使用。
+通用命令评测需要任务输入、候选入口和验收命令。可以先运行 [Python Workflow 示例](examples/#python-workflow)，它使用独立的验收脚本。领域题库可以在各自的目录维护配置、验收器和宿主适配器。
 
 ### 只填候选、题库与验收脚本
 
@@ -86,7 +86,7 @@ cap-eval report <run-dir>
 
 运行目录包含固定的 `manifest.json`、逐次试验和 `report.json`、`report.md`。重用同一目录会核对配置、输入和声明的文件摘要。需要在修复环境后重跑无效试验时，使用 `run --retry-infra`。曾经失败且已有效验收的试验仍保留。
 
-报告分别列出候选执行和验收耗时。受控 Docker、A2 和 FSDP 还记录环境准备、Agent 执行与收尾。普通宿主命令只能测量整个命令的耗时。逐题通过率的分母为通过或失败的有效验收次数，环境故障、待验收和未执行的轮次另列。报告用正常交付且通过的轮次计算耗时中位数，用全部候选尝试（包括失败和重试）计算每次通过消耗的 token、费用和时间。
+报告分别列出候选执行和验收耗时。受控 Docker 和提供阶段回执的宿主适配器还记录环境准备、Agent 执行与收尾。普通宿主命令只能测量整个命令的耗时。逐题通过率的分母为通过或失败的有效验收次数，环境故障、待验收和未执行的轮次另列。报告用正常交付且通过的轮次计算耗时中位数，用全部候选尝试（包括失败和重试）计算每次通过消耗的 token、费用和时间。
 
 - `run --prepare-only` 创建固定的清单和初始输入。
 - `import <run-dir> <results.json>` 导入该清单下的外部运行。结果文件包含 `manifest_fingerprint` 和 `records`。每条记录提供 `task_id`、`candidate_id`、`repeat`、`verdict` 及可选的 `usage` 和 `evidence`。
@@ -102,8 +102,6 @@ cap-eval report <run-dir>
 
 通用命令任务可直接指定已经安装的 Linux Docker 镜像。镜像里要有候选和验收命令所需的解释器、CLI 和依赖。先构建或拉取一次，用 `docker image inspect --format '{{.Id}}' IMAGE` 取得完整镜像 ID，再写入配置。运行时复用镜像层，每个候选、轮次和验收阶段各起一个容器，使用独立的 HOME 和临时目录。候选可写本轮工作区，验收器只读该工作区，使用自己的输出目录。
 
-A2 启动 Agent 之前会在同一镜像、挂载和卡上实际计算一个小张量，并检查 Triton 后端。即使利用率为零，已有容器也可能独占设备。驱动返回的占用错误会记入环境故障。候选和验收前后都会核对设备、Python 和实际加载的运行库。回执标明哪些依赖只抽查了部分文件，跨运行报告会据此限制结论。使用 A2 的 `--sandbox host` 排查部署问题时，移除配置中的 `adapter: a2`，让这次宿主运行按探索性结果处理。
-
 ```yaml
 sandbox:
   image: "sha256:<替换为本机镜像的完整 ID>"
@@ -112,9 +110,7 @@ schedule: balanced
 repeats: 3
 ```
 
-`network: none` 适合离线任务。需要调用模型的阶段可用 `relay` 和对应的 `usage.metering`，或为 Codex 配置 `codex` 模型通道。验收容器关闭网络。A2/FSDP 适配器还会只读挂载宿主已部署的 CANN、专用 Python 及任务依赖，按任务分配设备。宿主升级这些依赖后需要重新核验。普通宿主命令也使用逐轮 HOME，但仍能访问宿主文件系统，适合本地调试。
-
-A2 的 Anthropic 模型请求由适配器自己的 SSH 中继计量。A2 使用 `--gateway native` 或 FSDP 使用 Codex 订阅时，CapEval 读取 CLI 的用量记录。此时省略 `usage.metering`，可以用 `usage.format: codex` 指定日志格式。
+`network: none` 适合离线任务。需要调用模型的阶段可用 `relay` 和对应的 `usage.metering`，或为 Codex 配置 `codex` 模型通道。验收容器关闭网络。普通宿主命令也使用逐轮 HOME，但仍能访问宿主文件系统，适合本地调试。
 
 通用 Docker 记录实际 Docker 主机、体系结构、核数、内存和内核。验收器从自己的临时目录启动，通过 `CAP_EVAL_WORKSPACE` 或 `{workspace}` 读取交付物。把验收入口、私有用例和参考答案放在候选工作区之外。任务可用 `verifier_inputs: [private/expected.json]` 声明只有验收容器能读取的文件。使用 `pass_env` 传入额外变量时，回执只列变量名，报告会提示两次运行的变量值未经核实。若线程数等参数必须相同，可把它们固定在镜像或命令参数里。
 
@@ -127,8 +123,8 @@ A2 的 Anthropic 模型请求由适配器自己的 SSH 中继计量。A2 使用 
 新配置里的候选可声明 `kind`（`native`、`skill`、`workflow`）、`harness`（如 `codex`）和 `trigger_mode`（`explicit` 或 `implicit`）。在已有基线上试新版 Workflow 时，单独执行新版，再把两次归档交给 `compare`。
 
 ```text
-cap-eval run benchmarks/fsdp-onboarding/eval.local.yaml --only mindspeed-workflow -o runs/new
-cap-eval compare --arm raw=runs/baseline:raw-codex --arm workflow=runs/new:mindspeed-workflow --baseline raw --prices litellm -o runs/comparison
+cap-eval run eval.yaml --only workflow -o runs/new
+cap-eval compare --arm raw=runs/baseline:raw --arm workflow=runs/new:workflow --baseline raw --prices litellm -o runs/comparison
 ```
 
 `--only` 可重复，运行记录会标明实际选了哪些候选。`compare` 核对任务输入、验收程序、实际隔离环境、请求档位和重试预算。换用轻量 reviewer 模型时，照样比较通过率、耗时和同币种、同价目表下的费用；直接比较 token 差值要求实际模型组合相同。报告列出实测模型、逐题回归、通过率的 95% 区间，以及重复 k 次中至少一次通过和全部通过的比例。
@@ -218,30 +214,10 @@ cap-eval freeze-prices model_prices_and_context_window.json --model gpt-6-luna -
 
 ```sh
 bench --version
-cap-eval run benchmarks/files/benchflow.yaml -o runs/benchflow-files
+cap-eval run examples/benchflow/eval.yaml -o runs/benchflow-files
 ```
 
 可用 `CAP_EVAL_BENCHFLOW_BIN` 指定其可执行文件。示例中 `oracle` 写出订单汇总，`nop` 保留初始状态，由独立验收器给出对应结果。BenchFlow 任务包管理其原生验收时限。命令任务使用 CapEval 配置中的 `verifier_timeout_seconds`。
-
-## A2 算子对比
-
-`benchmarks/a2/eval.yaml` 固定了 MindSpeed-Agent、CANN Bot 的版本和共同的 FP16 BiasReLU 任务。运行前在目标主机的专用目录准备下列内容。
-
-- 将本项目的 `benchmarks/a2/`、`scripts/a2-host.sh`、`scripts/a2_container.py`、`scripts/a2_runtime.py`、`cap_eval/__init__.py`、`cap_eval/sandbox/__init__.py` 和 `cap_eval/sandbox/sandbox_network.py` 按相对路径同步到 `payload/`。适配器会核对两端文件摘要。
-- `sources/` 包含 `mindspeed`、`cannbot`、`cannbot-skills` 和 `cannbot-knowledge` 四个 Git 仓库。受控运行会用 `git archive` 提取该候选所需的固定提交，给每轮单独的副本。
-- `venv/bin/python` 可导入 PyTorch、torch_npu、Triton-Ascend、PyYAML 和 requests。`node-tools/node_modules/.bin/claude` 为 Claude Code 2.1.332。运行环境需要 Node、Git、jq、C++ 编译器和与其兼容的运行库。专用工具可放在 `bin/`，兼容运行库可放在 `host-libs/`。同时安装通用 Triton 和 Triton-Ascend 时，先安装 PyTorch 及其依赖，最后安装 Triton-Ascend，再检查可导入昇腾后端。
-
-在启动端设置 `CAP_EVAL_A2_TARGET`、`CAP_EVAL_A2_ROOT` 和 `CAP_EVAL_A2_DEVICE`。按需设置 `CAP_EVAL_A2_SSH_PORT` 和机器已允许的 `CAP_EVAL_A2_RELAY_PORT`，默认分别为 22 和 17897。计量代理读取本机的 Anthropic 兼容网关配置，只向 A2 传递本次试验的临时访问令牌。
-
-示例中的两个候选均启用 `--sandbox docker`。启动端的 `CAP_EVAL_A2_IMAGE` 取 A2 主机 `docker image inspect --format '{{.Id}}' IMAGE` 返回的完整镜像 ID。候选和验收器分别启动同一镜像，均使用 `--network none`。只有候选持有本轮模型通道。验收器读取提交、参考实现和用例，写入独立结果目录。自定义入口使用 `--sandbox host` 时，回执会记录实际执行方式。
-
-A2 默认记录网关用量。要按合同价估算费用，在 `usage.provider` 填写实际渠道，并在 `pricing` 指定包含该渠道的快照。
-
-```text
-cap-eval run benchmarks/a2/eval.yaml -o runs/a2-triton
-```
-
-同一张卡上顺序运行两个候选。准确率检查使用 CPU FP32 计算结果转 FP16 的参考值，`rtol=1e-3`、`atol=1e-3`。验收记录包含逐用例的误差和 Triton 实际启动证据。
 
 ## 测试
 
