@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 
 from cap_eval.accounting.native_usage import read_native_usage
-from cap_eval.execution.harness import skill_installation
+from cap_eval.native_harness import skill_installation
 from cap_eval.storage import EvalError, copy_pinned, file_digest, path_digest
 from cap_eval.accounting.usage import usage_result
 

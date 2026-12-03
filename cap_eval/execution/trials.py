@@ -7,13 +7,11 @@ from typing import NamedTuple
 
 from ..accounting.native_usage import read_native_usage
 from ..storage import EvalError, now, read_json, write_json
-from ..accounting.usage import by_model, known_no_write_charge, route_usage, validate_usage_details
+from ..accounting.usage import route_usage, unknown_usage, validate_usage
 
 
 VERDICTS = {"pass", "fail", "pending", "infra_error"}
 VALID_VERDICTS = {"pass", "fail"}
-TOKEN_FIELDS = ("input_tokens", "output_tokens")
-CACHE_FIELDS = ("measured_input_tokens", "read_input_tokens")
 ATTEMPT_NAME = re.compile(r"attempt-(\d{4,})")
 
 
@@ -60,49 +58,6 @@ def slot_path(run_dir: Path, slot: Slot) -> Path:
 
 def attempt_path(run_dir: Path, slot: Slot, number: int) -> Path:
     return slot_path(run_dir, slot) / f"attempt-{number:04d}"
-
-
-def unknown_usage(reason: str) -> dict:
-    return {"coverage": "unknown", "source": "not_reported", "by_model": {}, "reason": reason}
-
-
-def validate_usage(value) -> dict:
-    if not isinstance(value, dict) or value.get("coverage") not in ("complete", "partial", "unknown"):
-        raise EvalError("Usage must specify complete, partial, or unknown coverage")
-    if not isinstance(value.get("source"), str) or not value["source"].strip():
-        raise EvalError("Usage must specify a nonempty source")
-    if not isinstance(value.get("by_model"), dict):
-        raise EvalError("Usage must contain a by_model mapping")
-    for model, counts in value["by_model"].items():
-        if not isinstance(model, str) or not model.strip() or not isinstance(counts, dict):
-            raise EvalError("Usage model names must be nonempty and contain token counts")
-        if any(type(counts.get(key)) is not int or counts[key] < 0 for key in TOKEN_FIELDS):
-            raise EvalError(f"Usage counts for {model} must be nonnegative integers")
-        if "cache" in counts:
-            cache = counts["cache"]
-            if not isinstance(cache, dict) or any(type(cache.get(key)) is not int for key in CACHE_FIELDS):
-                raise EvalError(f"Cache usage counts for {model} must be integers")
-            if not 0 <= cache["read_input_tokens"] <= cache["measured_input_tokens"] <= counts["input_tokens"]:
-                raise EvalError(f"Cache use for {model} exceeds the corresponding input count")
-    validate_usage_details(value)
-    source = str(value.get("source", ""))
-    native_format = value.get("native_format")
-    legacy_codex = native_format is None and (source in ("codex", "codex_rollouts") or source.endswith("_codex_native"))
-    if native_format == "codex" or legacy_codex:
-        samples = value.get("observations", [])
-        corrected = []
-        for sample in samples:
-            raw = sample.get("raw_usage")
-            if isinstance(raw, dict) and "input_tokens" in raw:
-                if raw.get("cached_input_tokens") is None and sample["cache_read_input_tokens"] == 0:
-                    sample = {**sample, "cache_read_input_tokens": None, "uncached_input_tokens": None}
-                if (raw.get("cache_write_input_tokens") is None and sample["cache_write_input_tokens"] == 0
-                        and not known_no_write_charge(sample["model"], sample)):
-                    sample = {**sample, "cache_write_input_tokens": None, "uncached_input_tokens": None}
-            corrected.append(sample)
-        if corrected != samples:
-            return {**value, "observations": corrected, "by_model": by_model(corrected)}
-    return value
 
 
 def read_usage(path: Path) -> dict:

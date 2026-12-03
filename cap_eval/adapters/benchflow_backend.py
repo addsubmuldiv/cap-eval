@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import time
 
-from ..execution.trials import unknown_usage
+from ..accounting.usage import unknown_usage
 from ..accounting.usage import cache_ttl, count, mapping, observation, reported_amount, route_usage, usage_result
 
 

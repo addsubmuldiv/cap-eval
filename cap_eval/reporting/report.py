@@ -12,8 +12,8 @@ from ..accounting.pricing import cost_change, summarize_pricing
 from ..storage import json_digest, write_json, write_text
 from .task_stats import (delivery, exploratory_merge_evidence, merge_evidence, metric_changes, pareto_outcome,
                          task_difference, task_sample)
-from ..accounting.usage import INPUT_COMPONENTS, decimal_text
-from ..execution.trials import CACHE_FIELDS, TOKEN_FIELDS, VALID_VERDICTS, Attempt, Slot, read_attempts, slots
+from ..accounting.usage import CACHE_FIELDS, INPUT_COMPONENTS, TOKEN_FIELDS, decimal_text
+from ..execution.trials import VALID_VERDICTS, Attempt, Slot, read_attempts, slots
 
 
 def summarize_usage(usage: list[dict], expected: int | None = None) -> dict:

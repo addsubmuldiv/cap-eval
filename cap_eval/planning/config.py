@@ -10,8 +10,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import yaml
 
 from ..accounting.pricing import load_prices, validate_prices
-from ..storage import EvalError, copy_pinned, file_digest, json_digest, path_digest, read_json, write_json
 from ..accounting.usage import usage_settings
+from ..native_harness import skill_installation, skill_name
+from ..storage import EvalError, copy_pinned, file_digest, json_digest, path_digest, read_json, write_json
+from ..yaml_config import ConfigLoader
 
 
 SCHEMA_VERSION = 1
@@ -24,15 +26,6 @@ class Plan:
     manifest: dict
     sources: dict[Path, tuple[Path | None, str]]
     schedule_defaulted: bool = False
-
-
-class ConfigLoader(yaml.SafeLoader):
-    def construct_mapping(self, node, deep=False):
-        keys = [self.construct_object(key, deep=deep) for key, _ in node.value
-                if key.tag != "tag:yaml.org,2002:merge"]
-        if len(set(keys)) != len(keys):
-            raise EvalError("Configuration contains a duplicate mapping key")
-        return super().construct_mapping(node, deep=deep)
 
 
 def load_mapping(path: Path) -> dict:
@@ -302,6 +295,39 @@ def normalize_sandbox(sandbox, prefix: Path) -> dict:
     return normalized
 
 
+def freeze_reviewer(spec, task_rubric, base, prefix, sources):
+    from ..sandbox.command_sandbox import phase_target
+
+    root = prefix / "reviewer"
+    rubrics = [spec["rubric"]] + ([task_rubric] if task_rubric else [])
+    criteria = [register_input(sources, str(path), base, root / "rubric" / str(index), directory=False)
+                for index, path in enumerate(rubrics)]
+    skills = []
+    known = set()
+    for path in spec["skills"]:
+        name = skill_name(Path(path))
+        if name in known:
+            raise EvalError(f"Duplicate verifier Skill name: {name}")
+        known.add(name)
+        pin = register_input(sources, path, base, root / "skills" / name, directory=True)
+        skills.append({"name": name, "artifact": pin})
+    tools = []
+    if spec["tools"]:
+        for tool in entries([{"id": name, "entry": argv} for name, argv in spec["tools"].items()], "verifier tools"):
+            script = checked_verifier_entry(tool["entry"])[1]
+            source = Path(expand_root(script, base)).resolve()
+            pin = register_input(sources, str(source), base, root / "tools" / tool["id"], directory=False)
+            tools.append({"id": tool["id"], "script": {**pin, "mount_path": phase_target(source, base)}})
+    return {"protocol": 1, "agent": spec["agent"], "model": spec["model"], "usage": spec["usage"], "rubrics": criteria,
+            "skills": skills, "tools": tools}
+
+
+def reviewer_input_paths(reviewer, sources):
+    pins = [*reviewer["rubrics"], *(skill["artifact"] for skill in reviewer["skills"]),
+            *(tool["script"] for tool in reviewer["tools"])]
+    return {sources[Path(pin["path"])][0] for pin in pins}
+
+
 def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False) -> list[dict]:
     suite, base = task_documents(config, config_dir)
     shared_verifier = suite.get("verifier", config.get("verifier"))
@@ -340,7 +366,6 @@ def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False) 
             task["sandbox"] = normalize_sandbox(sandbox, prefix)
             task["verifier"] = checked_verifier_entry(verifier)
         if compact and "reviewer" in config:
-            from ..execution.reviewer import freeze_reviewer
             task["reviewer"] = freeze_reviewer(config["reviewer"], entry.get("reviewer_rubric"),
                                                config_dir, prefix, sources)
         verifier_inputs = entry.get("verifier_inputs", suite.get("verifier_inputs", config.get("verifier_inputs")))
@@ -458,7 +483,6 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None) -
             raise EvalError("BenchFlow reads its native task and agent package. Configure skills and prompts there.")
         triggers = [candidate["trigger"]] if candidate.get("trigger") else []
         if candidate.get("trigger_mode") == "implicit" and candidate.get("kind") == "skill" and candidate.get("artifact"):
-            from ..execution.harness import skill_installation
             artifact = sources[Path(candidate["artifact"]["path"])][0]
             install = skill_installation(candidate, artifact, PurePosixPath("/home/candidate"))
             if install is not None:
@@ -510,7 +534,6 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None) -
         manifest["pinned_files"] = pinned_files(config["pinned_files"], config_dir, sources)
     private_entries = {(config_dir / f["path"]).resolve() for t in tasks for f in t["verifier_files"]}
     if any("reviewer" in task for task in tasks):
-        from ..execution.reviewer import reviewer_input_paths
         for task in tasks:
             if "reviewer" in task:
                 private_entries.update(reviewer_input_paths(task["reviewer"], sources))

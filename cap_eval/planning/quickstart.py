@@ -12,10 +12,10 @@ import sys
 
 from ..sandbox.command_sandbox import IMAGE, checked_docker
 from .config import Plan, SCHEMA_VERSION, bounded_int, build_plan, entries, load_mapping, nonempty
-from ..execution.harness import skill_name, subscription_file
+from ..native_harness import skill_name, subscription_file
 from ..accounting.metering import _gateway
 from ..sandbox.remote_docker import parse_remote_host
-from cap_eval.sandbox import resource_pool
+from ..sandbox import resource_pool
 from ..storage import EvalError, path_digest
 from ..accounting.usage import usage_settings
 

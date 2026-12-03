@@ -16,15 +16,16 @@ from typing import Callable
 from uuid import uuid4
 
 from ..planning.config import Plan, expand_root
-from .harness import AUTH_FILES, skill_activation, skill_installation, subscription_file
+from ..native_harness import AUTH_FILES, skill_installation, subscription_file
+from .harness import skill_activation
 from ..accounting.metering import local_metering
 from ..accounting.native_usage import read_events, read_native_usage
 from ..storage import EvalError, copy_pinned, file_digest, now, read_json, write_json, write_text
 from .trials import (
     VERDICTS, Slot, attempt_path, candidate_usage, evidence_list, next_attempt, read_attempts, read_usage,
-    execution_order, interrupted_usage, record_identity, validate_usage,
+    execution_order, interrupted_usage, record_identity,
 )
-from ..accounting.usage import route_usage
+from ..accounting.usage import route_usage, validate_usage
 from ..sandbox.windows_job import WindowsJob
 
 

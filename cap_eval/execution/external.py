@@ -8,9 +8,9 @@ from ..accounting.native_usage import read_native_usage
 from ..storage import EvalError, copy_pinned, json_digest, now, path_digest, read_json, write_json
 from .trials import (
     VERDICTS, Attempt, Slot, attempt_path, evidence_list, next_attempt, read_attempts,
-    record_identity, unknown_usage, validate_usage,
+    record_identity,
 )
-from ..accounting.usage import route_usage, usage_settings
+from ..accounting.usage import route_usage, unknown_usage, usage_settings, validate_usage
 
 
 def known_slot(manifest: dict, task_id, candidate_id, repeat) -> Slot:

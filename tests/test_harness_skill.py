@@ -7,7 +7,8 @@ import pytest
 
 from cap_eval.sandbox import command_sandbox
 from cap_eval.execution import runner
-from cap_eval.execution.harness import skill_activation, skill_installation
+from cap_eval.execution.harness import skill_activation
+from cap_eval.native_harness import skill_installation
 from cap_eval.storage import EvalError, path_digest
 
 

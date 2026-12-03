@@ -18,8 +18,7 @@ from .accounting.pricing import load_prices, summarize_pricing, validate_prices
 from .storage import EvalError, json_digest, read_json, run_lock, write_json, write_text
 from .reporting.crossrun import compare_runs, comparison_markdown
 from .accounting.litellm import import_catalog
-from .execution.trials import validate_usage
-from .accounting.usage import NATIVE_FORMATS, usage_settings
+from .accounting.usage import NATIVE_FORMATS, usage_settings, validate_usage
 from .planning.quickstart import Check, is_compact, preflight
 from .execution.progress import TerminalProgress
 from .sandbox.remote_docker import parse_remote_host

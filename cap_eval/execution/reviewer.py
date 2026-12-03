@@ -1,4 +1,4 @@
-"""Freeze and execute a read-only, independently metered Agent review."""
+"""Execute a read-only, independently metered Agent review."""
 
 from __future__ import annotations
 
@@ -11,45 +11,10 @@ import re
 import stat
 import time
 
-from ..planning.config import checked_verifier_entry, entries, expand_root, register_input
-from .harness import skill_name
 from ..accounting.native_usage import read_events, read_native_usage
 from ..storage import EvalError, checked_mode, copy_pinned, write_text
-from .trials import evidence_path, validate_usage
-from ..accounting.usage import route_usage
-
-
-def freeze_reviewer(spec, task_rubric, base, prefix, sources):
-    from ..sandbox.command_sandbox import phase_target
-
-    root = prefix / "reviewer"
-    rubrics = [spec["rubric"]] + ([task_rubric] if task_rubric else [])
-    criteria = [register_input(sources, str(path), base, root / "rubric" / str(index), directory=False)
-                for index, path in enumerate(rubrics)]
-    skills = []
-    known = set()
-    for path in spec["skills"]:
-        name = skill_name(Path(path))
-        if name in known:
-            raise EvalError(f"Duplicate verifier Skill name: {name}")
-        known.add(name)
-        pin = register_input(sources, path, base, root / "skills" / name, directory=True)
-        skills.append({"name": name, "artifact": pin})
-    tools = []
-    if spec["tools"]:
-        for tool in entries([{"id": name, "entry": argv} for name, argv in spec["tools"].items()], "verifier tools"):
-            script = checked_verifier_entry(tool["entry"])[1]
-            source = Path(expand_root(script, base)).resolve()
-            pin = register_input(sources, str(source), base, root / "tools" / tool["id"], directory=False)
-            tools.append({"id": tool["id"], "script": {**pin, "mount_path": phase_target(source, base)}})
-    return {"protocol": 1, "agent": spec["agent"], "model": spec["model"], "usage": spec["usage"], "rubrics": criteria,
-            "skills": skills, "tools": tools}
-
-
-def reviewer_input_paths(reviewer, sources):
-    pins = [*reviewer["rubrics"], *(skill["artifact"] for skill in reviewer["skills"]),
-            *(tool["script"] for tool in reviewer["tools"])]
-    return {sources[Path(pin["path"])][0] for pin in pins}
+from .trials import evidence_path
+from ..accounting.usage import route_usage, validate_usage
 
 
 def review_argv(reviewer):

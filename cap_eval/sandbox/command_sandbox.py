@@ -19,11 +19,11 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import sandbox_network
-from ..execution.harness import skill_installation
+from ..native_harness import skill_installation
 from ..accounting.metering import local_metering
 from .remote_docker import RemoteHost, parse_remote_host
 from ..storage import EvalError, checked_mode, copy_pinned, read_json, write_json
-from ..execution.trials import validate_usage
+from ..accounting.usage import validate_usage
 
 
 ROOT = "/opt/capeval/entry"

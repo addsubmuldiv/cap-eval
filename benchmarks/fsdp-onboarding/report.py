@@ -14,7 +14,7 @@ from urllib.request import url2pathname
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from cap_eval.accounting.pricing import summarize_pricing
-from cap_eval.execution.trials import validate_usage
+from cap_eval.accounting.usage import validate_usage
 
 
 HEADERS = (
