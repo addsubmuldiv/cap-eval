@@ -80,7 +80,7 @@ cap-eval check examples/workflow/parameters/eval.full.yaml
 cap-eval run examples/workflow/parameters/eval.full.yaml -o runs/parameters-full
 ```
 
-完整版有两行结果。词数候选通过，交付计数为 `3`。行数基线未通过，交付计数为 `1`。两个计数由验收器上报，CapEval 将它们写入 `report.json`。真实 Workflow 与裸 Codex 的 Docker 和 SSH 配置见 [README 的执行机示例](../README.md#ssh-执行机上对比-workflow-和裸-agent)。
+完整版有两行结果。词数候选通过，交付计数为 `3`。行数基线未通过，交付计数为 `1`。两个计数由验收器上报，CapEval 将它们写入 `report.json`。真实 Workflow 与裸 Codex 的 Docker 和 SSH 配置见 [README 的执行机示例](remote-workflow-example.md)。
 
 ## YAML 参数
 

@@ -2,6 +2,8 @@
 workflows:
   - name: workflow
     path: ./workflow.py
+  - name: line-count-control
+    path: ./baseline.py
 # skills: [./skills/my-skill]
 # baseline: true
 # harness: codex

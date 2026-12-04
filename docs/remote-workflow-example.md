@@ -1,0 +1,85 @@
+# 进阶：远程 Workflow 对照与自定义 Agent 报告
+
+## SSH 执行机上对比 Workflow 和裸 Agent
+
+把每道任务的提示放在 `tasks/<id>/prompt.md`，准备一个独立验收脚本 `verify.py`。下面是通用 Docker 题库的 `eval.yaml`。`baseline: true` 会为同一批任务加入裸 Codex。
+
+```yaml
+workflows:
+  - name: onboarding
+    path: ./workflows/onboard.py
+baseline: true
+harness: codex
+model: your-model-id
+tasks: ./tasks
+verifier: ./verify.py
+image: eval-runtime:local
+usage: {provider: openai, metering: openai-relay}
+repeats: 1
+infra_retries: 0
+```
+
+把模型 ID 和镜像标签换成本题库使用的值。镜像需要预先放在执行机上。它需要有 Python、Codex CLI 和题库依赖。本例使用 OpenAI API，在执行机的环境中配置 `OPENAI_API_KEY`。会调用模型的 Workflow 读取 `CAP_EVAL_MODEL`，并使用框架提供的模型入口。已有宿主适配器的训练题库可以直接使用题库生成的完整 YAML。[配置指南](configuration.md) · [运行环境](runtime-and-scheduling.md)
+
+### 在执行机上安装和启动
+
+`eval-worker` 是你自己的 SSH 别名。先将 V2 源码和题库放到执行机。在 CapEval 源码目录安装，随后到 `eval.yaml` 所在目录启动。
+
+```sh
+ssh eval-worker
+cd ~/cap-eval
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install .
+
+cd ~/eval-suite
+cap-eval check eval.yaml &&
+  cap-eval run eval.yaml --jobs 1 -o runs/workflow-vs-raw
+```
+
+同一题的候选使用同一验收脚本，交付和验收分别计时。命令结束后，运行目录中有 `report.md` 和 `report.json`。使用宿主适配器时，另按题库说明确认镜像、权重和设备可用。有些适配器在试次启动时才会在容器内实测设备。
+
+### 在本机用 Codex 出报告
+
+把原始报告拉回本机。下面的命令适用于本机 Linux 或 WSL，需在本机的命令环境中登录 Codex CLI，并准备 `bwrap`。
+
+```sh
+mkdir -p reports
+mkdir reports/workflow-vs-raw
+cd reports/workflow-vs-raw
+scp eval-worker:eval-suite/runs/workflow-vs-raw/report.json .
+scp eval-worker:eval-suite/runs/workflow-vs-raw/report.md .
+
+cat > report-prompt.txt <<'PROMPT'
+只输出可运行的 Python 源码，不加代码围栏。
+脚本从 sys.argv[1] 读取 CapEval report.json，用标准库生成 Markdown 到 stdout。
+顶层 matrix 是列表。每项含 task_id、repeat 和 results。
+results 是以候选 ID 为键的字典。遍历 matrix 中每项的 results.items()，
+每个候选写一行，以该候选对象中的 verdict 原值（如 pass 或 fail）作为判定。
+列顺序为任务、轮次、候选、判定、候选耗时、独立验收耗时、输入和输出
+token、框架重试次数、验收指标、最终失败原因。
+分别读取 timing.candidate_seconds 和 timing.verifier_seconds。输入和输出 token 各自
+累加 usage.by_model 的用量，保留覆盖状态。框架重试次数为 max(attempts - 1, 0)。
+验收指标取 metrics，失败原因取该行最终判定的 reason。缺测写 —，零保留 0。
+PROMPT
+
+codex exec --skip-git-repo-check --sandbox read-only \
+  --output-last-message report-renderer.py - < report-prompt.txt
+
+bwrap --unshare-all --die-with-parent --ro-bind /usr /usr \
+  --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+  --dev /dev --proc /proc --tmpfs /tmp --chdir /tmp \
+  --ro-bind "$PWD" /input --clearenv --setenv PATH /usr/bin \
+  /usr/bin/python3 -I -S /input/report-renderer.py /input/report.json > report-codex.md
+```
+
+在 Windows 上已登录 Codex CLI 时，可在同一报告目录用 PowerShell 执行写脚本这一步，再用 WSL 执行上面的离线渲染命令。
+
+```powershell
+Get-Content .\report-prompt.txt -Raw -Encoding UTF8 |
+  codex exec --skip-git-repo-check --sandbox read-only --output-last-message report-renderer.py -
+```
+
+分享 `report-codex.md` 前，对照 `report.json` 核对实际候选行、判定、耗时、用量和重试数。生成失败或数值有出入时，把错误和要修的列交给 Codex 改脚本，再重新执行。保留 `report.md` 和 `report.json` 供复核。
+
+---

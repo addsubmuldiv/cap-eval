@@ -617,7 +617,11 @@ def prepare_run(plan: Plan, run_dir: Path) -> None:
                 plan.manifest.clear()
                 plan.manifest.update(existing)
         if existing["fingerprint"] != plan.manifest["fingerprint"]:
-            raise EvalError("Run manifest differs from the current configuration or pinned inputs")
+            changed = sorted(key for key in existing.keys() | plan.manifest.keys()
+                             if key != "fingerprint" and existing.get(key) != plan.manifest.get(key))
+            raise EvalError("Run manifest differs from the current configuration or pinned inputs. "
+                            f"Changed sections: {', '.join(changed) or 'manifest fingerprint'}. "
+                            "Resume only an unchanged plan; use a new -o directory (or omit -o) for a new evaluation.")
     else:
         if any(path.name != ".lock" for path in run_dir.iterdir()):
             raise EvalError(f"Run directory must be empty or contain a manifest: {run_dir}")

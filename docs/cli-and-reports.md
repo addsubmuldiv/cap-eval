@@ -11,7 +11,7 @@ CapEval 提供评测、报告和日志分析命令。
 | `cap-eval run` | 创建或续跑评测，输出 Markdown 和 `report.json` | `cap-eval run eval.yaml -o runs/v1` |
 | `cap-eval report` | 重出已有归档的报告，沿用已配置的报表 Agent | `cap-eval report runs/v1 --prices litellm -o runs/v1-repriced` |
 | `cap-eval analyze-failures` | 用 Agent 分析最终失败的归档日志并刷新报告 | `cap-eval analyze-failures runs/v1 --image <image-id> --model <model-id>` |
-| `cap-eval compare` | 跨多次归档按题配对比较候选，核对可比条件 | `cap-eval compare --arm raw=runs/base:raw --arm wf=runs/new:wf` |
+| `cap-eval compare` | 跨多次归档按题配对比较候选，核对可比条件 | `cap-eval compare --arm raw=runs/base:raw-codex --arm wf=runs/new:workflow` |
 | `cap-eval usage` | 解析单次试验的原生日志并可选估算费用 | `cap-eval usage claude-code out.jsonl --prices official` |
 | `cap-eval freeze-prices` | 从本地 LiteLLM 价目文件提取指定模型并冻结快照 | `cap-eval freeze-prices catalog.json --model foo --as-of 2026-12-01 -o prices.json` |
 | `cap-eval import` | 向 `--prepare-only` 创建的归档导入外部试验结果 | `cap-eval import runs/ext results.json` |
@@ -25,6 +25,12 @@ CapEval 提供评测、报告和日志分析命令。
 - `--prepare-only`：只生成冻结清单 `manifest.json` 和输入快照，不执行试验。
 - `--retry-infra`：修复环境问题后，仅重跑基础设施故障（`infra_error`）的试验，已有效验收的 `pass`/`fail` 结果保持不变。
 - `auto` 专属参数：`--skill <dir>`、`--workflow NAME=PATH`、`--with-baseline`、`--tasks <dir>`、`--verifier <py>`、`--harness {auto,codex,claude-code}`、`--machine <addr>`、`--image <tag>`、`--trusted-local-subscription`。
+
+### 单次评测入口（无需跨运行对比）
+
+`cap-eval init my-eval --template skill` 默认比较 Skill 和同一裸 Agent，可以在 YAML 中增加 Workflow。`cap-eval check` 和 `cap-eval run` 默认读取当前目录的 eval.yaml。`check` 和 `run` 会列出计划规模；单次报告自动给出完成能力、模型计量和耗时的对照结论，不需要额外 `compare`。
+
+使用 `auto` 时，可在真实执行前使用 `--dry-run` 检查凭证及运行环境，不执行试次或创建运行目录；`--write-config PATH` 可选导出等价 YAML（不覆盖已有文件）。本机已登录 CLI 且任务可信时，可使用 `--trusted-local-subscription`。
 
 ### 预检（`check`）与实时进度
 
@@ -41,7 +47,8 @@ CapEval 提供评测、报告和日志分析命令。
 ```text
 runs/my-eval/
   manifest.json          # 冻结的计划、任务与候选摘要、镜像 ID、价格快照与 fingerprint
-  report.md              # 人类可读的 Markdown 评测报告
+  report-latest.md       # 最新确定性评测概览
+  report.md              # 首次 Markdown 评测报告历史快照
   report.json            # 完整的结构化评测报告
   execution-scope.json   # 记录本次归档实际选择了哪些候选（配合 --only）
   resource-wait.json     # （多机分卡）因等卡超时而暂缓的试验清单
@@ -58,7 +65,7 @@ runs/my-eval/
 
 已有归档也可以用 `cap-eval report runs/v1 --agent codex --image <sha256:ID> --model <模型ID>` 让 Agent 出报表。程序生成模板，Agent 写 Python 脚本，框架在关闭网络的容器里执行脚本并校验表格数值。校验出错会打回修改脚本。通过后保存 Markdown 和对应的 Python 脚本，报表 Agent 的运行信息另存 `report-author.json`。
 
-Markdown 默认保存为 `report.md`。同名时保留旧文件，新报告按 `report-2.md`、`report-3.md` 编号。Agent 生成的脚本使用相同编号，例如 `report-renderer-2.py`。输入和配置完全一致时，Agent 报表复用上一次校验通过的文件。只重新取数时，用 `cap-eval report runs/v1 --offline` 生成 `report.json`。
+始终从 `report-latest.md` 查看最新概览和确定性的单次对比结论。Markdown 历史快照默认保存为 `report.md`，同名时保留旧文件，新报告按 `report-2.md`、`report-3.md` 编号。Agent 生成的脚本使用相同编号，例如 `report-renderer-2.py`。输入和配置完全一致时，Agent 报表复用上一次校验通过的文件。只重新取数时，用 `cap-eval report runs/v1 --offline` 生成 `report.json`（不刷新 Markdown）。
 
 可以单独运行 `analyze-failures`，让通用 Agent 分析归档中的相关日志。使用包含 Python 和对应 CLI 的 Docker 镜像，`--image` 填完整的 `sha256:` 镜像 ID。命令默认使用 Codex，也可指定 `--harness claude-code`。本机模型中继需要 Linux Docker，其他系统可用 `--host ssh://...` 指定执行机。分析只使用框架选出的日志片段，通过配置的模型中继发送。分析用量单独归档，结果写回同一列，判定和评测费用仍取原记录。
 
@@ -88,7 +95,7 @@ cap-eval run eval.yaml --only workflow -o runs/new
 
 # 2. 与已有基线归档按题配对对比，并统一价目表
 cap-eval compare \
-  --arm raw=runs/baseline:raw \
+  --arm raw=runs/baseline:raw-codex \
   --arm workflow=runs/new:workflow \
   --baseline raw \
   --prices litellm \

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+from difflib import get_close_matches
 from pathlib import Path
 import re
 import shutil
@@ -493,7 +494,7 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
                         "anthropic-relay": ("anthropic", "ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"),
                         "gemini-relay": ("gemini", "GOOGLE_API_KEY or GEMINI_API_KEY")}[meter]
             hint = (" For trusted local native candidates with an already logged-in CLI, set "
-                    "trusted_local_subscription: true instead (not available with Docker)." if not sandbox and candidate.get("harness") in HARNESSES else "")
+                    "trusted_local_subscription: true in YAML or pass --trusted-local-subscription to cap-eval auto (not available with Docker)." if not sandbox and candidate.get("harness") in HARNESSES else "")
             check.issue("credentials", f"Configure {names} and any provider base URL for {meter} on the launch host.{hint}")
             warned.add(meter)
     if sandbox and all_metered:
@@ -601,7 +602,10 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
         return check
     unknown = sorted(config.keys() - COMPACT_FIELDS)
     if unknown:
-        check.issue("config", f"Unknown compact fields: {', '.join(unknown)}")
+        suggestions = [f"{key} -> {match[0]}" for key in unknown
+                       if (match := get_close_matches(key, sorted(COMPACT_FIELDS), n=1, cutoff=0.7))]
+        hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+        check.issue("config", f"Unknown compact fields: {', '.join(unknown)}{hint}")
     for name in ("baseline", "trusted_local_subscription"):
         if name in config and type(config[name]) is not bool:
             check.issue(name, "Use true or false.")

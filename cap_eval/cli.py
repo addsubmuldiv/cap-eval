@@ -33,27 +33,30 @@ def create_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="Create or resume a run")
     run.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML (default: ./eval.yaml)")
     auto = commands.add_parser("auto", help="Evaluate Skills and Workflows without writing YAML")
-    auto.add_argument("--skill", action="append", default=[])
-    auto.add_argument("--workflow", action="append", default=[], metavar="NAME=PYTHON_PATH")
-    auto.add_argument("--with-baseline", action="store_true")
+    auto.add_argument("--skill", action="append", default=[], help="Skill directory containing SKILL.md; repeat for multiple candidates")
+    auto.add_argument("--workflow", action="append", default=[], metavar="NAME=PYTHON_PATH", help="Python Workflow candidate; repeat to compare multiple workflows")
+    auto.add_argument("--with-baseline", action="store_true", help="Add the same native model/CLI without a Skill")
     auto.add_argument("--trusted-local-subscription", action="store_true",
                       help="Let a trusted local candidate use the CLI's logged-in subscription")
-    auto.add_argument("--tasks", required=True)
-    auto.add_argument("--verifier", required=True)
+    auto.add_argument("--tasks", required=True, help="Task root with <id>/prompt.md and optional workspace/")
+    auto.add_argument("--verifier", required=True, help="Python acceptance script")
     auto.add_argument("--harness", choices=("auto", "codex", "claude-code"), default="auto")
-    auto.add_argument("--machine", action="append")
-    auto.add_argument("--image")
+    auto.add_argument("--machine", action="append", help="Execution machine: local or ssh://host; repeat if needed")
+    auto.add_argument("--image", help="Docker runtime image for strict evaluation")
+    auto.add_argument("--write-config", type=Path, help="Export equivalent editable YAML to a new file; does not overwrite")
     for command in (run, auto):
         command.add_argument("--only", action="append", default=[], metavar="CANDIDATE", help="Execute only the named candidate (repeatable)")
         command.add_argument("--jobs", type=int, help="Parallel slots; default 1 or one per eligible machine")
         command.add_argument("-o", "--output", "--run-dir", type=Path, help="Run directory")
         mode = command.add_mutually_exclusive_group()
         mode.add_argument("--prepare-only", action="store_true", help="Write the manifest and snapshots without executing trials")
+        if command is auto:
+            mode.add_argument("--dry-run", action="store_true", help="Check credentials, runtime and full plan without executing trials or writing a run")
         mode.add_argument("--retry-infra", action="store_true", help="Allow another attempt for exhausted infrastructure failures")
     init = commands.add_parser("init", help="Copy an editable V2 evaluation template")
     init.add_argument("directory", type=Path)
-    init.add_argument("--template", choices=("script", "agent", "hybrid", "manual"), default="script",
-                      help="script: deterministic tests; agent: model review; hybrid: tests then model review; manual: human judgment")
+    init.add_argument("--template", choices=("skill", "script", "agent", "hybrid", "manual"), default="script",
+                      help="skill: Skill vs native Agent; script: Workflow vs control (no model); agent: model review; hybrid: tests then model review; manual: human judgment")
     check = commands.add_parser("check", help="Check a plan and its environment before running it")
     check.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML (default: ./eval.yaml)")
     check.add_argument("--json", action="store_true")
@@ -161,6 +164,17 @@ def machine_connections(config, stack, *, include_report_agent=True):
     return connections
 
 
+def plan_scale(manifest, only=()):
+    candidates = sum(not only or c["id"] in only for c in manifest["candidates"])
+    tasks, repeats = len(manifest["tasks"]), manifest["repeats"]
+    return {"candidates": candidates, "tasks": tasks, "repeats": repeats, "trials": candidates * tasks * repeats}
+
+
+def scale_text(scale):
+    return (f"{scale['candidates']} candidates x {scale['tasks']} tasks x "
+            f"{scale['repeats']} repeats = {scale['trials']} trials")
+
+
 def check_command(args):
     try:
         path = args.config.resolve()
@@ -171,8 +185,14 @@ def check_command(args):
     except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
         result = Check()
         result.issue("config", error)
-    if args.json:
-        print(json.dumps(result.summary(), ensure_ascii=False, indent=2))
+    return display_check(result, json_output=args.json)
+
+
+def display_check(result, *, json_output=False, only=()):
+    ok = result.plan is not None and not any(row["severity"] == "error" for row in result.issues)
+    scale = plan_scale(result.plan.manifest, only) if ok else None
+    if json_output:
+        print(json.dumps({**result.summary(), "ok": ok, "scale": scale}, ensure_ascii=False, indent=2))
     else:
         print("CANDIDATE | KIND | VERSION | ENTRY | METERING")
         for row in result.candidates:
@@ -182,15 +202,48 @@ def check_command(args):
             print(f"{row['id']} | {row.get('kind', 'command')} | {row['artifact_ref']} | {entry} | {meter}")
         print("TASK | CARDS / RESOURCES | CANDIDATE TIMEOUT | VERIFIER TIMEOUT | VERIFIER")
         for row in result.tasks:
-            print(f"{row['id']} | {row.get('cards', row.get('resources'))} | {row['timeout_seconds']}s | "
-                  f"{row['verifier_timeout_seconds']}s | {row.get('verifier', '—')}")
+            resources = row.get("cards", row.get("resources"))
+            resources = "—" if resources is None or resources == [] else resources
+            print(f"{row['id']} | {resources} | {row['timeout_seconds']}s | "
+                  f"{row['verifier_timeout_seconds']}s | {row.get('verifier') or 'manual'}")
         print("MACHINE | STATUS | FREE / CAPACITY | IMAGE")
         for row in result.machines:
             counts = f"{row['free']}/{row['capacity']}" if "capacity" in row else "—"
             print(f"{row['host']} | {row['status']} | {counts} | {row.get('image', '—')}")
         for issue in result.issues:
             print(f"{issue['severity'].upper()} {issue['field']}  {issue['message']}")
-    return 1 if result.plan is None or any(row["severity"] == "error" for row in result.issues) else 0
+        print("Check passed: " + scale_text(scale) if ok else "Check failed: fix the errors above before running.")
+    return 0 if ok else 1
+
+
+def export_auto_config(args, config):
+    destination = args.write_config.resolve()
+    # Absolute references retain their meaning when the YAML is saved outside cwd.
+    exported = {**config, "skills": [str(Path(p).resolve()) for p in config["skills"]],
+                "workflows": [{**row, "path": str(Path(row["path"]).resolve())} for row in config["workflows"]],
+                "tasks": str(Path(config["tasks"]).resolve()), "verifier": str(Path(config["verifier"]).resolve())}
+    import yaml
+    try:
+        with destination.open("x", encoding="utf-8") as stream:
+            yaml.safe_dump(exported, stream, sort_keys=False, allow_unicode=True)
+    except FileExistsError as error:
+        raise EvalError(f"Config already exists: {destination}; choose a new --write-config path.") from error
+    print(f"Saved config: {destination}", file=sys.stderr)
+
+
+def auto_dry_run(args):
+    if args.jobs is not None and args.jobs < 1:
+        raise EvalError("--jobs must be at least 1")
+    config = auto_config(args)
+    if args.write_config:
+        export_auto_config(args, config)
+    path = (Path.cwd() / "auto.yaml").resolve()
+    with ExitStack() as stack:
+        result = preflight(config, path.parent, only=set(args.only), credentials=True, probe_standard=True,
+                           config_path=path, connections=machine_connections(config, stack))
+    if result.plan and (unknown := set(args.only) - {c["id"] for c in result.plan.manifest["candidates"]}):
+        result.issue("only", f"Unknown --only candidate: {', '.join(sorted(unknown))}")
+    return display_check(result, only=args.only)
 
 
 def run_from_config(args: argparse.Namespace) -> Path:
@@ -198,6 +251,8 @@ def run_from_config(args: argparse.Namespace) -> Path:
         raise EvalError("--jobs must be at least 1")
     path = (Path.cwd() / "auto.yaml" if args.command == "auto" else args.config).resolve()
     config = auto_config(args) if args.command == "auto" else load_mapping(path)
+    if args.command == "auto" and args.write_config:
+        export_auto_config(args, config)
     run_dir = (args.output or new_run_path(path)).resolve()
     existing = load_manifest(run_dir) if (run_dir / "manifest.json").is_file() else None
     with ExitStack() as stack:
@@ -215,6 +270,7 @@ def run_from_config(args: argparse.Namespace) -> Path:
         resources = (ResourcePool(check.hosts, check.recovery_hosts)
                      if plan.manifest.get("quickstart", {}).get("scheduler") else None)
         jobs = args.jobs or (len(check.hosts) if resources is not None else 1)
+        print("Plan: " + scale_text(plan_scale(plan.manifest, args.only)) + f"; output: {run_dir}", file=sys.stderr)
         return execute_plan(args, plan, run_dir, jobs, resources)
 
 
@@ -260,6 +316,11 @@ def execute_plan(args, plan, run_dir, jobs, resource_pool):
                 f"{r['id']}: {r['passed_runs']}/{r['planned_runs']} passed, {r['failed_runs']} failed, "
                 f"{r['pending_runs']} pending, {r['infra_error_runs']} infra errors, {r['missing_runs']} missing"
                 for r in rows), file=sys.stderr)
+            from .reporting.decision import decision_text
+            if decision := report.get("single_run_decision"):
+                if len(rows) > 1:
+                    print(decision_text(decision) + f" ({decision['grade']})", file=sys.stderr)
+            print(f"Latest overview: {run_dir / 'report-latest.md'}", file=sys.stderr)
             if any(r["pending_runs"] for r in rows):
                 print("Pending: see the judge command examples in the report.", file=sys.stderr)
         return report_path
@@ -366,6 +427,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "check":
             return check_command(args)
+        if args.command == "auto" and args.dry_run:
+            return auto_dry_run(args)
         report_path = run_from_config(args) if args.command in ("run", "auto") else update_run(args)
     except (EvalError, OSError, ValueError) as exc:
         print(f"cap-eval: {exc}", file=sys.stderr)

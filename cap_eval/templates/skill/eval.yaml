@@ -1,0 +1,17 @@
+# One evaluation: a Skill against the same native Agent without the Skill.
+# Replace the example Skill directory, task prompts, and verifier with your own.
+skills:
+  - ./skills/word-count
+baseline: true
+harness: auto # codex or claude-code, auto detects installed CLI
+model: auto
+# Trusted local only: reuse a logged-in CLI if no host API key is available.
+# Remove this option when using Docker or when requiring provider API metering.
+trusted_local_subscription: true
+# Optional third candidate; replace with your own workflow script.
+# workflows:
+#   - name: workflow
+#     path: ./workflow.py
+tasks: ./tasks
+verifier: ./verify.py
+repeats: 1

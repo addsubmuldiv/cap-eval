@@ -21,4 +21,4 @@ include = ["cap_eval*"]
 [tool.setuptools.package-data]
 "cap_eval.accounting" = ["official-prices.json", "litellm-snapshot.json"]
 
-"cap_eval" = ["templates/*/Dockerfile", "templates/*/*.yaml", "templates/*/*.py", "templates/*/*.md", "templates/*/tasks/*/*.md", "templates/*/tasks/*/workspace/*"]
+"cap_eval" = ["templates/*/Dockerfile", "templates/*/*.yaml", "templates/*/*.py", "templates/*/*.md", "templates/*/tasks/*/*.md", "templates/*/tasks/*/workspace/*", "templates/*/skills/*/*.md"]

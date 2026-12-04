@@ -14,7 +14,7 @@ import re
 
 from .conditions import assess, task_conditions, usage_models
 from ..accounting.pricing import cost_change, summarize_pricing
-from ..storage import json_digest, read_json, write_json, write_text
+from ..storage import EvalError, json_digest, read_json, write_json, write_text
 from .task_stats import (delivery, exploratory_merge_evidence, merge_evidence, metric_changes, pareto_outcome,
                          task_difference, task_sample)
 from ..accounting.usage import CACHE_FIELDS, INPUT_COMPONENTS, TOKEN_FIELDS, decimal_text
@@ -500,6 +500,9 @@ def build_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, e
         for c in manifest["candidates"]
     ) or any(t.get("reviewer") for t in manifest["tasks"])
     report["local_reviewer"] = any(t.get("reviewer", {}).get("runtime") == "local" for t in manifest["tasks"])
+    from .decision import single_run_decision
+    report["single_run_decision"] = single_run_decision(
+        candidates, comparisons, model_expected=any(c.get("harness") or c.get("usage") for c in manifest["candidates"]))
     if prices is not None:
         report["pricing_snapshot"] = {"sha256": json_digest(prices), "catalog": prices}
     return report
@@ -731,6 +734,55 @@ def assessment_markdown(pair):
     return lines
 
 
+def decision_markdown(decision):
+    rows = decision["rows"]
+    if len(rows) < 2:
+        return []
+    grade = {"controlled": "受控证据", "exploratory": "探索性观测（非正式受控结论）",
+             "incompatible": "条件不兼容", "not_compared": "未比较"}[decision["grade"]]
+    lines = ["", "## 本次评测结论", "", f"证据等级：**{grade}**。以同一批计划试验的实测结果为基础，候选资源消耗包含失败及重试，不计入独立验收成本。", ""]
+    show_tokens = decision["model_expected"]
+    lines += ["| 候选 | 通过 / 计划（有效验收） | 候选总耗时（秒） |" + (" 总 token | token / 通过 |" if show_tokens else ""),
+              "| --- | ---: | ---: |" + (" ---: | ---: |" if show_tokens else "")]
+    for r in rows:
+        seconds = seconds_text(r["seconds"]) if r["seconds"] is not None else (
+            seconds_text(r["observed_seconds"]) + "（部分）" if r["observed_seconds"] is not None else "—")
+        line = f"| {r['id']} | {r['passed']}/{r['planned']}（{r['valid']}） | {seconds} |"
+        if show_tokens:
+            tokens = number(r["tokens"]) if r["tokens"] is not None else (
+                number(r["observed_tokens"]) + "（部分）" if r["observed_tokens"] is not None else "—")
+            line += f" {tokens} | {number(r['tokens_per_pass'])} |"
+        lines.append(line)
+    lines += [""]
+    for key, label in (("completion_leaders", "任务完成能力领先"), ("token_leaders", "总 token 最低（原始消耗）"),
+                       ("time_leaders", "候选总耗时最低")):
+        if key == "token_leaders" and not show_tokens:
+            continue
+        names = decision[key]
+        lines.append(f"- **{label}：** " + ("、".join(names) + ("（并列）" if len(names) > 1 else "") if names else "证据不足，不排名"))
+    status = decision["status"]
+    if status == "only_success":
+        conclusion = "、".join(decision["overall_winners"]) + " 是唯一完成任务的候选，任务能力胜出；失败方案的低消耗不代表有效交付效率。"
+    elif status == "no_success":
+        conclusion = "没有候选通过任何试验，不能判定有效能力胜者。"
+    elif status == "winner":
+        conclusion = "、".join(decision["overall_winners"]) + " 在有有效交付的方案中各可比较维度不劣于其余方案；未完成任何任务的候选不参与综合胜者判定。"
+    elif status == "tie":
+        conclusion = "观测指标持平。"
+    elif status == "tradeoff":
+        conclusion = "各有取舍，没有一个有有效交付的方案在所有维度均占优。按完成能力或成本优先级选择。"
+    else:
+        conclusion = "试验或资源记录不完整，或存在硬条件冲突；不强行给出综合胜者。"
+    lines += ["", "**综合结论：** " + conclusion]
+    if "unconfirmed_models" in decision["limitations"]:
+        lines.append("模型名部分未获服务端确认；Token 排名仅是客户端实测计数，不代表严格效率结论。")
+    if "different_models" in decision["limitations"]:
+        lines.append("实际模型组合不同，Token 不做直接排名。")
+    if not show_tokens:
+        lines.append("未配置且未观测到候选模型用量，综合结论仅使用完成数和耗时；缺失用量不视为零。")
+    return lines
+
+
 def markdown(report: dict, run_dir: Path | None = None) -> str:
     candidates = report["candidates"]
     observed = report["costs"]["observed_total"]
@@ -774,6 +826,8 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
               for r in candidates),
             "", "未配置模型计量且未观测到模型用量。模型费用未知或不适用；未将缺失用量视为零。",
         ]
+    if report.get("single_run_decision"):
+        lines += decision_markdown(report["single_run_decision"])
     if report.get("local_reviewer"):
         lines += ["", "**本机开发模式（可信输入）**：验收 Agent 使用独立副本与本机进程，不提供容器级隔离；仅供开发调试，不能视为严格受控评测。"]
 
@@ -791,7 +845,7 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
 
     if report["comparisons"]:
         lines += ["", "## 逐题配对", "",
-                  "每题分别计算两组通过率。耗时取各组正常交付且通过验收的中位数，再对可比题目求和。", "",
+                  "下表为严格配对证据，与上方单次观测结论分开；本机隔离不足时正式差值可能暂不可用。每题分别计算两组通过率。耗时取各组正常交付且通过验收的中位数，再对可比题目求和。", "",
                   "| 基线 | 对照 | 双方有效轮次 | 通过率上升题数 | 通过率下降题数 | 平均逐题通过率差值 | 双方用量完整轮次 | token 节省 | 可比较耗时的题数 | 执行耗时节省 | API 等价费用差值 |",
                   "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
         reasons = {"missing_pairs": "有缺失配对", "incomplete_usage": "有用量缺口", "different_models": "模型组合不同",
@@ -912,10 +966,21 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
     write_json(json_path, report)
     if offline:
         return json_path
+    # Keep numbered archives intact, and publish a stable current view.
+    latest = destination / "report-latest.md"
     if author is None and (run_dir / CONFIG).is_file():
         author = read_json(run_dir / CONFIG)
     if author is not None:
-        return write_agent_report(report, destination, report_agent_profile(author))
+        conclusion = "\n".join(decision_markdown(report["single_run_decision"]))
+        try:
+            authored = write_agent_report(report, destination, report_agent_profile(author))
+        except (EvalError, OSError, ValueError):
+            write_text(latest, "# CapEval report\n\nAgent report generation failed. Raw results: report.json.\n" + conclusion + "\n")
+            raise
+        write_text(latest, authored.read_text(encoding="utf-8").rstrip() + "\n" + conclusion + "\n")
+        return authored
     markdown_path, _ = next_report_paths(destination)
-    write_text(markdown_path, markdown(report, run_dir))
+    rendered = markdown(report, run_dir)
+    write_text(markdown_path, rendered)
+    write_text(latest, rendered)
     return markdown_path
