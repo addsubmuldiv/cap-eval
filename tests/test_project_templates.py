@@ -139,7 +139,7 @@ def test_script_single_run_conclusion_and_latest_report(tmp_path, monkeypatch, c
     report = json.loads(Path("out/report.json").read_text(encoding="utf-8"))
     assert report["single_run_decision"]["completion_leaders"] == ["workflow"]
     assert report["single_run_decision"]["grade"] == "exploratory"
-    assert "本次评测结论" in Path("out/report-latest.md").read_text(encoding="utf-8")
+    assert "本次评测总结" in Path("out/report-latest.md").read_text(encoding="utf-8")
     first = Path("out/report.md").read_bytes()
     assert main(["report", "out"]) == 0
     assert Path("out/report.md").read_bytes() == first
@@ -199,3 +199,82 @@ def test_manual_judgment_updates_latest_view(tmp_path, monkeypatch):
     assert main(["judge", "out", "--task", "count-words", "--candidate", "workflow", "--repeat", "1", "--verdict", "pass", "--evidence", "review.md"]) == 0
     assert "cap-eval judge" not in Path("out/report-latest.md").read_text(encoding="utf-8")
     assert Path("out/report.md").read_text(encoding="utf-8") == archive
+
+
+def test_crashing_verifier_reports_error_without_repeating_candidate(tmp_path, monkeypatch, capsys):
+    import json
+    target = tmp_path / "broken"
+    assert main(["init", str(target), "--template", "script"]) == 0
+    monkeypatch.chdir(target)
+    Path("verify.py").write_text("raise RuntimeError('broken grader fixture')\n", encoding="utf-8")
+    capsys.readouterr()
+    assert main(["run", "-o", "out"]) == 2
+    captured = capsys.readouterr()
+    assert "Verifier exited with code 1" in captured.err
+    assert "broken grader fixture" in captured.err
+    assert "verifier.stderr.log" in captured.err
+    assert Path(captured.out.strip()).name == "report-latest.md"
+    records = list(Path("out").glob("trials/*/*/*/*/record.json"))
+    assert len(records) == 2
+    assert all(p.parent.name == "attempt-0001" for p in records)
+    assert all(json.loads(p.read_text(encoding="utf-8"))["verdict"] == "verification_error" for p in records)
+    report = json.loads(Path("out/report.json").read_text(encoding="utf-8"))
+    assert all(c["verification_error_runs"] == 1 and c["failed_runs"] == c["infra_error_runs"] == 0 for c in report["candidates"])
+    markdown = Path("out/report-latest.md").read_text(encoding="utf-8")
+    assert "## 验收错误" in markdown and "Verifier exited with code 1" in markdown
+    assert main(["run", "-o", "out", "--retry-infra"]) == 2
+    assert len(list(Path("out").glob("trials/*/*/*/*/record.json"))) == 2
+
+
+def test_all_valid_failures_still_exit_zero(tmp_path, monkeypatch, capsys):
+    target = tmp_path / "eval"
+    assert main(["init", str(target), "--template", "script"]) == 0
+    monkeypatch.chdir(target)
+    Path("verify.py").write_text("import os\nfrom pathlib import Path\nPath(os.environ['CAP_EVAL_VERDICT_FILE']).write_text('{\"verdict\": \"fail\"}')\n", encoding="utf-8")
+    assert main(["run", "-o", "out"]) == 0
+    import json
+    report = json.loads(Path("out/report.json").read_text(encoding="utf-8"))
+    assert all(c["failed_runs"] == c["valid_runs"] == 1 for c in report["candidates"])
+
+
+def test_check_without_config_or_with_typo_has_no_empty_tables(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main(["check"]) == 1
+    output = capsys.readouterr().out
+    assert "cap-eval init" in output and "not found" in output
+    assert "CANDIDATE |" not in output and "TASK |" not in output
+    Path("eval.yaml").write_text("workflows: []\ntaks: ./tasks\nverifier: ./verify.py\n", encoding="utf-8")
+    assert main(["check"]) == 1
+    output = capsys.readouterr().out
+    assert "Did you mean:" in output and "tasks" in output
+    assert "tasks must be" not in output and "CANDIDATE |" not in output
+
+
+def test_local_auto_credentials_hint_and_resolved_model_billing(tmp_path, monkeypatch, capsys):
+    from cap_eval.planning import quickstart
+    target = tmp_path / "eval"
+    assert main(["init", str(target), "--template", "skill"]) == 0
+    monkeypatch.chdir(target)
+    monkeypatch.setattr(quickstart, "harness_executable", lambda kind, *args: kind == "codex")
+    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: False)
+    monkeypatch.setattr(quickstart, "subscription_file", lambda *args: None)
+    capsys.readouterr()
+    assert main(["check"]) == 1
+    output = capsys.readouterr().out
+    assert "codex login" in output and "OPENAI_API_KEY" in output
+    assert "set trusted_local_subscription: true" not in output
+    monkeypatch.setattr(quickstart, "subscription_file", lambda *args: tmp_path / "simulated-auth")
+    assert main(["check"]) == 0
+    output = capsys.readouterr().out
+    assert "MODEL (REQUESTED) | BILLING" in output and "auto | subscription" in output
+
+
+def test_report_default_local_observation_is_brief_and_fingerprint_last(tmp_path, monkeypatch):
+    target = tmp_path / "eval"
+    assert main(["init", str(target), "--template", "script"]) == 0
+    monkeypatch.chdir(target)
+    assert main(["run", "-o", "out"]) == 0
+    markdown = Path("out/report-latest.md").read_text(encoding="utf-8")
+    assert "本次评测总结" in markdown and "本机运行缺少独立隔离证据" in markdown
+    assert "暂不足以判断能否合入" not in markdown and "胜出" not in markdown
+    assert markdown.index("本次评测总结") < markdown.index("候选结果") < markdown.index("运行清单指纹")

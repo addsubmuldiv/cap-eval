@@ -14,7 +14,7 @@ PHASES = {
 def failure(record):
     judgment = record.get("judgment")
     result = judgment or record
-    if result["verdict"] not in ("fail", "infra_error"):
+    if result["verdict"] not in ("fail", "infra_error", "verification_error"):
         return None
 
     verification, candidate, verifier = (record.get(key) for key in ("verification", "execution", "verifier_execution"))
@@ -59,6 +59,8 @@ def failure(record):
         prefix = "验收超时" if verifier.get("status") == "timeout" else "独立验收未完成"
     elif result["verdict"] == "infra_error" and source is None:
         prefix = "基础设施故障"
+    if result["verdict"] == "verification_error":
+        prefix, phase = "验收执行错误（未判定任务通过或失败）", "verification"
     if phase == "delivery" and candidate.get("status") == "timeout":
         prefix += "：候选超时"
     detail = detail.strip() if isinstance(detail, str) else None

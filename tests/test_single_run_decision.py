@@ -13,39 +13,50 @@ def decision(*arms, grade="exploratory", model_expected=True):
     return single_run_decision(list(arms), [{"evidence_grade": grade}], model_expected=model_expected)
 
 
-def test_observed_dominance_without_claiming_formal_control():
+def test_independent_metrics_no_overall_judgment():
     d = decision(arm("raw", 6, 200, 60), arm("skill", 9, 100, 40))
     assert d["grade"] == "exploratory"
     assert d["completion_leaders"] == d["token_leaders"] == d["time_leaders"] == ["skill"]
-    assert d["overall_winners"] == ["skill"] and d["status"] == "winner"
+    assert d["status"] == "observed" and "overall_winners" not in d
 
 
-def test_tradeoff_and_partial_or_incompatible_evidence():
+def test_rank_by_each_metric_without_weighting():
+    d = decision(arm("skill-a", 5, 120, 40), arm("skill-b", 4, 110, 30), arm("skill-c", 2, 130, 50))
+    assert d["ranks"]["passed_tasks"] == {"skill-a": 1, "skill-b": 2, "skill-c": 3}
+    assert d["ranks"]["seconds"] == {"skill-a": 2, "skill-b": 1, "skill-c": 3}
+    assert d["ranks"]["tokens"] == {"skill-a": 2, "skill-b": 1, "skill-c": 3}
+    assert "overall_winners" not in d
+    from cap_eval.reporting.report import decision_markdown
+    from cap_eval.reporting.decision import decision_text
+    rendered = "\n".join(decision_markdown(d))
+    assert "skill-a" in rendered and "第 2 名" in rendered
+    assert "胜出" not in rendered and "综合胜者" not in rendered
+    assert "winner" not in decision_text(d).lower()
+
+
+def test_partial_or_incompatible_evidence():
     a, b = arm("skill", 8, 120, 40), arm("workflow", 9, 150, 45)
-    d = decision(a, b)
-    assert d["completion_leaders"] == ["workflow"] and d["token_leaders"] == ["skill"]
-    assert d["status"] == "tradeoff"
     d = decision(a, arm("workflow", 9, None, 45))
     assert d["completion_leaders"] == ["workflow"] and not d["token_leaders"]
-    assert d["status"] == "insufficient"
+    assert d["ranks"]["seconds"] == {"skill": 1, "workflow": 2}
     assert decision(a, arm("workflow", 9, 150, 45, valid=9))["completion_leaders"] == []
     assert decision(a, b, grade="incompatible")["completion_leaders"] == []
 
 
 def test_ties_and_model_free_comparison():
     a, b = arm("a", 9, None, 40, models=()), arm("b", 9, None, 40, models=())
-    assert decision(a, b, model_expected=False)["status"] == "tie"
     c = arm("c", 6, None, 60, models=())
     d = decision(a, b, c, model_expected=False)
-    assert d["status"] == "winner" and set(d["overall_winners"]) == {"a", "b"}
+    assert d["ranks"]["passed_tasks"] == {"a": 1, "b": 1, "c": 3}
+    assert d["ranks"]["seconds"] == {"a": 1, "b": 1, "c": 3}
     assert not d["model_expected"] and not d["token_leaders"]
     d = decision(arm("a", 9, 1, 1), arm("b", 7, 2, 2, models=("other",)))
-    assert d["status"] == "insufficient" and not d["token_leaders"]
+    assert not d["token_leaders"] and "different_models" in d["limitations"]
 
 
-def test_failed_control_is_not_an_efficient_success():
+def test_failed_control_reports_raw_consumption_only():
     d = decision(arm("good", 10, 100, 100), arm("bad", 0, 1, 1))
-    assert d["status"] == "only_success" and d["overall_winners"] == ["good"]
-    assert d["token_leaders"] == ["bad"]  # still reports observed consumption
-    d = decision(arm("a", 0, 1, 1), arm("b", 0, 2, 2))
-    assert d["status"] == "no_success" and not d["overall_winners"]
+    assert d["completion_leaders"] == ["good"]
+    assert d["token_leaders"] == ["bad"] and d["time_leaders"] == ["bad"]
+    assert "overall_winners" not in d
+    assert d["rows"][1]["tokens_per_pass"] is None

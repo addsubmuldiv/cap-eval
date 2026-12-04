@@ -5,6 +5,8 @@ from contextlib import ExitStack
 import json
 import subprocess
 import sys
+import tempfile
+import yaml
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -21,6 +23,7 @@ from .accounting.litellm import import_catalog
 from .accounting.usage import NATIVE_FORMATS, usage_settings, validate_usage
 from .planning.quickstart import Check, is_compact, preflight
 from .planning.templates import init_project
+from .planning.profiles import config_path as software_path, init_software, load_software, merge_config, selected_profile, use_profile
 from .execution.progress import TerminalProgress
 from .sandbox.remote_docker import parse_remote_host
 from .sandbox.resource_pool import ResourcePool
@@ -33,18 +36,19 @@ def create_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="Create or resume a run")
     run.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML (default: ./eval.yaml)")
     auto = commands.add_parser("auto", help="Evaluate Skills and Workflows without writing YAML")
-    auto.add_argument("--skill", action="append", default=[], help="Skill directory containing SKILL.md; repeat for multiple candidates")
+    auto.add_argument("--skill", action="append", default=[], help="Skill directory or SKILL.md path; repeat for multiple candidates")
     auto.add_argument("--workflow", action="append", default=[], metavar="NAME=PYTHON_PATH", help="Python Workflow candidate; repeat to compare multiple workflows")
     auto.add_argument("--with-baseline", action="store_true", help="Add the same native model/CLI without a Skill")
     auto.add_argument("--trusted-local-subscription", action="store_true",
                       help="Let a trusted local candidate use the CLI's logged-in subscription")
     auto.add_argument("--tasks", required=True, help="Task root with <id>/prompt.md and optional workspace/")
     auto.add_argument("--verifier", required=True, help="Python acceptance script")
-    auto.add_argument("--harness", choices=("auto", "codex", "claude-code"), default="auto")
+    auto.add_argument("--harness", choices=("auto", "codex", "claude-code"), help="Override the software profile harness")
     auto.add_argument("--machine", action="append", help="Execution machine: local or ssh://host; repeat if needed")
     auto.add_argument("--image", help="Docker runtime image for strict evaluation")
     auto.add_argument("--write-config", type=Path, help="Export equivalent editable YAML to a new file; does not overwrite")
     for command in (run, auto):
+        command.add_argument("--profile", help="Software runtime profile (none disables inherited defaults)")
         command.add_argument("--only", action="append", default=[], metavar="CANDIDATE", help="Execute only the named candidate (repeatable)")
         command.add_argument("--jobs", type=int, help="Parallel slots; default 1 or one per eligible machine")
         command.add_argument("-o", "--output", "--run-dir", type=Path, help="Run directory")
@@ -60,6 +64,17 @@ def create_parser() -> argparse.ArgumentParser:
     check = commands.add_parser("check", help="Check a plan and its environment before running it")
     check.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML (default: ./eval.yaml)")
     check.add_argument("--json", action="store_true")
+    check.add_argument("--profile", help="Software runtime profile (none disables inherited defaults)")
+    config = commands.add_parser("config", help="Manage reusable software infrastructure profiles")
+    config_commands = config.add_subparsers(dest="config_command", required=True)
+    config_commands.add_parser("init", help="Create the editable software config; never overwrites")
+    show = config_commands.add_parser("show", help="Show the config path and profile defaults")
+    show.add_argument("--profile", help="Show only the selected profile")
+    use = config_commands.add_parser("use", help="Select the default profile")
+    use.add_argument("name")
+    verify = config_commands.add_parser("check", help="Preflight a profile without running a model")
+    verify.add_argument("--profile", help="Check a named profile instead of the default")
+    verify.add_argument("--json", action="store_true")
 
     report = commands.add_parser("report", help="Refresh the report for an archived run")
     report.add_argument("run_dir", type=Path)
@@ -136,7 +151,11 @@ def auto_config(args):
             raise EvalError("Use --workflow NAME=PYTHON_PATH")
         workflows.append({"name": name, "path": path})
     config = {"skills": args.skill, "workflows": workflows, "tasks": args.tasks, "verifier": args.verifier,
-              "baseline": args.with_baseline, "harness": args.harness}
+              "baseline": args.with_baseline}
+    if args.harness:
+        config["harness"] = args.harness
+    if args.profile:
+        config["profile"] = args.profile
     if args.machine:
         config["machines"] = args.machine
     if args.image:
@@ -175,13 +194,19 @@ def scale_text(scale):
             f"{scale['repeats']} repeats = {scale['trials']} trials")
 
 
+def load_evaluation_config(path):
+    if not path.is_file():
+        raise EvalError(f"Evaluation config not found: {path}. Run cap-eval init my-eval, cd my-eval, then cap-eval check; or provide the correct YAML path.")
+    return load_mapping(path)
+
+
 def check_command(args):
     try:
         path = args.config.resolve()
-        config = load_mapping(path)
+        config, name = merge_config(load_evaluation_config(path), args.profile)
         with ExitStack() as stack:
             result = preflight(config, path.parent, probe_standard=True, config_path=path,
-                               connections=machine_connections(config, stack))
+                               connections=machine_connections(config, stack), profile_name=name)
     except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
         result = Check()
         result.issue("config", error)
@@ -192,21 +217,32 @@ def display_check(result, *, json_output=False, only=()):
     ok = result.plan is not None and not any(row["severity"] == "error" for row in result.issues)
     scale = plan_scale(result.plan.manifest, only) if ok else None
     if json_output:
-        print(json.dumps({**result.summary(), "ok": ok, "scale": scale}, ensure_ascii=False, indent=2))
+        print(json.dumps({**result.summary(), "ok": ok, "scale": scale, "profile": result.profile_name}, ensure_ascii=False, indent=2))
     else:
-        print("CANDIDATE | KIND | VERSION | ENTRY | METERING")
+        if result.profile_name:
+            print(f"Profile: {result.profile_name}")
+        if result.candidates:
+            print("CANDIDATE | KIND | MODEL (REQUESTED) | BILLING | VERSION | ENTRY | METERING")
         for row in result.candidates:
             usage = row.get("usage", {})
             meter = usage.get("metering") or usage.get("format") or "none"
             entry = " ".join(row.get("entry") or [])
-            print(f"{row['id']} | {row.get('kind', 'command')} | {row['artifact_ref']} | {entry} | {meter}")
-        print("TASK | CARDS / RESOURCES | CANDIDATE TIMEOUT | VERIFIER TIMEOUT | VERIFIER")
+            modeled = bool(row.get("harness") or usage)
+            model = (row.get("model") or result.requested_model or "auto") if modeled else "-"
+            billing = row.get("credential_mode") or usage.get("billing") or ("api" if usage.get("metering") else "unknown" if modeled else "-")
+            print(f"{row['id']} | {row.get('kind', 'command')} | {model} | {billing} | {row['artifact_ref']} | {entry} | {meter}")
+        if result.reviewer:
+            review = result.reviewer
+            print(f"Reviewer: {review['agent']} | model: {review['model']} | billing: {review['credential_mode']}")
+        if result.tasks:
+            print("TASK | CARDS / RESOURCES | CANDIDATE TIMEOUT | VERIFIER TIMEOUT | VERIFIER")
         for row in result.tasks:
             resources = row.get("cards", row.get("resources"))
             resources = "—" if resources is None or resources == [] else resources
             print(f"{row['id']} | {resources} | {row['timeout_seconds']}s | "
                   f"{row['verifier_timeout_seconds']}s | {row.get('verifier') or 'manual'}")
-        print("MACHINE | STATUS | FREE / CAPACITY | IMAGE")
+        if result.machines:
+            print("MACHINE | STATUS | FREE / CAPACITY | IMAGE")
         for row in result.machines:
             counts = f"{row['free']}/{row['capacity']}" if "capacity" in row else "—"
             print(f"{row['host']} | {row['status']} | {counts} | {row.get('image', '—')}")
@@ -219,9 +255,9 @@ def display_check(result, *, json_output=False, only=()):
 def export_auto_config(args, config):
     destination = args.write_config.resolve()
     # Absolute references retain their meaning when the YAML is saved outside cwd.
-    exported = {**config, "skills": [str(Path(p).resolve()) for p in config["skills"]],
-                "workflows": [{**row, "path": str(Path(row["path"]).resolve())} for row in config["workflows"]],
-                "tasks": str(Path(config["tasks"]).resolve()), "verifier": str(Path(config["verifier"]).resolve())}
+    exported = {**config, "skills": [str(Path(p).expanduser().resolve()) for p in config["skills"]],
+                "workflows": [{**row, "path": str(Path(row["path"]).expanduser().resolve())} for row in config["workflows"]],
+                "tasks": str(Path(config["tasks"]).expanduser().resolve()), "verifier": str(Path(config["verifier"]).expanduser().resolve())}
     import yaml
     try:
         with destination.open("x", encoding="utf-8") as stream:
@@ -237,28 +273,32 @@ def auto_dry_run(args):
     config = auto_config(args)
     if args.write_config:
         export_auto_config(args, config)
+    config, name = merge_config(config, args.profile)
     path = (Path.cwd() / "auto.yaml").resolve()
     with ExitStack() as stack:
         result = preflight(config, path.parent, only=set(args.only), credentials=True, probe_standard=True,
-                           config_path=path, connections=machine_connections(config, stack))
+                           config_path=path, connections=machine_connections(config, stack), profile_name=name)
     if result.plan and (unknown := set(args.only) - {c["id"] for c in result.plan.manifest["candidates"]}):
         result.issue("only", f"Unknown --only candidate: {', '.join(sorted(unknown))}")
     return display_check(result, only=args.only)
 
 
-def run_from_config(args: argparse.Namespace) -> Path:
+def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
     if args.jobs is not None and args.jobs < 1:
         raise EvalError("--jobs must be at least 1")
     path = (Path.cwd() / "auto.yaml" if args.command == "auto" else args.config).resolve()
-    config = auto_config(args) if args.command == "auto" else load_mapping(path)
+    config = auto_config(args) if args.command == "auto" else load_evaluation_config(path)
     if args.command == "auto" and args.write_config:
         export_auto_config(args, config)
+    config, name = merge_config(config, args.profile)
+    if name:
+        print(f"Profile: {name}", file=sys.stderr)
     run_dir = (args.output or new_run_path(path)).resolve()
     existing = load_manifest(run_dir) if (run_dir / "manifest.json").is_file() else None
     with ExitStack() as stack:
         connections = machine_connections(config, stack, include_report_agent=not args.prepare_only)
         check = preflight(config, path.parent, existing=existing, only=set(args.only), probe_report=True,
-                          credentials=not args.prepare_only, config_path=path, connections=connections)
+                          credentials=not args.prepare_only, config_path=path, connections=connections, profile_name=name)
         if (existing and not args.prepare_only and (run_dir / "resource-leases.json").is_file()
                 and (check.plan is None or any(issue["severity"] == "error" for issue in check.issues))):
             with run_lock(run_dir):
@@ -272,6 +312,40 @@ def run_from_config(args: argparse.Namespace) -> Path:
         jobs = args.jobs or (len(check.hosts) if resources is not None else 1)
         print("Plan: " + scale_text(plan_scale(plan.manifest, args.only)) + f"; output: {run_dir}", file=sys.stderr)
         return execute_plan(args, plan, run_dir, jobs, resources)
+
+
+def show_verification_errors(report, run_dir, only=()):
+    """Print a bounded stderr excerpt, retaining the complete archived log."""
+    selected = [(row, name, result) for row in report["matrix"]
+                for name, result in row["results"].items() if not only or name in only]
+    errors = [(row, name, result) for row, name, result in selected if result["verdict"] == "verification_error"]
+    for row, name, result in errors[:5]:
+        print(f"Verification error: {row['task_id']}/{name} #{row['repeat']}: {result.get('reason', 'No verdict')}", file=sys.stderr)
+        if not result.get("record"):
+            continue
+        record_path = run_dir / result["record"]
+        attempt = record_path.parent
+        execution = read_json(record_path).get("verifier_execution") or {}
+        if execution.get("returncode") is not None and "exited with code" not in str(result.get("reason")):
+            print(f"  Verifier exit code: {execution['returncode']}", file=sys.stderr)
+        logs = [attempt / "verifier.stderr.log", attempt / "review" / "reviewer.stderr.log"]
+        logs.extend(sorted((attempt / "review" / "tools").glob("*/verifier.stderr.log")))
+        for log in (log for log in logs if log.is_file()):
+            print(f"  stderr: {log}", file=sys.stderr)
+            try:
+                with log.open("rb") as stream:
+                    stream.seek(max(0, log.stat().st_size - 4096))
+                    tail = stream.read(4096).decode("utf-8", errors="replace")
+                for line in tail.splitlines()[-8:]:
+                    print("    " + "".join(c if c.isprintable() or c == "\t" else "?" for c in line)[:600], file=sys.stderr)
+            except OSError:
+                pass
+    if len(errors) > 5:
+        print(f"{len(errors) - 5} additional verification errors; see report.json.", file=sys.stderr)
+    if errors:
+        print("Fix the verifier and start a new run. Failed verification is not a candidate failure and does not trigger candidate retries.", file=sys.stderr)
+    # Pending human judgment is intentional. All missing/error trials are not a successful evaluation.
+    return 2 if selected and all(result["verdict"] in ("verification_error", "infra_error", "missing") for _, _, result in selected) else 0
 
 
 def execute_plan(args, plan, run_dir, jobs, resource_pool):
@@ -314,7 +388,7 @@ def execute_plan(args, plan, run_dir, jobs, resource_pool):
         if not args.prepare_only:
             print("Results: " + "; ".join(
                 f"{r['id']}: {r['passed_runs']}/{r['planned_runs']} passed, {r['failed_runs']} failed, "
-                f"{r['pending_runs']} pending, {r['infra_error_runs']} infra errors, {r['missing_runs']} missing"
+                f"{r['pending_runs']} pending, {r.get('verification_error_runs', 0)} verification errors, {r['infra_error_runs']} infra errors, {r['missing_runs']} missing"
                 for r in rows), file=sys.stderr)
             from .reporting.decision import decision_text
             if decision := report.get("single_run_decision"):
@@ -323,7 +397,10 @@ def execute_plan(args, plan, run_dir, jobs, resource_pool):
             print(f"Latest overview: {run_dir / 'report-latest.md'}", file=sys.stderr)
             if any(r["pending_runs"] for r in rows):
                 print("Pending: see the judge command examples in the report.", file=sys.stderr)
-        return report_path
+        code = 0 if args.prepare_only else show_verification_errors(report, run_dir, set(args.only))
+        if code:
+            print("Evaluation produced no valid verdicts; see report-latest.md for details.", file=sys.stderr)
+        return report_path, code
 
 
 def update_run(args: argparse.Namespace) -> Path:
@@ -390,9 +467,41 @@ def read_usage_command(args: argparse.Namespace) -> None:
         print(json.dumps(usage, ensure_ascii=False, indent=2, allow_nan=False))
 
 
+def software_config_command(args):
+    path = software_path()
+    if args.config_command == "init":
+        print(f"Created {init_software(path)}; edit profiles, then run cap-eval config check.")
+        return 0
+    if args.config_command == "use":
+        print(f"Default profile: {use_profile(args.name, path)} ({path})")
+        return 0
+    data, exists = load_software(path)
+    if args.config_command == "show":
+        print(f"Software config: {path}" + ("" if exists else " (built-in defaults; run config init to edit)"))
+        if args.profile:
+            name, profile = selected_profile(data, args.profile)
+            data = {"default_profile": data["default_profile"], "profiles": {name: profile}}
+        print(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), end="")
+        return 0
+    name, _ = selected_profile(data, args.profile)
+    # A synthetic plan probes both candidate and reviewer infrastructure, never invokes a model.
+    with tempfile.TemporaryDirectory(prefix="cap-eval-profile-") as directory:
+        base = Path(directory)
+        task = base / "tasks" / "probe"
+        task.mkdir(parents=True)
+        (task / "prompt.md").write_text("Profile check only; do not execute.", encoding="utf-8")
+        (base / "acceptance.md").write_text("Profile check only.", encoding="utf-8")
+        config, name = merge_config({"baseline": True, "tasks": "tasks", "verifier": {"rubric": "acceptance.md"}}, name, path=path)
+        with ExitStack() as stack:
+            result = preflight(config, base, probe_standard=True, connections=machine_connections(config, stack), profile_name=name)
+        return display_check(result, json_output=args.json)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = create_parser().parse_args(argv)
     try:
+        if args.command == "config":
+            return software_config_command(args)
         if args.command == "init":
             project = init_project(args.directory, args.template)
             print(f"Created {project}; edit eval.yaml, tasks and acceptance files before running.")
@@ -429,7 +538,12 @@ def main(argv: list[str] | None = None) -> int:
             return check_command(args)
         if args.command == "auto" and args.dry_run:
             return auto_dry_run(args)
-        report_path = run_from_config(args) if args.command in ("run", "auto") else update_run(args)
+        if args.command in ("run", "auto"):
+            report_path, exit_code = run_from_config(args)
+        else:
+            report_path, exit_code = update_run(args), 0
+        if report_path.suffix == ".md" and (latest := report_path.parent / "report-latest.md").is_file():
+            report_path = latest
     except (EvalError, OSError, ValueError) as exc:
         print(f"cap-eval: {exc}", file=sys.stderr)
         return 1
@@ -437,4 +551,4 @@ def main(argv: list[str] | None = None) -> int:
         print("cap-eval: interrupted", file=sys.stderr)
         return 130
     print(report_path)
-    return 0
+    return exit_code

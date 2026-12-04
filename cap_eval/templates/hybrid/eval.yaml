@@ -1,25 +1,13 @@
-# Compact V2 configuration. Replace the example candidate and task.
+# Runtime/model/reviewer settings are managed by cap-eval config.
+profile: default
+# Use the original launch command; the script runs in the task workspace.
 workflows:
   - name: workflow
-    path: ./workflow.py
+    command: ["python", "./workflow.py"]
 # skills: [./skills/my-skill]
 # baseline: true
-# harness: codex
-# model: auto
-# repeats: 1
-defaults: {cards: 0, timeout_seconds: 600, verifier_timeout_seconds: 600}
 tasks: ./tasks
-# Local development mode: only for trusted candidates/tasks. Not container isolation.
-# Log in to Codex first. To use API relay remove billing: subscription and set the host API key.
-trusted_local_subscription: true
-# Strict evaluation: remove trusted_local_subscription and verifier.runtime: local,
-# remove billing: subscription, then enable image: eval-review:v1 (Linux/WSL or SSH Docker).
-# image: eval-review:v1
 verifier:
-  agent: codex
-  runtime: local
-  usage: {billing: subscription}
   rubric: ./acceptance.md
-  # model: your-model-id
   tools:
     tests: ./verify.py

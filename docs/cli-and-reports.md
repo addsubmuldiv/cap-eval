@@ -6,6 +6,7 @@ CapEval 提供评测、报告和日志分析命令。
 
 | 命令 | 用途 | 常用示例 |
 | --- | --- | --- |
+| `cap-eval config` | 一次性管理模型、凭证、机器和镜像 Profile | `cap-eval config init` / `cap-eval config show` / `cap-eval config use local-codex` / `cap-eval config check` |
 | `cap-eval auto` | 免写 YAML 直接评测 Skill / Workflow | `cap-eval auto --workflow review=./wf.py --tasks ./tasks --verifier ./verify.py` |
 | `cap-eval check` | 预检配置、题库、凭证、机器、镜像与空闲卡 | `cap-eval check eval.yaml` / `cap-eval check eval.yaml --json` |
 | `cap-eval run` | 创建或续跑评测，输出 Markdown 和 `report.json` | `cap-eval run eval.yaml -o runs/v1` |
@@ -20,6 +21,7 @@ CapEval 提供评测、报告和日志分析命令。
 ### `run` 与 `auto` 常用参数
 
 - `-o, --output, --run-dir <dir>`：指定输出目录；重用同一目录时自动核对清单与文件摘要并续跑未完成试验。
+- `--profile NAME`：覆盖软件默认或项目 Profile，`none` 禁止继承；`check` 同样支持。见 [软件配置](software-profiles.md)。
 - `--only <candidate>`（可重复）：仅执行指定候选，常用于“基线已跑完，只补跑新版”。
 - `--jobs <N>`：并发槽位数；单机默认 `1`，多机动态分卡默认等于可执行机器数。
 - `--prepare-only`：只生成冻结清单 `manifest.json` 和输入快照，不执行试验。
@@ -28,7 +30,7 @@ CapEval 提供评测、报告和日志分析命令。
 
 ### 单次评测入口（无需跨运行对比）
 
-`cap-eval init my-eval --template skill` 默认比较 Skill 和同一裸 Agent，可以在 YAML 中增加 Workflow。`cap-eval check` 和 `cap-eval run` 默认读取当前目录的 eval.yaml。`check` 和 `run` 会列出计划规模；单次报告自动给出完成能力、模型计量和耗时的对照结论，不需要额外 `compare`。
+`cap-eval init my-eval --template skill` 默认比较 Skill 和同一裸 Agent，可以在 YAML 中增加 Workflow。`cap-eval check` 和 `cap-eval run` 默认读取当前目录的 eval.yaml。`check` 和 `run` 会列出计划规模；单次报告逐候选描述完成数、用量、耗时及独立指标名次，不做综合排序或选择推荐，不需要额外 `compare`。
 
 使用 `auto` 时，可在真实执行前使用 `--dry-run` 检查凭证及运行环境，不执行试次或创建运行目录；`--write-config PATH` 可选导出等价 YAML（不覆盖已有文件）。本机已登录 CLI 且任务可信时，可使用 `--trusted-local-subscription`。
 
@@ -65,13 +67,13 @@ runs/my-eval/
 
 已有归档也可以用 `cap-eval report runs/v1 --agent codex --image <sha256:ID> --model <模型ID>` 让 Agent 出报表。程序生成模板，Agent 写 Python 脚本，框架在关闭网络的容器里执行脚本并校验表格数值。校验出错会打回修改脚本。通过后保存 Markdown 和对应的 Python 脚本，报表 Agent 的运行信息另存 `report-author.json`。
 
-始终从 `report-latest.md` 查看最新概览和确定性的单次对比结论。Markdown 历史快照默认保存为 `report.md`，同名时保留旧文件，新报告按 `report-2.md`、`report-3.md` 编号。Agent 生成的脚本使用相同编号，例如 `report-renderer-2.py`。输入和配置完全一致时，Agent 报表复用上一次校验通过的文件。只重新取数时，用 `cap-eval report runs/v1 --offline` 生成 `report.json`（不刷新 Markdown）。
+始终从 `report-latest.md` 查看最新概览和确定性的单次观测总结。Markdown 历史快照默认保存为 `report.md`，同名时保留旧文件，新报告按 `report-2.md`、`report-3.md` 编号。Agent 生成的脚本使用相同编号，例如 `report-renderer-2.py`。输入和配置完全一致时，Agent 报表复用上一次校验通过的文件。只重新取数时，用 `cap-eval report runs/v1 --offline` 生成 `report.json`（不刷新 Markdown）。
 
 可以单独运行 `analyze-failures`，让通用 Agent 分析归档中的相关日志。使用包含 Python 和对应 CLI 的 Docker 镜像，`--image` 填完整的 `sha256:` 镜像 ID。命令默认使用 Codex，也可指定 `--harness claude-code`。本机模型中继需要 Linux Docker，其他系统可用 `--host ssh://...` 指定执行机。分析只使用框架选出的日志片段，通过配置的模型中继发送。分析用量单独归档，结果写回同一列，判定和评测费用仍取原记录。
 
 1. **通过率与状态分类**：
    - 逐题通过率的分母为**有效验收次数**（`pass + fail`）。
-   - 环境故障（`infra_error`）、待人工复核（`pending`）和未执行轮次单独列出，不拉低也不虚增有效通过率。
+   - 环境故障（`infra_error`）、验收错误（`verification_error`）、待人工复核（`pending`）和未执行轮次单独列出，不拉低也不虚增有效通过率。
    - 多轮重复（`repeats = k`）时，同时给出通过率的 95% 置信区间，以及 `pass@k`（至少一次通过）和 `pass^k`（全部 k 次均通过）比例。
 2. **耗时统计**：
    - 分别统计**候选执行耗时**与**独立验收耗时**。受控 Docker 和提供阶段回执的适配器还会细分环境准备、Agent 执行与收尾时间。
@@ -113,3 +115,11 @@ cap-eval compare \
 - 若换用了轻量模型（例如只改了 reviewer 模型），仍可比较通过率、耗时及同币种、同价目表下的费用；直接比较 token 差值则要求实际模型组合一致。
 - 当存在条件冲突或隔离证据不足（如本机进程模式、外部手填结果、旧版归档）时，正式 `compare` 仍会输出报告但**返回退出码 `2`** 提醒注意。
 - 如需查看描述性差值（非正式结论），可对 `report` 或 `compare` 加上 `--exploratory`。
+
+### 评测退出码与验收异常
+
+- `0`：流程正常完成，候选 pass 或 fail 都是有效结果；人工 pending 也属正常。
+- `1`：配置或命令执行错误。
+- `2`：run/auto 的选定范围内全为 verification_error、infra_error 或缺失；没有有效判决。报告仍保留。
+- `verification_error` 是验收器崩溃、超时或判决文件无效等，不计为候选 fail，也不触发自动重跑；显式 infra_error 保持原有基础设施重试语义。CLI 提供验收错误日志尾部和完整路径。
+- 正常 Markdown 输出统一指向 report-latest.md；编号报告保留作归档。

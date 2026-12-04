@@ -678,3 +678,20 @@ def test_docker_keeps_launch_errors_distinct_from_candidate_exits(context, monke
     outcome = sandbox.run_docker_phase(["claude", "-p"], [], context, "candidate", 3, sandbox={"image": IMAGE})
     assert outcome["status"] == "start_error"
     assert outcome["candidate_started"] is started
+
+
+def test_custom_workflow_docker_receives_prompt_on_stdin_and_mapped_env(context, monkeypatch):
+    context.candidate = {"kind": "workflow", "workflow_input": {"stdin": "prompt", "env": {"TASK_FILE": "{prompt}", "RESULT_DIR": "{workspace}"}}}
+    calls = []
+    def execute(create, name, image, env, timeout, stdin, stdout, stderr, outcome, clocks, **kwargs):
+        calls.append(create)
+        assert stdin.read() == b"public"
+        assert "--interactive" in create
+        assert "TASK_FILE=/prompt/task.md" in create
+        assert "RESULT_DIR=/workspace" in create
+        assert create[-3:] == ["node", "public", "/workspace/answer"] or create[-4:] == ["node", image, "public", "/workspace/answer"]
+        outcome.update(status="exited", returncode=0, candidate_started=True)
+    monkeypatch.setattr(sandbox, "execute_container", execute)
+    monkeypatch.setattr(sandbox, "docker_host", lambda remote: None)
+    result = sandbox.run_docker_phase(["node", "{prompt_text}", "{workspace}/answer"], [], context, "candidate", 2, sandbox={"image": IMAGE})
+    assert result["status"] == "exited" and calls

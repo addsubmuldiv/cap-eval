@@ -205,7 +205,7 @@ def test_terminal_progress_keeps_report_path_on_stdout(tmp_path, monkeypatch, ca
     out = tmp_path / "run"
     assert main(["run", str(config), "-o", str(out)]) == 0
     streams = capsys.readouterr()
-    assert streams.out.strip() == str(out / "report.md")
+    assert streams.out.strip() == str(out / "report-latest.md")
     assert "one/review #1  local" in streams.err
     assert "candidate" in streams.err and "verifier" in streams.err
     assert "1/1  pass 1" in streams.err
@@ -335,3 +335,125 @@ def test_linux_local_preflight_accepts_single_file_mount(tmp_path, monkeypatch):
     config.update(image="test", mounts=[{"source": source, "target": "/runtime.txt"}])
     check = quickstart.preflight(config, tmp_path, credentials=False)
     assert check.require_plan().manifest["tasks"][0]["sandbox"]["mounts"][0]["source"] == source
+
+
+@pytest.mark.parametrize("path_kind", ["absolute-file", "relative-directory", "relative-file", "home-file"])
+def test_external_skill_references_snapshot_entire_skill(tmp_path, monkeypatch, path_kind):
+    import yaml
+    project = tmp_path / "project"
+    config_path = sample(project)
+    skill = tmp_path / "existing-repo" / "a-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: external-skill\n---\nUse this.\n", encoding="utf-8")
+    (skill / "scripts").mkdir()
+    (skill / "scripts" / "helper.py").write_text("print('helper')", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    references = {"absolute-file": str(skill / "SKILL.md"), "relative-directory": "../existing-repo/a-skill", "relative-file": "../existing-repo/a-skill/SKILL.md", "home-file": "~/existing-repo/a-skill/SKILL.md"}
+    config = quickstart.load_mapping(config_path)
+    config.pop("workflows")
+    config.update(skills=[references[path_kind]], harness="codex", baseline=True)
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
+    out = tmp_path / "output"
+    assert main(["run", str(config_path), "--prepare-only", "-o", str(out)]) == 0
+    manifest = read_json(out / "manifest.json")
+    candidate = manifest["candidates"][0]
+    assert candidate["id"] == "external-skill"
+    archived = out / "inputs" / candidate["artifact"]["path"]
+    assert (archived / "SKILL.md").is_file()
+    assert (archived / "scripts" / "helper.py").is_file()
+    assert not (project / "skills").exists()
+
+
+def test_external_workflow_file_runs_without_copy(tmp_path):
+    import yaml
+    project = tmp_path / "project"
+    config_path = sample(project)
+    external = tmp_path / "existing-repo"
+    external.mkdir()
+    script = external / "workflow.py"
+    script.write_bytes((project / "workflow.py").read_bytes())
+    config = quickstart.load_mapping(config_path)
+    config["workflows"] = [{"name": "external", "path": str(script)}]
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    out = tmp_path / "output"
+    assert main(["run", str(config_path), "-o", str(out)]) == 0
+    manifest = read_json(out / "manifest.json")
+    assert manifest["candidates"][0]["entry"][1] == str(script)
+    record, = out.glob("trials/*/*/*/*/record.json")
+    assert read_json(record)["verdict"] == "pass"
+
+
+@pytest.mark.parametrize("mode", ["argv", "argv-text", "stdin", "file", "env"])
+def test_blackbox_workflow_preserves_original_input_contract(tmp_path, mode):
+    import yaml
+    project = tmp_path / "evaluation"
+    config_path = sample(project)
+    external = tmp_path / "existing-repo"
+    external.mkdir()
+    script = external / "run.py"
+    scripts = {
+        "argv": "import sys\nfrom pathlib import Path\nPath(sys.argv[2]).write_text(Path(sys.argv[1]).read_text())\n",
+        "argv-text": "import sys\nfrom pathlib import Path\nPath('answer').write_text(sys.argv[1])\n",
+        "stdin": "import sys\nfrom pathlib import Path\nPath('answer').write_text(sys.stdin.read())\n",
+        "file": "from pathlib import Path\nPath('answer').write_text(Path('inputs/task.md').read_text())\n",
+        "env": "import os\nfrom pathlib import Path\nPath(os.environ['RESULT_FILE']).write_text(Path(os.environ['TASK_FILE']).read_text())\n",
+    }
+    script.write_text(scripts[mode], encoding="utf-8")
+    original = script.read_bytes()
+    workflow = {"name": "original", "command": ["python", "../existing-repo/run.py"]}
+    if mode == "argv":
+        workflow["command"] += ["{prompt}", "{workspace}/answer"]
+    if mode == "argv-text":
+        workflow["command"] += ["{prompt_text}"]
+    if mode == "stdin":
+        workflow["stdin"] = "prompt"
+    if mode == "file":
+        workflow["prompt_file"] = "inputs/task.md"
+    if mode == "env":
+        workflow["env"] = {"TASK_FILE": "{prompt}", "RESULT_FILE": "{workspace}/answer"}
+    config = quickstart.load_mapping(config_path)
+    config["workflows"] = [workflow]
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    run = tmp_path / "run"
+    assert main(["check", str(config_path)]) == 0
+    assert main(["run", str(config_path), "-o", str(run)]) == 0
+    record, = run.glob("trials/*/*/*/*/record.json")
+    assert read_json(record)["verdict"] == "pass"
+    assert script.read_bytes() == original
+    manifest = read_json(run / "manifest.json")
+    assert manifest["candidates"][0]["entry_files"]
+    assert "workflow_input" in manifest["candidates"][0]
+
+
+@pytest.mark.parametrize("workflow,match", [
+    ({"command": "python run.py"}, "list"),
+    ({"command": ["python"], "path": "workflow.py"}, "exactly one"),
+    ({"command": ["python"], "stdin": "other"}, "stdin"),
+    ({"command": ["python"], "prompt_file": "../outside.md"}, "workspace-relative"),
+    ({"command": ["python"], "prompt_file": "C:/outside.md"}, "workspace-relative"),
+    ({"command": ["python"], "env": {"CAP_EVAL_MODEL": "override"}}, "non-credential"),
+    ({"command": ["no-such-capeval-executable"]}, "Executable not found"),
+    ({"command": ["python", "./missing.py"]}, "entry file does not exist"),
+])
+def test_invalid_workflow_input_has_preflight_error(tmp_path, workflow, match):
+    config_path = sample(tmp_path)
+    config = quickstart.load_mapping(config_path)
+    config["workflows"] = [{"name": "bad", **workflow}]
+    check = quickstart.preflight(config, tmp_path, credentials=False)
+    assert check.plan is None
+    assert any(match in issue["message"] for issue in check.issues)
+
+
+def test_workflow_prompt_file_never_overwrites_fixture(tmp_path):
+    config_path = sample(tmp_path)
+    workspace = tmp_path / "tasks/one/workspace"
+    workspace.mkdir()
+    (workspace / "task.md").write_text("original", encoding="utf-8")
+    config = quickstart.load_mapping(config_path)
+    config["workflows"][0]["prompt_file"] = "task.md"
+    check = quickstart.preflight(config, tmp_path, credentials=False)
+    assert check.plan is None
+    assert any("overwrite" in issue["message"] for issue in check.issues)
+    assert (workspace / "task.md").read_text() == "original"

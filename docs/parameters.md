@@ -82,6 +82,10 @@ cap-eval run examples/workflow/parameters/eval.full.yaml -o runs/parameters-full
 
 完整版有两行结果。词数候选通过，交付计数为 `3`。行数基线未通过，交付计数为 `1`。两个计数由验收器上报，CapEval 将它们写入 `report.json`。真实 Workflow 与裸 Codex 的 Docker 和 SSH 配置见 [README 的执行机示例](remote-workflow-example.md)。
 
+软件运行环境建议统一设置在 [软件 Profile](software-profiles.md)。极简项目可写 `profile: default`、指定名称或 `profile: none`；完整 V2 项目保持显式配置。
+
+Workflow 现在可通过 command 参数数组、stdin、prompt_file 或自定义 env 映射直接运行原脚本；详见 [Workflow 黑盒执行协议](configuration.md#workflow-黑盒执行协议推荐)。旧的 path 写法仍兼容。
+
 ## YAML 参数
 
 ### 极简配置

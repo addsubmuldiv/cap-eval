@@ -1,13 +1,13 @@
 # Compact V2 configuration. Replace the example candidate and task.
+profile: none # Offline example; independent of machine-wide model settings.
+# Use the original launch command; the script runs in the task workspace.
 workflows:
   - name: workflow
-    path: ./workflow.py
+    command: ["python", "./workflow.py"]
   - name: line-count-control
-    path: ./baseline.py
+    command: ["python", "./baseline.py"]
 # skills: [./skills/my-skill]
 # baseline: true
-# harness: codex
-# model: auto
 # repeats: 1
 # defaults: {cards: 0, timeout_seconds: 600, verifier_timeout_seconds: 60}
 tasks: ./tasks

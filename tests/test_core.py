@@ -416,7 +416,7 @@ def test_interrupted_attempt_is_preserved_when_allowing_another(fixture):
     interrupted = record_dir(output, "next")
     interrupted.mkdir(parents=True)
     write(interrupted / "candidate.stdout.log", "work begun")
-    assert main(["run", str(config), "-o", str(output)]) == 0
+    assert main(["run", str(config), "-o", str(output)]) == 2
     first = read(interrupted / "record.json")
     assert first["source"] == "interrupted"
     assert first["verdict"] == "infra_error"
@@ -433,9 +433,9 @@ def test_discards_preexisting_verifier_output(fixture):
     script = fixture / "candidate.py"
     with script.open("a", encoding="utf-8") as handle:
         handle.write('''\n(attempt / "verdict.json").write_text('{"verdict":"pass"}')\n''')
-    assert main(["run", str(config), "-o", str(output)]) == 0
+    assert main(["run", str(config), "-o", str(output)]) == 2
     trial = read(record_dir(output, "next") / "record.json")
-    assert trial["verdict"] == "infra_error"
+    assert trial["verdict"] == "verification_error"
     assert trial["verifier_execution"]["returncode"] == 0
 
 

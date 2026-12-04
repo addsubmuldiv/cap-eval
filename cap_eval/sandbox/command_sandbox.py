@@ -98,6 +98,9 @@ def command_args(argv, context, phase, locations, artifact):
             markers["{artifact}"] = "/artifact"
     args = []
     for arg in argv:
+        if arg == "{prompt_text}" and phase == "candidate" and "workflow_input" in (getattr(context, "candidate", None) or {}):
+            args.append(context.prompt.read_text(encoding="utf-8-sig"))
+            continue
         if arg == "{python}":
             args.append("python3")
             continue
@@ -391,6 +394,14 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             env = {**phase_env(context, phase, timeout, artifact), **{
                 key: value for key, value in static_env.items() if key.upper() != "CAP_EVAL_DIAGNOSTICS_FILE"
             }}
+            candidate = getattr(context, "candidate", None) or {}
+            if phase == "candidate" and "workflow_input" in candidate:
+                adaptation = candidate["workflow_input"]
+                env.update({key: command_args([value], context, phase, files, artifact)[0]
+                            for key, value in adaptation.get("env", {}).items()})
+                input_stdin = adaptation.get("stdin") == "prompt"
+            else:
+                input_stdin = web_search != "unverified-custom-command" if model_phase else False
             # Only explicit non-credential values reach the candidate. Relay keys are replaced below.
             reserved = {key.upper() for key in env}
             inherited = {key: os.environ[key] for key in pass_env if phase == "candidate" and key in os.environ
@@ -398,7 +409,6 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                          and not key.upper().startswith(("ANTHROPIC_", "OPENAI_", "GOOGLE_", "GEMINI_"))}
             forwarded = sorted(inherited)
             settings = (meter or {}) if model_phase else {}
-            candidate = getattr(context, "candidate", None) or {}
             if candidate.get("prompt_stdin") and candidate.get("harness") == "codex" and settings.get("metering") == "openai-relay":
                 env["CAP_EVAL_CODEX_HTTP_RELAY"] = "1"
             remote_dir = stack.enter_context(remote.phase_dir(name)) if remote is not None else None
@@ -451,7 +461,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                     remote_prompt_dir = f"{remote_dir}/prompt"
                     remote.upload_path(context.prompt, remote_prompt_dir)
                     create += bind(f"{remote_prompt_dir}/{context.prompt.name}", env["CAP_EVAL_PROMPT_FILE"])
-                    if web_search != "unverified-custom-command":
+                    if input_stdin:
                         create.append("--interactive")
                         stdin = stack.enter_context(context.prompt.open("rb"))
                     if artifact is not None:
@@ -468,7 +478,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                     create += bind(source, target)
                 if model_phase:
                     create += bind(context.prompt, env["CAP_EVAL_PROMPT_FILE"])
-                    if web_search != "unverified-custom-command":
+                    if input_stdin:
                         create.append("--interactive")
                         stdin = stack.enter_context(context.prompt.open("rb"))
                     if artifact is not None:

@@ -219,6 +219,7 @@ def candidate_summary(candidate: dict, trials: dict[Slot, list[Attempt]], prices
         "failed_runs": counts["fail"],
         "pending_runs": counts["pending"],
         "infra_error_runs": counts["infra_error"],
+        "verification_error_runs": counts["verification_error"],
         "missing_runs": len(by_slot) - len(effective),
         "usage": usage,
         "timing": {"candidate": summarize_duration(records, "execution"),
@@ -683,7 +684,7 @@ def assessment_markdown(pair):
         "degraded_delivery": "部分任务出现了更多异常退出后通过验收的交付。",
         "incomplete_efficiency": "单位成功成本或耗时缺少可比数据。",
         "incomplete_metrics": "部分预先指定的验收指标缺少完整测量。",
-        "insufficient_evidence": "部分任务缺少同条件下的有效验收，暂不足以判断能否合入。",
+        "insufficient_evidence": "部分任务缺少严格可比条件，正式配对差值不可用。",
         "observed_regressions": "本批复测观察到回归。",
         "no_observed_regressions": "本批复测未观察到通过率或预先指定的验收指标退化。",
     }[status]
@@ -693,7 +694,7 @@ def assessment_markdown(pair):
     if names := assessment["degraded_delivery_tasks"]:
         lines.append("异常交付占比上升的任务为 " + "、".join(names) + "。")
     if names := assessment["unassessed_tasks"]:
-        lines.append("缺少可比验收的任务为 " + "、".join(names) + "。")
+        lines.append("正式配对条件不充分的任务为 " + "、".join(names) + "。")
     if exp := pair.get("exploratory_assessment"):
         if status == "insufficient_evidence" and exp["assessed_tasks"]:
             parts = [f"探索性视图（含受限条件，共 {exp['assessed_tasks']} 题可比）"]
@@ -736,11 +737,11 @@ def assessment_markdown(pair):
 
 def decision_markdown(decision):
     rows = decision["rows"]
-    if len(rows) < 2:
+    if not rows:
         return []
     grade = {"controlled": "受控证据", "exploratory": "探索性观测（非正式受控结论）",
              "incompatible": "条件不兼容", "not_compared": "未比较"}[decision["grade"]]
-    lines = ["", "## 本次评测结论", "", f"证据等级：**{grade}**。以同一批计划试验的实测结果为基础，候选资源消耗包含失败及重试，不计入独立验收成本。", ""]
+    lines = ["", "## 本次评测总结", "", f"证据等级：**{grade}**。以同一批计划试验的实测结果为基础，候选资源消耗包含失败及重试，不计入独立验收成本。", ""]
     show_tokens = decision["model_expected"]
     lines += ["| 候选 | 通过 / 计划（有效验收） | 候选总耗时（秒） |" + (" 总 token | token / 通过 |" if show_tokens else ""),
               "| --- | ---: | ---: |" + (" ---: | ---: |" if show_tokens else "")]
@@ -753,33 +754,38 @@ def decision_markdown(decision):
                 number(r["observed_tokens"]) + "（部分）" if r["observed_tokens"] is not None else "—")
             line += f" {tokens} | {number(r['tokens_per_pass'])} |"
         lines.append(line)
-    lines += [""]
-    for key, label in (("completion_leaders", "任务完成能力领先"), ("token_leaders", "总 token 最低（原始消耗）"),
-                       ("time_leaders", "候选总耗时最低")):
-        if key == "token_leaders" and not show_tokens:
-            continue
-        names = decision[key]
-        lines.append(f"- **{label}：** " + ("、".join(names) + ("（并列）" if len(names) > 1 else "") if names else "证据不足，不排名"))
-    status = decision["status"]
-    if status == "only_success":
-        conclusion = "、".join(decision["overall_winners"]) + " 是唯一完成任务的候选，任务能力胜出；失败方案的低消耗不代表有效交付效率。"
-    elif status == "no_success":
-        conclusion = "没有候选通过任何试验，不能判定有效能力胜者。"
-    elif status == "winner":
-        conclusion = "、".join(decision["overall_winners"]) + " 在有有效交付的方案中各可比较维度不劣于其余方案；未完成任何任务的候选不参与综合胜者判定。"
-    elif status == "tie":
-        conclusion = "观测指标持平。"
-    elif status == "tradeoff":
-        conclusion = "各有取舍，没有一个有有效交付的方案在所有维度均占优。按完成能力或成本优先级选择。"
-    else:
-        conclusion = "试验或资源记录不完整，或存在硬条件冲突；不强行给出综合胜者。"
-    lines += ["", "**综合结论：** " + conclusion]
+    lines += ["", "**观测总结（各指标独立，不设权重）：**", ""]
+    ranks = decision["ranks"]
+    def placement(metric, row):
+        rank = ranks[metric].get(row["id"])
+        if rank is None:
+            return ""
+        tied = list(ranks[metric].values()).count(rank) > 1
+        return f"（{'并列' if tied else ''}第 {rank} 名）"
+    for r in rows:
+        facts = [f"至少通过一次的题目 {r['tasks_passed']}/{r['tasks_planned']}" + placement("passed_tasks", r),
+                 f"通过试次 {r['passed']}/{r['planned']}，有效验收 {r['valid']} 次"]
+        if r["seconds"] is not None:
+            facts.append(f"候选总耗时 {seconds_text(r['seconds'])} 秒" + placement("seconds", r))
+        elif r["observed_seconds"] is not None:
+            facts.append(f"已观测耗时 {seconds_text(r['observed_seconds'])} 秒（部分）")
+        if show_tokens:
+            if r["tokens"] is not None:
+                facts.append(f"总 Token {number(r['tokens'])}" + placement("tokens", r))
+            elif r["observed_tokens"] is not None:
+                facts.append(f"已观测 Token {number(r['observed_tokens'])}（部分）")
+        lines.append(f"- **{r['id']}**：" + "；".join(facts) + "。")
+    lines.append("")
+    lines.append("题数从多到少、耗时和 Token 从低到高分别排序；总消耗包含失败和重试，较低消耗不等于较高交付效率。")
+    if decision["status"] == "limited":
+        lines.append("试验覆盖不完整或条件不一致：保留实际数值，不对缺乏可比证据的指标排名。")
+    lines.append("不提供综合排名或推荐；指标的重要性由使用者决定。")
     if "unconfirmed_models" in decision["limitations"]:
         lines.append("模型名部分未获服务端确认；Token 排名仅是客户端实测计数，不代表严格效率结论。")
     if "different_models" in decision["limitations"]:
         lines.append("实际模型组合不同，Token 不做直接排名。")
     if not show_tokens:
-        lines.append("未配置且未观测到候选模型用量，综合结论仅使用完成数和耗时；缺失用量不视为零。")
+        lines.append("未配置且未观测到候选模型用量，总结仅展示完成数和耗时；缺失用量不视为零。")
     return lines
 
 
@@ -788,46 +794,42 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
     observed = report["costs"]["observed_total"]
     show_model = (report.get("model_usage_expected", True) or bool(observed.get("by_model"))
                   or bool((observed.get("pricing") or {}).get("reported")))
-    lines = [
-        "# CapEval 评测报告", "",
-        f"默认请求模型为 {table_value(report['model'])}。共 {report['task_count']} 道题，每题重复 {report['repeats']} 次。", "",
-        f"运行清单指纹 `{report['manifest_fingerprint']}`。", "", "## 候选结果", "",
-        "| 候选 | 至少通过一次的题数 | 有效验收 | 通过 | 失败 | 待验收 | 基础设施故障 | 缺失 | 已观测 token | 完整覆盖次数 | 每次通过的 token |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ]
-    for row in candidates:
-        usage = row["usage"]
-        lines.append(f"| {row['id']} | {row['passed_tasks']}/{row['task_count']} | {row['valid_runs']}/{row['planned_runs']} "
-                     f"| {row['passed_runs']} | {row['failed_runs']} | {row['pending_runs']} | {row['infra_error_runs']} "
-                     f"| {row['missing_runs']} | {observed_tokens(usage)} | {usage['coverage']['complete']} "
-                     f"| {number(usage['tokens_per_pass'])} |")
-    lines.append("")
-    for row in candidates:
-        usage = row["all_attempts"]["usage"]
-        observed = "、".join(usage["observed_models"]) or "未上报"
-        line = f"- {row['id']} 请求 {table_value(row['requested_model'])}，实测模型为{table_value(observed)}。"
-        if not usage["by_model"] and usage["total_tokens"] == 0:
-            line = f"- {row['id']} 请求模型为 {table_value(row['requested_model'])}，没有发生计费用量。"
-        if usage["unconfirmed_models"]:
-            line += "部分请求只有未经服务端确认的模型名。"
-        if row.get("kind") == "skill" and row.get("skill_activity"):
-            line += skill_note(row["skill_activity"])
-        lines.append(line)
-
-    if not show_model:
-        lines[2] = f"共 {report['task_count']} 道题，每题重复 {report['repeats']} 次。"
-        # Replace model-specific candidate summary columns and remove model notes.
-        header_index = next(i for i, line in enumerate(lines) if line.startswith("| 候选 |"))
-        lines = lines[:header_index] + [
-            "| 候选 | 至少通过一次的题数 | 有效验收 | 通过 | 失败 | 待验收 | 基础设施故障 | 缺失 |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-            *(f"| {r['id']} | {r['passed_tasks']}/{r['task_count']} | {r['valid_runs']}/{r['planned_runs']} | "
-              f"{r['passed_runs']} | {r['failed_runs']} | {r['pending_runs']} | {r['infra_error_runs']} | {r['missing_runs']} |"
-              for r in candidates),
-            "", "未配置模型计量且未观测到模型用量。模型费用未知或不适用；未将缺失用量视为零。",
-        ]
+    intro = f"共 {report['task_count']} 道题，每题重复 {report['repeats']} 次。"
+    if show_model:
+        intro = f"默认请求模型为 {table_value(report['model'])}。" + intro
+    lines = ["# CapEval 评测报告", "", intro]
     if report.get("single_run_decision"):
         lines += decision_markdown(report["single_run_decision"])
+    lines += ["", "## 候选结果", ""]
+    header = "| 候选 | 至少通过一次的题数 | 有效验收 | 通过 | 失败 | 待验收 | 验收错误 | 基础设施故障 | 缺失 |"
+    divider = "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    if show_model:
+        header += " 已观测 token | 完整覆盖次数 | 每次通过的 token |"
+        divider += " ---: | ---: | ---: |"
+    lines += [header, divider]
+    for row in candidates:
+        line = (f"| {row['id']} | {row['passed_tasks']}/{row['task_count']} | {row['valid_runs']}/{row['planned_runs']} "
+                f"| {row['passed_runs']} | {row['failed_runs']} | {row['pending_runs']} | {row.get('verification_error_runs', 0)} "
+                f"| {row['infra_error_runs']} | {row['missing_runs']} |")
+        if show_model:
+            usage = row["usage"]
+            line += f" {observed_tokens(usage)} | {usage['coverage']['complete']} | {number(usage['tokens_per_pass'])} |"
+        lines.append(line)
+    lines.append("")
+    if show_model:
+        for row in candidates:
+            usage = row["all_attempts"]["usage"]
+            observed = "、".join(usage["observed_models"]) or "未上报"
+            line = f"- {row['id']} 请求 {table_value(row['requested_model'])}，实测模型为{table_value(observed)}。"
+            if not usage["by_model"] and usage["total_tokens"] == 0:
+                line = f"- {row['id']} 请求模型为 {table_value(row['requested_model'])}，没有发生计费用量。"
+            if usage["unconfirmed_models"]:
+                line += "部分请求只有未经服务端确认的模型名。"
+            if row.get("kind") == "skill" and row.get("skill_activity"):
+                line += skill_note(row["skill_activity"])
+            lines.append(line)
+    else:
+        lines.append("未配置模型计量且未观测到模型用量。模型费用未知或不适用；未将缺失用量视为零。")
     if report.get("local_reviewer"):
         lines += ["", "**本机开发模式（可信输入）**：验收 Agent 使用独立副本与本机进程，不提供容器级隔离；仅供开发调试，不能视为严格受控评测。"]
 
@@ -843,10 +845,15 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
                          f"{stats['all_repeats_passed']} | {stats['flaky_tasks']} |")
     lines += timing_markdown(candidates)
 
-    if report["comparisons"]:
+    local_pairs = bool(report["comparisons"]) and all(
+        pair["evidence_grade"] == "exploratory" and not pair.get("exploratory_assessment") and all("isolation_unverified" in task["limitations"] for task in pair["tasks"])
+        for pair in report["comparisons"])
+    if local_pairs:
+        lines += ["", "## 逐题配对证据", "", "本机运行缺少独立隔离证据，以上为实测描述；严格配对差值不展示。逐题实际结果见下表，完整配对数据保存在 report.json。"]
+    elif report["comparisons"]:
         lines += ["", "## 逐题配对", "",
                   "下表为严格配对证据，与上方单次观测结论分开；本机隔离不足时正式差值可能暂不可用。每题分别计算两组通过率。耗时取各组正常交付且通过验收的中位数，再对可比题目求和。", "",
-                  "| 基线 | 对照 | 双方有效轮次 | 通过率上升题数 | 通过率下降题数 | 平均逐题通过率差值 | 双方用量完整轮次 | token 节省 | 可比较耗时的题数 | 执行耗时节省 | API 等价费用差值 |",
+                  "| 基线 | 对照 | 双方有有效判决的轮次 | 通过率上升题数 | 通过率下降题数 | 平均逐题通过率差值 | 双方用量完整轮次 | token 节省 | 可比较耗时的题数 | 执行耗时节省 | API 等价费用差值 |",
                   "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
         reasons = {"missing_pairs": "有缺失配对", "incomplete_usage": "有用量缺口", "different_models": "模型组合不同",
                    "actual_model_unconfirmed": "缺少实测模型", "client_metering": "仅候选侧计量"}
@@ -864,17 +871,10 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
                          f"| {cost_delta_text(cost)} |")
         for row in report["comparisons"]:
             lines += ["", f"### {row['baseline']} 与 {row['candidate']}", "", *assessment_markdown(row)]
-            labels = {"candidate_dominates": "对照占优", "baseline_dominates": "基线占优", "tied": "持平",
-                      "tradeoff": "各有取舍", "insufficient_evidence": "证据不足"}
-            lines.append("逐题权衡通过率、正常交付率、每次通过的费用和耗时，以及预先指定的验收指标。")
-            lines.append("")
             for task in row["tasks"]:
                 details = condition_text([*task["incompatible"], *task["limitations"], *task["meter_limitations"]])
-                verdict_label = labels[task["pareto"]]
-                if task["pareto"] == "insufficient_evidence" and (exp_p := task.get("exploratory_pareto")):
-                    if exp_p != "insufficient_evidence":
-                        verdict_label = f"{labels[exp_p]}（探索性）"
-                lines.append(f"- {task['task_id']} · {verdict_label}" + (f"（{details}）" if details else ""))
+                if details:
+                    lines.append(f"- {task['task_id']}：{details}")
 
     lines += ["", "## 任务和轮次", "", "| 任务 | 轮次 | " + " | ".join(row["id"] for row in candidates) + " |",
               "| --- | ---: | " + " | ".join("---" for _ in candidates) + " |"]
@@ -893,6 +893,16 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
             results.append(verdict)
         lines.append(f"| {row['task_id']} | {row['repeat']} | " + " | ".join(results) + " |")
 
+    verification_errors = [(row["task_id"], row["repeat"], arm, result)
+                           for row in report["matrix"] for arm, result in row["results"].items()
+                           if result["verdict"] == "verification_error"]
+    if verification_errors:
+        lines += ["", "## 验收错误", "", "这些试次未得到有效判决，不计为候选失败，也不自动重试候选。", ""]
+        for task, repeat, arm, result in verification_errors:
+            lines.append(f"- **{task}/{arm} #{repeat}**：{table_value(result.get('reason') or '验收未生成有效判决')}。")
+            for log in result.get("evidence", []):
+                if log.endswith(("verifier.stderr.log", "reviewer.stderr.log")):
+                    lines.append(f"  - [验收错误日志]({log})")
     pending = next(((row["task_id"], arm, row["repeat"]) for row in report["matrix"]
                     for arm, result in row["results"].items() if result["verdict"] == "pending"), None)
     if pending:
@@ -942,6 +952,7 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
         lines.extend(f"| {t} | {i} | {a} | {table_value(k)} | {v:g} |" for t, i, a, k, v in metrics)
     if show_model:
         lines += pricing_markdown(report)
+    lines += ["", "## 运行记录", "", f"运行清单指纹 `{report['manifest_fingerprint']}`。"]
     return "\n".join(lines) + "\n"
 
 
@@ -977,7 +988,8 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
         except (EvalError, OSError, ValueError):
             write_text(latest, "# CapEval report\n\nAgent report generation failed. Raw results: report.json.\n" + conclusion + "\n")
             raise
-        write_text(latest, authored.read_text(encoding="utf-8").rstrip() + "\n" + conclusion + "\n")
+        title, _, body = authored.read_text(encoding="utf-8").rstrip().partition("\n")
+        write_text(latest, title + "\n" + conclusion + "\n" + body + "\n")
         return authored
     markdown_path, _ = next_report_paths(destination)
     rendered = markdown(report, run_dir)

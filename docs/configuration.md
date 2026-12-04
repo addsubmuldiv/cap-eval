@@ -1,5 +1,7 @@
 # 配置指南
 
+模型、凭证、容器和机器可以一次性设置为 [软件 Profile](software-profiles.md)，项目仅保留业务配置。旧的显式配置仍可直接使用。
+
 CapEval 支持两种 YAML 配置形态：
 
 | 配置形态 | 适用场景 | 核心特点 |
@@ -63,8 +65,8 @@ resource_wait_seconds: 300
 
 | 字段 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `skills` | 否 | `[]` | Skill 目录列表，或 `候选 ID -> 目录` 的映射。默认读取目录下 `SKILL.md` 的 `name` 作为候选 ID 与触发名 |
-| `workflows` | 否 | `[]` | Python Workflow 列表，每项包含 `name`（候选 ID）和 `path`（`.py` 脚本路径） |
+| `skills` | 否 | `[]` | Skill 目录或 SKILL.md 文件路径列表，或 `候选 ID -> 路径` 的映射。默认读取 SKILL.md 中的 name 作为候选 ID 与触发名 |
+| `workflows` | 否 | `[]` | 候选列表，每项含 name 和 command（原始启动 argv）或 path（Python 简写），可选 stdin / prompt_file / env 适配输入 |
 | `baseline` | 否 | `false` | 设为 `true` 时自动添加同宿主、同模型、同隔离条件的裸基线候选（ID 为 `raw-codex` 或 `raw-claude-code`） |
 | `harness` | 否 | `auto` | 原生宿主类型：`auto`、`codex` 或 `claude-code`。`auto` 在执行环境中自动探测，两者都可用时优先选 `codex` |
 | `model` | 否 | `auto` | 传递给原生宿主的模型 ID；`auto` 沿用 CLI 默认模型，报告以实测模型为准 |
@@ -262,3 +264,54 @@ report_agent:
 | `CAP_EVAL_USAGE_FILE` | 候选 | 候选自行写出标准用量 JSON 的目标文件路径 |
 | `CAP_EVAL_DIAGNOSTICS_FILE` | 候选 | 可选诊断 JSON，支持 `review_rejections` 和 `first_pass` |
 | `CAP_EVAL_VERDICT_FILE` | 验收 | 验收脚本写出判决 JSON 的目标文件路径（如 `{"verdict": "pass"}`） |
+
+### 直接引用已有候选（无需复制）
+
+```yaml
+profile: default
+skills:
+  - D:/code/my-skills/fsdp/SKILL.md
+  - ../another-repo/skills/training
+workflows:
+  - name: fsdp-workflow
+    path: D:/code/my-workflows/train.py
+baseline: true
+tasks: ./tasks
+verifier: ./verify.py
+```
+
+任意已有仓库中的 Skill 目录或 SKILL.md 文件均可直接引用；Skill 会连同目录中的配套资源一起冻结归档。Workflow 可直接引用已有 Python 入口脚本，框架校验其内容摘要；多文件 Workflow 的额外依赖仍需要按运行环境配置。相对路径以 eval.yaml 所在目录为准，绝对路径和用户主目录缩写 `~` 也支持。Windows 建议使用正斜杠。
+
+### Workflow 黑盒执行协议（推荐）
+
+Workflow 不需要引入 CapEval SDK，也不必读取 CAP_EVAL_* 环境变量。按其原始启动方式填写命令：
+
+```yaml
+workflows:
+  - name: original
+    command: ["python", "../workflow-repo/run.py", "--task", "{prompt}", "--output", "{workspace}"]
+  - name: shell-agent
+    command: ["bash", "../workflow-repo/run.sh"]
+    stdin: prompt
+  - name: file-driven
+    command: ["node", "../workflow-repo/index.js"]
+    prompt_file: inputs/task.md
+  - name: env-driven
+    command: ["python", "../workflow-repo/entry.py"]
+    env:
+      TASK_FILE: "{prompt}"
+      OUTPUT_DIR: "{workspace}"
+```
+
+| 适配项 | 含义 |
+| --- | --- |
+| command | 原始命令的参数数组，不经过额外 shell 解释。可执行程序应安装在所选环境中；python/python3 使用当前 Python（Docker 内 python3）。 |
+| {prompt} | 当前题目 Markdown 文件路径（本机或容器内路径） |
+| {prompt_text} | 整个题目文本，作为单独一个命令参数（长题目优先用文件或 stdin） |
+| {workspace} | 当前试次可写工作区；候选启动时默认工作目录即为此目录 |
+| stdin: prompt | 将题目原文通过标准输入送入命令 |
+| prompt_file: task.md | 在工作区生成原脚本期望的输入文件；禁止覆盖题目已有 fixture |
+| env | 将自定义、非凭证且非运行时保留的环境变量映射到路径或常量；仅候选可见 |
+| path | 旧的 Python 脚本简写，保持兼容 |
+
+命令参数中存在的入口文件会按项目路径解析并记录内容摘要；Docker/SSH 执行时映射这些已识别的文件。将路径作为单独参数传入（例如 --config 后接路径），不要使用 --config=路径；多文件依赖需要预装到所选镜像或使用已配置的挂载。本机运行仍然是可信开发模式而非安全隔离。Workflow 无须自行输出 verdict，独立验收器判断交付是否达标。模型用量由支持的宿主 API 中继或可用的原生日志计量；没有可靠计量时不将 Token 当作零。

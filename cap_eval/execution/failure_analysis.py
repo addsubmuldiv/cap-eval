@@ -177,7 +177,7 @@ def analyze_failures(run_dir, manifest, args):
             host = stack.enter_context(host.session(interactive=sys.stdin.isatty()))
         for slot in slots(manifest):
             attempts = read_attempts(run_dir, manifest, slot)
-            if not attempts or attempts[-1].verdict not in ("fail", "infra_error"):
+            if not attempts or attempts[-1].verdict not in ("fail", "infra_error", "verification_error"):
                 continue
             attempt = attempts[-1]
             data = analysis_input(attempt.path, attempt.record)

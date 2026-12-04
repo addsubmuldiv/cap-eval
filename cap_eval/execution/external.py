@@ -40,7 +40,7 @@ def prepare_import(records: list, manifest: dict, run_dir: Path, envelope_dir: P
     for result in records:
         if (not isinstance(result, dict) or not isinstance(result.get("verdict"), str)
                 or result["verdict"] not in VERDICTS):
-            raise EvalError("Imported record must contain a verdict of pass, fail, pending, or infra_error")
+            raise EvalError("Imported record must contain a verdict of pass, fail, pending, verification_error, or infra_error")
         if result.get("manifest_fingerprint", manifest["fingerprint"]) != manifest["fingerprint"]:
             raise EvalError("Imported record refers to a different manifest")
         slot = known_slot(manifest, result.get("task_id"), result.get("candidate_id"), result.get("repeat"))

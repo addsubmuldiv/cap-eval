@@ -346,7 +346,7 @@ def run_reviewer(task, context, timeout, candidate_isolation):
         message = latest_review_message(stdout, reviewer["agent"])
         return verified(assess_message(message, delivered, checks, original), "reviewer"), execution, usage
     except (EvalError, OSError, ValueError, RecursionError) as error:
-        return verified({"verdict": "infra_error", "reason": str(error)}, "runner"), execution, usage
+        return verified({"verdict": "verification_error", "reason": str(error)}, "runner"), execution, usage
     finally:
         temporary.close()
         execution["duration_seconds"] = round(time.monotonic() - started, 3)

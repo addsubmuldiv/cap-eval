@@ -24,7 +24,7 @@ class TerminalProgress:
                 self.counts["retries"] += 1
             counts = self.counts
             summary = (f"{counts['completed']}/{self.total}  pass {counts['pass']}  fail {counts['fail']}  "
-                       f"infra {counts['infra_error']}  pending {counts['pending']}  "
+                       f"infra {counts['infra_error']}  verifier {counts['verification_error']}  pending {counts['pending']}  "
                        f"retry {counts['retries']}  reused {counts['reused']}")
             if event in ("phase", "retry", "waiting"):
                 slot = fields["slot"]

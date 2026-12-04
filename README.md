@@ -32,9 +32,22 @@ python -m pip install -e ".[ssh]"
 
 ## 快速上手：一次评测中比较 Skill、Workflow 和裸 Agent
 
+### 0. 一次性设置软件运行环境（可选，但推荐）
+
+负责评测基础设施的人只需配置一次。已登录 Codex / Claude Code 的可信本机环境可以直接使用内置 `local-auto`；正式隔离评测应由管理员配置 Linux Docker 和 API 凭证。
+
+```sh
+cap-eval config init
+cap-eval config show
+cap-eval config use local-codex  # 或 local-claude / local-api / 自定义 Profile
+cap-eval config check
+```
+
+软件配置默认保存在 `~/.cap-eval/config.yaml`（Windows 为用户主目录下同名文件），编辑该文件即可统一更换模型、凭证模式、容器和机器。评测项目不需要重复填写这些参数。API Key 留在宿主环境，订阅凭证由 CLI 登录管理。详见 [软件 Profile 配置](docs/software-profiles.md)。
+
 ### 1. 创建 Skill 对照项目
 
-本机安装 Codex 或 Claude Code，并先登录任一 CLI。以下模板默认使用可信本机订阅，不需要额外 API Key 或 Docker。若已配置模型 API Key，则可使用宿主 API 中继。
+如果基础设施已经配置好，直接创建项目即可。未配置时，内置默认使用可信本机模式；安装并登录 Codex 或 Claude Code，即可使用订阅，也可以使用已配置的宿主 API。
 
 ```sh
 cap-eval init my-eval --template skill
@@ -45,10 +58,18 @@ cd my-eval
 
 ### 2. 修改评测内容
 
-- `skills/word-count/`：示例 Skill，换成你想测的 Skill（目录包含 SKILL.md）；在 `eval.yaml` 的 `skills` 中添加多个候选。
+- `skills/word-count/`：仅是示例。直接在 `eval.yaml` 中填写现有 Skill 的目录或 SKILL.md 路径即可，无需复制；Workflow 同样可直接引用已有 Python 脚本。
 - `tasks/<id>/prompt.md`：每道题的提示，`workspace/` 是可选初始文件。缺少 prompt.md 会报错。
 - `verify.py`：统一验收脚本，将 pass/fail 和证据写入约定的 JSON 文件。根据实际题目修改它。
-- `eval.yaml`：`baseline: true` 加入裸 Agent；可取消注释 `workflows` 增加 Workflow 候选，显式指定 `harness` 与 `model` 控制模型条件。调用模型的自定义 Workflow 需要按用量指南配置计量，否则不能比较其 Token 效率。
+- `eval.yaml`：`baseline: true` 添加裸 Agent，可取消注释 `workflows` 加入 Workflow；`profile: default` 自动继承软件配置，不必重复指定模型或凭证。自定义 Workflow 仍需按其实际情况提供模型用量。
+
+已有 Workflow 无需修改源代码：直接填写原有执行命令。CapEval 会替换任务与工作区占位符，支持命令行参数、stdin、固定输入文件以及自定义环境变量映射。
+
+```yaml
+workflows:
+  - name: existing-workflow
+    command: ["python", "../workflow-repo/main.py", "--task", "{prompt}", "--output", "{workspace}"]
+```
 
 ### 3. 预检并执行
 
@@ -57,9 +78,9 @@ cap-eval check
 cap-eval run -o runs/my-eval
 ```
 
-预检展示候选、题目、凭证、运行机器和 `候选数 × 题目数 × 重复次数`。如果没配置 API Key 且已登录本机 CLI，确认 `trusted_local_subscription: true`（仅可信本机开发）。运行结束直接打开 `runs/my-eval/report-latest.md`，无需再运行 `report`。
+预检展示候选、题目、请求模型（MODEL）、计费模式（BILLING）、计量方式（METERING）、运行环境和评测规模；使用登录订阅时选择可信本机 Profile。评测结束后直接打开 `runs/my-eval/report-latest.md`，不需要额外运行 `report`。
 
-本次报告优先展示通过数、总 Token、候选总耗时及各维度领先者；仅在同一批计划试验完整、条件无硬冲突时判断任务能力；唯一有通过记录的候选直接胜出，多种有效方案还需根据完整资源指标判断综合胜者或取舍。Token 未观测不当作零；本机结果明确标为探索性观测，正式受控对比仍需要严格隔离和计量证据。
+报告按候选逐一描述通过题数、有效验收数、总 Token 和候选总耗时，分别给出有可比证据的指标名次。不设指标权重、不提供综合胜者或选择建议；原始总消耗包含失败和重试，缺失用量不当作零。可信本机结果明确标为探索性观测。
 
 ### 其他可选模板
 
@@ -72,6 +93,22 @@ cap-eval run -o runs/my-eval
 | `manual` | 人工验收，报告给出 judge 命令 |
 
 没有模型 CLI 时，可把第 1 步替换为 `cap-eval init my-eval --template script`，不改文件即可看到两候选实际通过与失败的对照报告。详见 [模板指南](cap_eval/templates/README.md)、[真实 FSDPTraining 历史案例](examples/fsdp-onboarding/README.md)。
+
+## 常用操作速查
+
+| 我想做什么 | 在哪里修改或执行 |
+| --- | --- |
+| 增加或更换 Skill | eval.yaml 的 skills，直接填写已有 SKILL.md 路径 |
+| 更换 Workflow | eval.yaml 的 workflows，填写原始 command |
+| 加入裸 Agent 对照 | baseline: true |
+| 增加题目 | tasks/ 下新增题目目录和 prompt.md，可附 workspace/ |
+| 设置验收标准 | verifier（Python 脚本或独立 Agent rubric） |
+| 更换模型、订阅、镜像或机器 | cap-eval config show；修改软件配置并选择 Profile |
+| 查验评测环境 | cap-eval check |
+| 开始评测 | cap-eval run |
+| 查看最新报告 | report-latest.md（CLI 直接返回此路径） |
+
+如果验收脚本报错，试次记为 verification_error，而不是候选失败；不会自动重跑候选。终端会给出错误原因和 stderr 日志路径。修复验收器后用新输出目录重新评测。若选定范围内所有试次都因异常或缺失而无法形成有效验收，run 返回退出码 2；已完成验收但候选全部 fail 不属于程序异常。人工待验收属于正常流程。
 
 ## 功能与平台
 

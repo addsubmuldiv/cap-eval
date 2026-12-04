@@ -103,12 +103,12 @@ def test_regenerated_markdown_uses_next_filename(tmp_path, capsys):
     config = sample(tmp_path)
     run = tmp_path / "run"
     assert main(["run", str(config), "-o", str(run)]) == 0
-    assert Path(capsys.readouterr().out.strip()) == run / "report.md"
+    assert Path(capsys.readouterr().out.strip()) == run / "report-latest.md"
     original = run / "report.md"
     original.write_text("# Earlier report\n", encoding="utf-8")
 
     assert main(["report", str(run)]) == 0
-    assert Path(capsys.readouterr().out.strip()) == run / "report-2.md"
+    assert Path(capsys.readouterr().out.strip()) == run / "report-latest.md"
     assert (run / "report-2.md").is_file()
     assert original.read_text(encoding="utf-8") == "# Earlier report\n"
 
@@ -228,13 +228,13 @@ def test_configured_agent_authors_markdown_from_template_and_report_data(tmp_pat
     monkeypatch.setattr(command_sandbox, "run_docker_phase", docker)
     monkeypatch.setattr(report, "markdown", legacy_formatter)
     assert main(["run", str(config), "-o", str(run)]) == 0
-    assert Path(capsys.readouterr().out.strip()) == run / "report-2.md"
+    assert Path(capsys.readouterr().out.strip()) == run / "report-latest.md"
     assert (run / "report-2.md").read_text(encoding="utf-8") == drafts[-1]
     assert (run / "report-renderer-2.py").read_text(encoding="utf-8") == "print('sample script')\n"
     assert (run / "report.md").read_text(encoding="utf-8") == "# Earlier Markdown\n"
     assert (run / "report-renderer.py").read_text(encoding="utf-8") == "# Earlier script\n"
     assert main(["report", str(run)]) == 0
-    assert Path(capsys.readouterr().out.strip()) == run / "report-2.md"
+    assert Path(capsys.readouterr().out.strip()) == run / "report-latest.md"
     assert not (run / "report-3.md").exists()
     assert len(prompts) == 2
     author = read_json(run / "report-author.json")

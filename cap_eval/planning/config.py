@@ -90,6 +90,34 @@ def command(value, label: str) -> list[str] | None:
     return value
 
 
+def workflow_input(value, label):
+    """Launch-side adaptation; the candidate need not import CapEval."""
+    if not isinstance(value, dict) or value.keys() - {"stdin", "prompt_file", "env"}:
+        raise EvalError(f"{label} accepts stdin, prompt_file and env")
+    result = dict(value)
+    if "stdin" in result and result["stdin"] != "prompt":
+        raise EvalError(f"{label}.stdin must be prompt")
+    if "prompt_file" in result:
+        name = nonempty(result["prompt_file"], f"{label}.prompt_file")
+        if any(not SAFE_ID.fullmatch(part) or part.endswith(".") or PureWindowsPath(part).is_reserved()
+               for part in name.split("/")):
+            raise EvalError(f"{label}.prompt_file must be a safe workspace-relative file path (e.g. task.md or inputs/task.md)")
+    if "env" in result:
+        env = result["env"]
+        if not isinstance(env, dict):
+            raise EvalError(f"{label}.env must map environment names to string values")
+        protected = {"PATH", "PATHEXT", "HOME", "USERPROFILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR", "SYSTEMROOT", "COMSPEC", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY"}
+        for name, val in env.items():
+            if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name)
+                    or not isinstance(val, str) or any(c in val for c in "\r\n\0")
+                    or name.upper() in protected or name.upper().startswith(("CAP_EVAL_", "XDG_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "GOOGLE_"))
+                    or re.search(r"(?i)(api[_-]?key|token|password|secret|credential|auth)", name)):
+                raise EvalError(f"{label}.env accepts non-credential, non-runtime environment variables with single-line string values")
+            if "{prompt_text}" in val:
+                raise EvalError(f"{label}.env: use {{prompt}} for a prompt file, not prompt_text")
+    return result
+
+
 def expand_root(arg: str, config_dir: Path) -> str:
     return arg.replace("{config_dir}", str(config_dir)).replace("{root}", str(config_dir))
 
@@ -447,6 +475,10 @@ def load_candidates(config: dict, config_dir: Path, backends: set[str], sources:
                 candidate[field] = entry[field]
         if "harness" in entry:
             candidate["harness"] = nonempty(entry["harness"], f"{candidate_id} harness")
+        if "workflow_input" in entry:
+            if entry.get("kind") != "workflow":
+                raise EvalError(f"{candidate_id}.workflow_input requires kind: workflow")
+            candidate["workflow_input"] = workflow_input(entry["workflow_input"], f"{candidate_id}.workflow_input")
         if compact and entry.get("prompt_stdin"):
             candidate["prompt_stdin"] = True
             if entry.get("credential_mode") == "subscription":
@@ -476,7 +508,7 @@ def load_plan(path: Path) -> Plan:
     path = path.resolve()
     config = load_mapping(path)
     from .quickstart import is_compact, preflight
-    if is_compact(config):
+    if is_compact(config) or "profile" in config:
         return preflight(config, path.parent, config_path=path).require_plan()
     return build_plan(config, path.parent, config_path=path)
 

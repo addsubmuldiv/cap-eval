@@ -1,0 +1,230 @@
+"""Machine-local reusable defaults; business inputs are never stored here."""
+from __future__ import annotations
+
+from copy import deepcopy
+import os
+from pathlib import Path
+import re
+
+import yaml
+
+from ..accounting.usage import usage_settings
+from ..storage import EvalError, write_text
+from .config import SAFE_ID, load_mapping
+
+PROFILE_FIELDS = {"harness", "model", "runtime", "credential_mode", "trusted_local_subscription", "machines", "image",
+                  "mounts", "env", "init_shell", "shm_size", "pids_limit", "tmpfs_exec", "usage", "pricing", "defaults",
+                  "resource_wait_seconds", "cache_policy", "reviewer"}
+REVIEWER_FIELDS = {"agent", "model", "runtime", "usage", "credential_mode"}
+BUILTIN = {
+    "default_profile": "local-auto",
+    "profiles": {
+        "local-auto": {"harness": "auto", "model": "auto", "runtime": "local", "credential_mode": "auto",
+                       "trusted_local_subscription": True, "reviewer": {"agent": "auto", "model": "auto"},
+                       "defaults": {"verifier_timeout_seconds": 600}},
+        "local-codex": {"harness": "codex", "model": "auto", "runtime": "local", "credential_mode": "subscription",
+                        "reviewer": {"agent": "codex", "model": "auto"}, "defaults": {"verifier_timeout_seconds": 600}},
+        "local-claude": {"harness": "claude-code", "model": "auto", "runtime": "local", "credential_mode": "subscription",
+                         "reviewer": {"agent": "claude-code", "model": "auto"}, "defaults": {"verifier_timeout_seconds": 600}},
+        "local-api": {"harness": "auto", "model": "auto", "runtime": "local", "credential_mode": "api",
+                      "reviewer": {"agent": "auto", "model": "auto"}, "defaults": {"verifier_timeout_seconds": 600}},
+        "docker-linux": {"harness": "codex", "model": "auto", "runtime": "docker", "credential_mode": "api",
+                         "machines": ["local"], "image": "eval-review:v1",
+                         "reviewer": {"agent": "codex", "model": "auto"}, "defaults": {"verifier_timeout_seconds": 600}},
+    },
+}
+
+
+def config_path():
+    override = os.environ.get("CAP_EVAL_CONFIG")
+    return Path(override).expanduser().resolve() if override else Path.home() / ".cap-eval" / "config.yaml"
+
+
+def mapping(value, name):
+    if not isinstance(value, dict) or any(not isinstance(k, str) for k in value):
+        raise EvalError(f"{name} must be a mapping")
+    return value
+
+
+def reject_fields(value, allowed, name):
+    if unknown := value.keys() - allowed:
+        raise EvalError(f"Unknown {name} fields: {', '.join(sorted(unknown))}. Software profiles accept infrastructure defaults only.")
+
+
+def mode_value(value, name):
+    if value not in ("auto", "api", "subscription"):
+        raise EvalError(f"{name} must be auto, api, or subscription")
+    return value
+
+
+def validate_profile(profile, name):
+    p = mapping(profile, f"Profile {name}")
+    reject_fields(p, PROFILE_FIELDS, f"profile {name}")
+    runtime = p.get("runtime", "docker" if p.get("image") else "local")
+    if runtime not in ("local", "docker"):
+        raise EvalError(f"{name}.runtime must be local or docker")
+    mode = mode_value(p.get("credential_mode", "auto"), f"{name}.credential_mode")
+    if runtime == "docker" and (not isinstance(p.get("image"), str) or not p["image"].strip()):
+        raise EvalError(f"{name}: Docker runtime requires image")
+    if runtime == "local" and (p.get("image") or p.get("machines", ["local"]) != ["local"]):
+        raise EvalError(f"{name}: local runtime cannot declare image or remote machines")
+    if runtime == "docker" and (mode == "subscription" or p.get("trusted_local_subscription")):
+        raise EvalError(f"{name}: subscription reuse is only allowed in trusted local mode")
+    if "trusted_local_subscription" in p and type(p["trusted_local_subscription"]) is not bool:
+        raise EvalError(f"{name}.trusted_local_subscription must be boolean")
+    if mode == "subscription" and p.get("trusted_local_subscription") is False:
+        raise EvalError(f"{name}: subscription mode conflicts with trusted_local_subscription: false")
+    if mode == "api" and p.get("trusted_local_subscription") is True:
+        raise EvalError(f"{name}: API mode conflicts with trusted_local_subscription: true")
+    for key in ("harness",):
+        if key in p and p[key] not in ("auto", "codex", "claude-code"):
+            raise EvalError(f"{name}.{key} must be auto, codex, or claude-code")
+    usage_settings(p.get("usage", {}))
+    if "env" in p:
+        for key, val in mapping(p["env"], f"{name}.env").items():
+            if re.search(r"(?i)(token|secret|password|credential|auth|api[_-]?key)", key):
+                raise EvalError(f"{name}.env: credential {key} belongs in the host environment, not a profile")
+            if not isinstance(val, str):
+                raise EvalError(f"{name}.env values must be strings")
+    if "defaults" in p:
+        reject_fields(mapping(p["defaults"], f"{name}.defaults"), {"cards", "timeout_seconds", "verifier_timeout_seconds"}, f"{name}.defaults")
+    reviewer = mapping(p.get("reviewer", {}), f"{name}.reviewer")
+    reject_fields(reviewer, REVIEWER_FIELDS, f"{name}.reviewer")
+    if "agent" in reviewer and reviewer["agent"] not in ("auto", "codex", "claude-code"):
+        raise EvalError(f"{name}.reviewer.agent must be auto, codex, or claude-code")
+    if "runtime" in reviewer and reviewer["runtime"] != runtime:
+        raise EvalError(f"{name}.reviewer.runtime must match the profile runtime")
+    if "credential_mode" in reviewer:
+        reviewer_mode = mode_value(reviewer["credential_mode"], f"{name}.reviewer.credential_mode")
+        if runtime == "docker" and reviewer_mode == "subscription":
+            raise EvalError(f"{name}: reviewer subscription requires trusted local mode")
+    usage_settings(reviewer.get("usage", {}))
+    return p
+
+
+def load_software(path=None):
+    path = path or config_path()
+    if not path.exists():
+        return deepcopy(BUILTIN), False
+    data = load_mapping(path)
+    reject_fields(data, {"default_profile", "profiles"}, "software config")
+    profiles = mapping(data.get("profiles"), "profiles")
+    if not profiles:
+        raise EvalError("Software config needs at least one profile")
+    for name, profile in profiles.items():
+        if not SAFE_ID.fullmatch(name) or name in ("none", "default"):
+            raise EvalError(f"Invalid/reserved profile name: {name}")
+        validate_profile(profile, name)
+    default = data.get("default_profile")
+    if not isinstance(default, str) or default not in profiles:
+        raise EvalError("default_profile must name a configured profile")
+    return data, True
+
+
+def selected_profile(data, selected):
+    name = data["default_profile"] if selected in (None, "default") else selected
+    if not isinstance(name, str) or name not in data["profiles"]:
+        raise EvalError(f"Unknown profile {name!r}; run cap-eval config show to list configured profiles")
+    return name, deepcopy(data["profiles"][name])
+
+
+def apply_credential(target, mode):
+    usage = dict(target.get("usage", {}))
+    if mode == "subscription":
+        if usage.get("metering") or usage.get("billing") not in (None, "subscription"):
+            raise EvalError("Subscription profile conflicts with API metering/billing")
+        usage["billing"] = "subscription"
+    elif mode == "api":
+        if usage.get("billing") == "subscription":
+            raise EvalError("API profile conflicts with subscription billing")
+        usage.setdefault("billing", "api")
+    if usage:
+        target["usage"] = usage
+
+
+def merge_config(project, override=None, *, path=None):
+    """Explicit compact project fields override defaults; full configs remain explicit."""
+    from .quickstart import is_compact
+    requested = override if override is not None else project.get("profile")
+    business = {k: deepcopy(v) for k, v in project.items() if k != "profile"}
+    if requested == "none":
+        return business, None
+    if not is_compact(business):
+        if requested is not None:
+            raise EvalError("Profiles are supported for compact YAML only. Full YAML already defines its execution conditions; use profile: none.")
+        return business, None
+    path = path or config_path()
+    if requested is None and not path.exists():
+        return business, None  # preserve legacy configs when no software settings exist
+    data, _ = load_software(path)
+    name, profile = selected_profile(data, requested)
+    validate_profile(profile, name)
+    runtime = profile.pop("runtime", "docker" if profile.get("image") else "local")
+    mode = profile.pop("credential_mode", "auto")
+    reviewer = profile.pop("reviewer", {})
+    reviewer_mode = reviewer.pop("credential_mode", mode)
+    # An explicitly supplied image is a project-level switch to Docker, including
+    # for legacy projects. Do not carry local subscription settings into it.
+    if business.get("image") and runtime == "local":
+        runtime = "docker"
+        mode = reviewer_mode = "api"
+        reviewer.pop("runtime", None)
+    if business.get("trusted_local_subscription") is False and mode == "subscription":
+        mode = "api"
+    if business.get("trusted_local_subscription") is False and reviewer_mode == "subscription":
+        reviewer_mode = "api"
+    defaults = deepcopy(profile)
+    if "pricing" in defaults and isinstance(defaults["pricing"], str) and defaults["pricing"] not in ("official", "litellm"):
+        defaults["pricing"] = str((path.parent / defaults["pricing"]).resolve())
+    defaults["trusted_local_subscription"] = runtime == "local" and (
+        mode == "subscription" or (mode == "auto" and defaults.get("trusted_local_subscription", False))
+        or (isinstance(business.get("verifier"), dict) and reviewer_mode == "subscription"))
+    # Only native candidates are automatically authenticated by the native harness.
+    if business.get("skills") or business.get("baseline") is True:
+        if runtime == "docker" and defaults.get("usage", {}).get("billing") == "subscription" and business.get("image"):
+            defaults["usage"].pop("billing")
+        apply_credential(defaults, mode)
+    merged = {**defaults, **business}
+    for field in ("defaults", "usage", "env"):
+        if field in business and isinstance(business[field], dict) and isinstance(defaults.get(field), dict):
+            merged[field] = {**defaults[field], **business[field]}
+    # Business rubric/tools/skills remain project owned; only reviewer infrastructure is inherited.
+    if isinstance(business.get("verifier"), dict):
+        reviewer_defaults = {"agent": profile.get("harness", "auto"), "model": profile.get("model", "auto"), "runtime": runtime, **reviewer}
+        if runtime == "docker" and reviewer_defaults.get("usage", {}).get("billing") == "subscription" and business.get("image"):
+            reviewer_defaults["usage"].pop("billing")
+        apply_credential(reviewer_defaults, reviewer_mode)
+        supplied = business["verifier"]
+        merged["verifier"] = {**reviewer_defaults, **supplied}
+        if isinstance(supplied.get("usage"), dict) and isinstance(reviewer_defaults.get("usage"), dict):
+            merged["verifier"]["usage"] = {**reviewer_defaults["usage"], **supplied["usage"]}
+    # Never implicitly permit subscription in a container. Users may explicitly select a compatible profile.
+    if merged.get("image") and merged.get("trusted_local_subscription"):
+        raise EvalError("Effective config mixes Docker with trusted local subscription. Select an API/Docker profile or override trusted_local_subscription: false and API billing.")
+    if not merged.get("image") and merged.get("machines", ["local"]) != ["local"]:
+        raise EvalError("Remote execution requires a Docker image; choose a Docker profile.")
+    return merged, name
+
+
+def init_software(path=None):
+    path = path or config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write("# CapEval infrastructure defaults. Keep secrets in environment variables or CLI login.\n"
+                         "# docker-linux is an example: build/pull its image and set machines before selecting it.\n")
+            yaml.safe_dump(deepcopy(BUILTIN), stream, sort_keys=False, allow_unicode=True)
+    except FileExistsError as error:
+        raise EvalError(f"Software config already exists: {path}; edit it instead") from error
+    return path
+
+
+def use_profile(name, path=None):
+    path = path or config_path()
+    config, exists = load_software(path)
+    if not exists:
+        raise EvalError("Run cap-eval config init first")
+    selected, _ = selected_profile(config, name)
+    config["default_profile"] = selected
+    write_text(path, yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
+    return selected

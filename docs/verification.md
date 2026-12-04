@@ -55,7 +55,8 @@ Path(os.environ["CAP_EVAL_VERDICT_FILE"]).write_text(
 ### 判决状态与可信度
 
 - **`pass` / `fail`**：有效验收结果，计入通过率分母。
-- **`infra_error`**：环境或验收基础设施异常（如脚本崩溃、超时、缺失 verdict），不计入通过率分母，可通过 `infra_retries` 或 `--retry-infra` 重跑。
+- **`infra_error`**：基础设施故障或验收器显式报告可恢复环境错误，不计入有效通过率；允许按重试策略重跑。
+- **`verification_error`**：验收器异常退出、超时、未提供有效 verdict，不计入有效通过率，也不自动重跑候选。
 - **`pending`**：待人工复核，后续通过 `cap-eval judge` 补录最终结果。
 - **`evidence_trust`**：验收器可标注证据来源为 `independent`（独立验算）、`mixed` 或 `cooperative`（依赖候选自身回执）。
 
@@ -171,3 +172,5 @@ cap-eval import runs/external results.json
 ```
 
 其中 `native_usage` 中的文件路径相对于导入文件所在目录，导入时会随记录一起归档。
+
+验收器执行异常（退出码异常、判决文件缺失或无效、超时）记为 `verification_error`，不是候选失败。不会自动重跑候选，CLI 和报告给出归档日志；只有显式报告 `infra_error` 或基础设施故障才走原有重试逻辑。

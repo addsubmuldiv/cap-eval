@@ -10,7 +10,7 @@ from ..storage import EvalError, now, read_json, write_json
 from ..accounting.usage import route_usage, unknown_usage, validate_usage
 
 
-VERDICTS = {"pass", "fail", "pending", "infra_error"}
+VERDICTS = {"pass", "fail", "pending", "infra_error", "verification_error"}
 VALID_VERDICTS = {"pass", "fail"}
 ATTEMPT_NAME = re.compile(r"attempt-(\d{4,})")
 

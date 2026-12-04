@@ -1,17 +1,15 @@
-# One evaluation: a Skill against the same native Agent without the Skill.
-# Replace the example Skill directory, task prompts, and verifier with your own.
+# Point to an existing Skill directory or SKILL.md file; no copying needed.
+# Both absolute paths and paths relative to this YAML are supported.
+# Replace the tasks and acceptance script with your own.
+# Runtime/model/credentials are managed by cap-eval config.
+profile: default
 skills:
   - ./skills/word-count
 baseline: true
-harness: auto # codex or claude-code, auto detects installed CLI
-model: auto
-# Trusted local only: reuse a logged-in CLI if no host API key is available.
-# Remove this option when using Docker or when requiring provider API metering.
-trusted_local_subscription: true
-# Optional third candidate; replace with your own workflow script.
+# Workflows can also reference an existing external Python script.
 # workflows:
 #   - name: workflow
-#     path: ./workflow.py
+#     command: ["python", "./workflow.py", "--task", "{prompt}", "--output", "{workspace}"]
 tasks: ./tasks
 verifier: ./verify.py
 repeats: 1

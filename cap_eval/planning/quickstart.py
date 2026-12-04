@@ -12,12 +12,12 @@ import subprocess
 import sys
 
 from ..sandbox.command_sandbox import IMAGE, apply_init_shell, checked_docker, probe_options
-from .config import Plan, SCHEMA_VERSION, bounded_int, build_plan, entries, load_mapping, nonempty, normalize_sandbox
+from .config import Plan, SCHEMA_VERSION, bounded_int, build_plan, entries, load_mapping, nonempty, normalize_sandbox, command, command_files, workflow_input
 from ..native_harness import skill_name, subscription_file
 from ..accounting.metering import _gateway
 from ..sandbox.remote_docker import parse_remote_host
 from ..sandbox import resource_pool
-from ..storage import EvalError, path_digest
+from ..storage import EvalError, path_digest, json_digest
 from ..accounting.usage import usage_settings
 
 
@@ -28,6 +28,7 @@ COMPACT_FIELDS = {
     "verifier_inputs", "cache_policy", "trusted_local_subscription", "resource_wait_seconds", "metrics",
     "report_columns", "report_agent", *CONTAINER_OPTIONS,
 }
+_UNRESOLVED_PROFILE = object()
 BUDGETS = {"cards": 0, "timeout_seconds": 600, "verifier_timeout_seconds": 60}
 HARNESSES = {"codex": ("codex", "openai-relay"), "claude-code": ("claude", "anthropic-relay")}
 
@@ -39,6 +40,9 @@ class Check:
     machines: list[dict] = field(default_factory=list)
     issues: list[dict] = field(default_factory=list)
     plan: Plan | None = None
+    profile_name: str | None = None
+    requested_model: str | None = None
+    reviewer: dict | None = None
     hosts: list[resource_pool.HostStatus] = field(default_factory=list)
     recovery_hosts: list[resource_pool.Host] = field(default_factory=list)
 
@@ -51,7 +55,7 @@ class Check:
         return self.plan
 
     def summary(self):
-        return {key: getattr(self, key) for key in ("candidates", "tasks", "machines", "issues")}
+        return {key: getattr(self, key) for key in ("candidates", "tasks", "machines", "issues", "requested_model", "reviewer")}
 
 
 def is_compact(config):
@@ -59,9 +63,19 @@ def is_compact(config):
 
 
 def existing_path(value, base, field_name, *, directory=False):
-    path = base / nonempty(value, field_name)
+    path = base / Path(nonempty(value, field_name)).expanduser()
     if not (path.is_dir() if directory else path.is_file()):
         raise EvalError(f"{path} does not exist. Set {field_name} to an existing {'directory' if directory else 'file'}.")
+    return path.resolve()
+
+
+def skill_path(value, base, field_name):
+    """Accept either the original Skill directory or its SKILL.md entry point."""
+    path = base / Path(nonempty(value, field_name)).expanduser()
+    if path.name == "SKILL.md" and path.is_file():
+        path = path.parent
+    if not path.is_dir():
+        raise EvalError(f"{path} does not exist or is not a Skill directory. Set {field_name} to an existing Skill directory or its SKILL.md file.")
     return path.resolve()
 
 
@@ -143,12 +157,28 @@ def verifier_command(value, base):
     return ["{python}", entry_path(path, base)]
 
 
-def reviewer_config(value, base, sandbox, check, *, credentials, trusted_local=False):
+def reviewer_config(value, base, sandbox, check, *, credentials, trusted_local=False, preferred_agent=None):
     if set(value) - {"agent", "rubric", "skills", "tools", "model", "usage", "runtime"}:
         raise EvalError("Agent verifier accepts agent, rubric, skills, tools, model, runtime and usage.")
     agent = value.get("agent")
+    if agent == "auto":
+        choices = [kind for kind in HARNESSES if harness_executable(kind, sandbox, check.hosts)]
+        if preferred_agent in choices:
+            choices.remove(preferred_agent)
+            choices.insert(0, preferred_agent)
+        usage = usage_settings(value.get("usage", {}))
+        def ready(kind):
+            if usage.get("format", kind) != kind or usage.get("metering", HARNESSES[kind][1]) != HARNESSES[kind][1]:
+                return False
+            if usage.get("billing") == "subscription":
+                return bool(subscription_file(kind))
+            return relay_ready(HARNESSES[kind][1], usage) or (
+                trusted_local and not sandbox and not usage.get("billing") and bool(subscription_file(kind)))
+        if not choices:
+            raise EvalError("Install Codex or Claude Code for Agent verification; configure the reviewer in your software profile.")
+        agent = next((kind for kind in choices if ready(kind)), choices[0])
     if not isinstance(agent, str) or agent not in HARNESSES:
-        raise EvalError("Use codex or claude-code as the verifier agent.")
+        raise EvalError("Use auto, codex or claude-code as the verifier agent.")
     runtime = value.get("runtime", "docker")
     if runtime not in ("docker", "local"):
         raise EvalError("verifier.runtime must be docker or local.")
@@ -169,7 +199,7 @@ def reviewer_config(value, base, sandbox, check, *, credentials, trusted_local=F
         raise EvalError("verifier.model must be a model ID or auto.")
     skills = value.get("skills", [])
     if not isinstance(skills, list):
-        raise EvalError("verifier.skills must list Skill directories.")
+        raise EvalError("verifier.skills must list Skill directories or SKILL.md paths.")
     tools = value.get("tools", {})
     if not isinstance(tools, dict):
         raise EvalError("verifier.tools must map tool names to Python scripts.")
@@ -180,19 +210,22 @@ def reviewer_config(value, base, sandbox, check, *, credentials, trusted_local=F
     subscription = usage.get("billing") == "subscription"
     if local and trusted_local and not usage.get("metering") and not usage.get("billing"):
         subscription = not relay_ready(meter, usage) and bool(subscription_file(agent))
+    login = "codex login" if agent == "codex" else "claude (sign in)"
     if subscription:
         if not local or not trusted_local or usage.get("metering"):
             raise EvalError("Verifier subscription requires runtime: local and trusted_local_subscription: true, without API metering.")
         usage.update(format=agent, billing="subscription")
         if credentials and not subscription_file(agent):
-            check.issue("verifier.usage", f"Log in to {agent} or configure its subscription credential file.")
+            check.issue("verifier.usage", f"Run {login} to sign in, or select an API profile.")
     else:
         usage.update(format=agent, metering=meter)
         if credentials and not relay_ready(meter, usage):
-            hint = " Or enable trusted_local_subscription: true and verifier.usage.billing: subscription for a logged-in CLI." if local else ""
-            check.issue("verifier.usage", f"Configure host API credentials for the independent {meter} verifier.{hint}")
+            hint = (f" Or run {login} to sign in and use a subscription profile." if local and trusted_local
+                    else f" Or run {login} and select a trusted local subscription profile." if local else "")
+            key = "OPENAI_API_KEY" if agent == "codex" else "ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"
+            check.issue("verifier.usage", f"Configure {key} on the launch host for the independent {meter} verifier.{hint}")
     return {"agent": agent, "model": model, "rubric": str(rubric), "usage": usage,
-            "skills": [str(existing_path(path, base, "verifier.skills", directory=True)) for path in skills],
+            "skills": [str(skill_path(path, base, "verifier.skills")) for path in skills],
             "tools": {name: verifier_command(path, base) for name, path in tools.items()},
             **({"runtime": "local", "credential_mode": "subscription" if subscription else "api"} if local else {})}
 
@@ -298,7 +331,7 @@ def resolve_pool(config, check, existing, connections, options):
         check.recovery_hosts.append(host)
         try:
             status = resource_pool.probe_host(host, frozen or tag, inspect_cards=inspect_cards,
-                                              programs=("python3", "codex", "claude"), sandbox=options)
+                                              programs=("python3", "codex", "claude", *sorted(workflow_programs(config) - {"python3", "codex", "claude"})), sandbox=options)
             if resolved is None:
                 resolved = status.image
             if status.image != resolved:
@@ -366,11 +399,13 @@ def native_template(config, sandbox, check, existing):
             return "subscription"
         if relay_ready(HARNESSES[kind][1], common):
             return "api"
-        if trusted_subscription and subscription_file(kind):
+        if trusted_subscription and not common.get("billing") and subscription_file(kind):
             return "subscription"
         return None
-    harness = next((kind for kind in available if mode(kind)), available[0])
-    credential_mode = prior.get("credential_mode") if frozen == harness and not forced_subscription else None
+    harness = next((kind for kind in available if (bool(subscription_file(kind)) if forced_subscription else mode(kind))), available[0])
+    credential_mode = prior.get("credential_mode") if frozen == harness and common.get("billing") is None else None
+    if credential_mode == "subscription" and not trusted_subscription:
+        credential_mode = None
     credential_mode = credential_mode or mode(harness) or "api"
     binary, meter = HARNESSES[harness]
     argv = ([binary, "-c", 'web_search="disabled"', "exec", "--json", "--skip-git-repo-check",
@@ -409,17 +444,57 @@ def relay_ready(meter, usage):
     return True
 
 
+def workflow_command(value, base, label):
+    argv = command(value, label)
+    if argv is None:
+        raise EvalError(f"{label} must be a nonempty argument list")
+    normalized = []
+    for index, arg in enumerate(argv):
+        if index == 0 and arg in ("python", "python3", "{python}"):
+            normalized.append("{python}")
+            continue
+        # Paths in YAML refer to the project, while the child runs in the trial workspace.
+        # Only whole file arguments are pinned; flags and workspace-relative outputs stay literal.
+        if arg and not arg.startswith("-") and "{" not in arg and "\n" not in arg:
+            try:
+                path = base / Path(arg).expanduser()
+                if path.is_file() and (index != 0 or "/" in arg or "\\" in arg or Path(arg).is_absolute()):
+                    arg = entry_path(path.resolve(), base)
+                elif (index == 1 and argv[0] in ("python", "python3", "{python}", "bash", "sh", "node")
+                      and not Path(arg).is_absolute() and Path(arg).suffix.lower() in (".py", ".sh", ".js", ".mjs", ".cjs")):
+                    raise EvalError(f"Workflow entry file does not exist: {path}")
+            except (OSError, ValueError):
+                pass
+        normalized.append(arg)
+    return normalized
+
+
+def workflow_program(entry):
+    if not isinstance(entry, list) or not entry or not isinstance(entry[0], str):
+        return None
+    program = entry[0]
+    if program in ("{python}", "python", "python3"):
+        return "python3"
+    return program if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", program) else None
+
+
+def workflow_programs(config):
+    entries = config.get("workflows", [])
+    return {program for row in entries if isinstance(row, dict)
+            and (program := workflow_program(row.get("command")))} if isinstance(entries, list) else set()
+
+
 def resolve_candidates(config, base, template, check):
     candidates = []
     skills = config.get("skills", [])
     if not isinstance(skills, (list, dict)):
-        check.issue("skills", "Use a list of directories or a mapping from candidate IDs to directories.")
+        check.issue("skills", "Use a list of Skill directories or SKILL.md paths, or a mapping from candidate IDs to those paths.")
         skills = []
     items = skills.items() if isinstance(skills, dict) else ((None, path) for path in skills)
     for index, (alias, value) in enumerate(items):
         key = f"skills[{index}]"
         try:
-            path = existing_path(value, base, key, directory=True)
+            path = skill_path(value, base, key)
             name = skill_name(path)
             trigger = "$" if template.get("harness") == "codex" else "/"
             candidates.append({**template, "id": name if alias is None else nonempty(alias, f"{key} id"),
@@ -430,26 +505,36 @@ def resolve_candidates(config, base, template, check):
             check.issue(key, error)
     workflows = config.get("workflows", [])
     if not isinstance(workflows, list):
-        check.issue("workflows", "Use a list of name/path mappings.")
+        check.issue("workflows", "Use a list of name/path or name/command mappings.")
         workflows = []
     for index, entry in enumerate(workflows):
         key = f"workflows[{index}]"
-        if not isinstance(entry, dict) or entry.keys() != {"name", "path"}:
-            check.issue(key, "Each workflow requires name and path.")
+        if not isinstance(entry, dict) or entry.keys() - {"name", "path", "command", "stdin", "prompt_file", "env"} or (("path" in entry) == ("command" in entry)):
+            check.issue(key, "Each workflow requires name and exactly one of path or command; optional stdin, prompt_file and env adapt the original input.")
             continue
         try:
-            identifier = nonempty(entry["name"], f"{key}.name")
+            identifier = nonempty(entry.get("name"), f"{key}.name")
         except EvalError as error:
             check.issue(f"{key}.name", error)
             continue
+        field = "path" if "path" in entry else "command"
         try:
-            path = existing_path(entry["path"], base, f"{key}.path")
-            if path.suffix.lower() != ".py":
-                raise EvalError("Use a Python script (.py) for a compact workflow.")
-            candidates.append({"id": identifier, "kind": "workflow", "artifact_ref": artifact_ref(path),
-                               "entry": ["{python}", entry_path(path, base)]})
-        except (OSError, EvalError) as error:
-            check.issue(f"{key}.path", error)
+            if field == "path":
+                path = existing_path(entry["path"], base, f"{key}.path")
+                if path.suffix.lower() != ".py":
+                    raise EvalError("Use a Python script (.py) with path, or command: [program, ...] for other workflows.")
+                argv = ["{python}", entry_path(path, base)]
+                ref = artifact_ref(path)
+            else:
+                argv = workflow_command(entry["command"], base, f"{key}.command")
+                ref = "sha256:" + json_digest({"entry": argv, "files": command_files(argv, base)})[:12]
+            adaptation = workflow_input({k: entry[k] for k in ("stdin", "prompt_file", "env") if k in entry}, key)
+            candidate = {"id": identifier, "kind": "workflow", "artifact_ref": ref, "entry": argv}
+            if field == "command" or adaptation:
+                candidate["workflow_input"] = adaptation
+            candidates.append(candidate)
+        except (OSError, EvalError, ValueError) as error:
+            check.issue(f"{key}.{field}", error)
     if config.get("baseline") is True and template:
         harness = template["harness"]
         candidates.append({**template, "id": f"raw-{harness}", "kind": "native", "artifact_ref": harness})
@@ -484,7 +569,7 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
                     check.issue("usage", "Use an API relay, or enable trusted_local_subscription for trusted local tasks.")
                     warned.add(harness)
             elif credentials and not subscription_file(harness) and harness not in warned:
-                check.issue("credentials", f"Log in to {harness} or configure its subscription credential file.")
+                check.issue("credentials", f"Run {'codex login' if harness == 'codex' else 'claude (sign in)'} to sign in, or select an API profile.")
                 warned.add(harness)
         if not meter:
             continue
@@ -493,8 +578,14 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
             _, names = {"openai-relay": ("openai", "OPENAI_API_KEY"),
                         "anthropic-relay": ("anthropic", "ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"),
                         "gemini-relay": ("gemini", "GOOGLE_API_KEY or GEMINI_API_KEY")}[meter]
-            hint = (" For trusted local native candidates with an already logged-in CLI, set "
-                    "trusted_local_subscription: true in YAML or pass --trusted-local-subscription to cap-eval auto (not available with Docker)." if not sandbox and candidate.get("harness") in HARNESSES else "")
+            hint = ""
+            if not sandbox and candidate.get("harness") in HARNESSES:
+                login = "codex login" if candidate["harness"] == "codex" else "claude (sign in)"
+                if config.get("trusted_local_subscription"):
+                    hint = f" Or run {login} to sign in and select a subscription profile if needed."
+                else:
+                    hint = (f" For trusted local tasks, run {login} and set trusted_local_subscription: true "
+                            "in YAML, select a local subscription profile, or pass --trusted-local-subscription to cap-eval auto.")
             check.issue("credentials", f"Configure {names} and any provider base URL for {meter} on the launch host.{hint}")
             warned.add(meter)
     if sandbox and all_metered:
@@ -583,13 +674,22 @@ def probe_report_agent(check, connections):
 
 
 def preflight(config, base, *, existing=None, only=(), credentials=True, probe_standard=False, connections=None,
-              config_path=None, probe_report=False):
+              config_path=None, probe_report=False, profile_name=_UNRESOLVED_PROFILE):
     check = Check()
+    if profile_name is _UNRESOLVED_PROFILE:
+        from .profiles import merge_config
+        try:
+            config, profile_name = merge_config(config)
+        except (EvalError, OSError, ValueError) as error:
+            check.issue("profile", error)
+            return check
+    check.profile_name = profile_name
     if not is_compact(config):
         try:
             check.plan = build_plan(config, base, config_path=config_path)
             check.candidates = check.plan.manifest["candidates"]
             manifest = check.plan.manifest
+            check.requested_model = manifest.get("model")
             check.tasks = [{"id": task["id"], "timeout_seconds": manifest["timeout_seconds"],
                             "verifier_timeout_seconds": manifest["verifier_timeout_seconds"],
                             "resources": task.get("resources")} for task in manifest["tasks"]]
@@ -606,10 +706,12 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
                        if (match := get_close_matches(key, sorted(COMPACT_FIELDS), n=1, cutoff=0.7))]
         hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
         check.issue("config", f"Unknown compact fields: {', '.join(unknown)}{hint}")
+        return check
     for name in ("baseline", "trusted_local_subscription"):
         if name in config and type(config[name]) is not bool:
             check.issue(name, "Use true or false.")
     model = config.get("model", "auto")
+    check.requested_model = model if isinstance(model, str) else None
     if not isinstance(model, str) or not re.fullmatch(r"[\w./:+-]{1,160}", model):
         check.issue("model", "Use an installed model ID or auto.")
     if "harness" in config and (not isinstance(config["harness"], str) or config["harness"] not in ("auto", *HARNESSES)):
@@ -624,13 +726,30 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
         for issue in check.issues) else {}
     candidates = resolve_candidates(config, base, template, check)
     check.candidates = candidates
+    for candidate in candidates:
+        if "workflow_input" not in candidate:
+            continue
+        adaptation = candidate["workflow_input"]
+        if not sandbox and "image" not in config:
+            program = candidate["entry"][0]
+            if program != "{python}" and not shutil.which(program.replace("{root}", str(base))):
+                check.issue(f"workflows/{candidate['id']}", f"Executable not found: {program}. Install it on the host or select a Docker profile.")
+        if name := adaptation.get("prompt_file"):
+            for task in tasks:
+                if workspace := task.get("workspace"):
+                    target = Path(workspace) / name
+                    if target.exists() or any(parent.is_file() for parent in target.parents if parent.is_relative_to(Path(workspace))):
+                        check.issue(f"tasks/{task['id']}", f"Workflow {candidate['id']} prompt_file would overwrite an existing workspace input: {name}")
     reviewer = None
     try:
         value = config.get("verifier")
         if isinstance(value, dict):
             verifier = None
             reviewer = reviewer_config(value, base, sandbox, check, credentials=credentials,
-                                       trusted_local=config.get("trusted_local_subscription") is True)
+                                       trusted_local=config.get("trusted_local_subscription") is True,
+                                       preferred_agent=template.get("harness"))
+            check.reviewer = {"agent": reviewer["agent"], "model": reviewer["model"],
+                              "credential_mode": reviewer.get("credential_mode", "api")}
             for row in check.tasks:
                 row["verifier"] = reviewer["agent"] + " (agent)"
         else:
@@ -643,12 +762,19 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
     if sandbox and not dynamic and (verifier or reviewer or any(c["kind"] == "workflow" for c in candidates)):
         if not docker_program(sandbox, "python3"):
             check.issue("image", "Install python3 in the evaluation image to run Python Workflows and verifiers.")
+    custom_programs = {program for c in candidates if "workflow_input" in c and (not only or c["id"] in only)
+                       and (program := workflow_program(c["entry"]))}
+    if sandbox and not dynamic:
+        for program in sorted(custom_programs - {"python3"}):
+            if not docker_program(sandbox, program):
+                check.issue("image", f"Install {program} in the evaluation image for the Workflow command.")
     metered = inspect_credentials(candidates, config, sandbox, check, only, credentials=credentials)
     if sandbox:
         sandbox["network"] = "relay" if metered else "none"
     if dynamic and check.hosts:
         required = {HARNESSES[c["harness"]][0] for c in candidates if c.get("harness") and
                     (not only or c["id"] in only)}
+        required.update(custom_programs)
         if reviewer:
             required.add(HARNESSES[reviewer["agent"]][0])
         unavailable = {item.host.address for item in check.hosts if not required.issubset(item.programs)}
@@ -698,6 +824,8 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
     if sandbox:
         expanded["sandbox"] = sandbox
     compact = {"machines": config.get("machines", ["local"])}
+    if profile_name:
+        compact["profile"] = profile_name
     if sandbox:
         compact["image_ref"] = config["image"]
     if template:

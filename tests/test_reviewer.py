@@ -239,7 +239,7 @@ def test_over_budget_tool_never_turns_into_candidate_failure(configured, monkeyp
     run_trials(out, plan)
     record_file, = out.glob("trials/*/*/*/*/record.json")
     record = read_json(record_file)
-    assert record["verdict"] == "infra_error"
+    assert record["verdict"] == "verification_error"
     assert "budget expired" in record["reason"]
 
 

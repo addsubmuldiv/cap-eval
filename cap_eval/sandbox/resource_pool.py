@@ -409,7 +409,7 @@ def probe_host(host, requested_image, *, inspect_cards=False, programs=(), sandb
         raise EvalError("Docker reported a different image ID.")
     found = []
     if programs:
-        if any(name not in ("python3", "codex", "claude") for name in programs):
+        if any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", name) for name in programs):
             raise EvalError("Unsupported runtime probe.")
         script = "for name; do if command -v \"$name\" >/dev/null; then printf '%s\\n' \"$name\"; fi; done"
         from .command_sandbox import apply_init_shell, probe_options

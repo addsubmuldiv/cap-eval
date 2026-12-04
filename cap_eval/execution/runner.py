@@ -89,6 +89,9 @@ def expand_command(argv: list[str], context: ExecutionContext, usage: Path, verd
         replacements["{artifact}"] = context.artifact
     expanded = []
     for argument in argv:
+        if argument == "{prompt_text}" and "workflow_input" in (context.candidate or {}):
+            expanded.append(context.prompt.read_text(encoding="utf-8-sig"))
+            continue
         argument = sys.executable if argument == "{python}" else expand_root(argument, context.config_dir)
         for marker, value in replacements.items():
             argument = argument.replace(marker, str(value))
@@ -190,6 +193,9 @@ def run_command(
                 host_system_env=adapter_options["host_system_env"],
                 home=home,
             )
+            if phase == "candidate":
+                env.update({name: expand_command([value], context, usage, verdict)[0]
+                            for name, value in candidate.get("workflow_input", {}).get("env", {}).items()})
             if subscription:
                 harness = candidate["harness"]
                 auth = subscription_file(harness)
@@ -224,7 +230,8 @@ def run_command(
                         expanded = fixed_codex_relay(expanded, env["OPENAI_BASE_URL"])
                         outcome["argv"] = expanded
             stdin = subprocess.DEVNULL
-            if phase in ("candidate", "reviewer") and (context.candidate or {}).get("prompt_stdin"):
+            if ((phase in ("candidate", "reviewer") and candidate.get("prompt_stdin"))
+                    or (phase == "candidate" and candidate.get("workflow_input", {}).get("stdin") == "prompt")):
                 stdin = resources.enter_context(context.prompt.open("rb"))
             process = subprocess.Popen(
                 expanded, cwd=context.workspace, env=env,
@@ -254,17 +261,20 @@ def run_command(
 
 def collect_verdict(execution: dict, verdict_path: Path) -> dict:
     if execution["status"] != "exited":
-        return {"verdict": "infra_error", "reason": execution.get("reason", "Verifier timed out")}
+        return {"verdict": "verification_error", "reason": execution.get("reason") or f"Verifier {execution['status']}; no verdict"}
+    code = execution.get("returncode")
+    if not verdict_path.is_file():
+        return {"verdict": "verification_error", "reason": f"Verifier exited with code {code}; expected verdict.json was not written"}
     try:
         reported = read_json(verdict_path)
     except EvalError as exc:
-        return {"verdict": "infra_error", "reason": str(exc)}
+        return {"verdict": "verification_error", "reason": f"Verifier exited with code {code}; no valid verdict.json: {exc}"}
     if not isinstance(reported, dict) or reported.get("verdict") not in ("pass", "fail", "infra_error"):
-        return {"verdict": "infra_error", "reason": "Verifier must write pass, fail, or infra_error"}
+        return {"verdict": "verification_error", "reason": f"Verifier exited with code {code}; verdict.json must contain pass, fail, or infra_error"}
     if reported["verdict"] != "infra_error":
         expected_codes = (0, 1) if reported["verdict"] == "fail" else (0,)
-        if execution["returncode"] not in expected_codes:
-            return {"verdict": "infra_error", "reason": f"Verifier exited with code {execution['returncode']}"}
+        if code not in expected_codes:
+            return {"verdict": "verification_error", "reason": f"Verifier exited with code {code}; inconsistent verdict.json"}
     return checked_verdict_metrics(reported)
 
 
@@ -413,6 +423,12 @@ def prepare_attempt(run_dir: Path, directory: Path, task: dict, plan: Plan, slot
     if suffix := candidate.get("prompt_suffix"):
         with prompt.open("a", encoding="utf-8") as stream:
             stream.write("\n" + suffix + "\n")
+    if name := candidate.get("workflow_input", {}).get("prompt_file"):
+        target = paths["workspace"] / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Never overwrite a task fixture. The task workspace was copied from checked inputs.
+        with prompt.open("rb") as source, target.open("xb") as destination:
+            shutil.copyfileobj(source, destination)
     artifact = None
     if pin := candidate.get("artifact"):
         artifact = directory / "artifact"
