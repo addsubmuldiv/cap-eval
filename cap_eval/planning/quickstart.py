@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from difflib import get_close_matches
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -444,10 +444,36 @@ def relay_ready(meter, usage):
     return True
 
 
-def workflow_command(value, base, label):
+def workflow_entry_index(argv):
+    """Recognize a script operand without mistaking inline code or module names for files.
+
+    This is deliberately narrow: arbitrary executables keep their own argument contract.
+    """
+    interpreter = Path(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe")
+    if interpreter not in ("python", "python3", "{python}", "bash", "sh", "node"):
+        return None
+    # Common flags that take no following argument. Unknown options may have their own operands.
+    no_operand = {"python": {"-u", "-B", "-E", "-I", "-O", "-OO", "-s", "-S", "-q", "-v", "-b", "-bb"},
+                  "bash": {"-e", "-u", "-x", "-n"}, "sh": {"-e", "-u", "-x", "-n"},
+                  "node": {"--enable-source-maps", "--no-warnings", "--trace-warnings"}}
+    family = "python" if interpreter in ("python", "python3", "{python}") else interpreter
+    for index, arg in enumerate(argv[1:], 1):
+        if arg == "--":
+            return index + 1 if index + 1 < len(argv) and argv[index + 1] != "-" else None
+        if arg in no_operand[family]:
+            continue
+        if arg.startswith("-"):
+            # Includes -c, -m, -e and runtime-specific options: don't infer their operand.
+            return None
+        return index
+    return None
+
+
+def workflow_command(value, base, label, *, container=False):
     argv = command(value, label)
     if argv is None:
         raise EvalError(f"{label} must be a nonempty argument list")
+    script_index = workflow_entry_index(argv)
     normalized = []
     for index, arg in enumerate(argv):
         if index == 0 and arg in ("python", "python3", "{python}"):
@@ -455,14 +481,23 @@ def workflow_command(value, base, label):
             continue
         # Paths in YAML refer to the project, while the child runs in the trial workspace.
         # Only whole file arguments are pinned; flags and workspace-relative outputs stay literal.
-        if arg and not arg.startswith("-") and "{" not in arg and "\n" not in arg:
+        # Literal braces are legal in paths (including Windows sandbox folders). Only
+        # recognized CapEval placeholders have deferred, per-trial meanings.
+        project_path = "{root}" in arg or "{config_dir}" in arg
+        deferred = any(marker in arg for marker in ("{workspace}", "{prompt}", "{prompt_text}",
+                                                      "{attempt_dir}", "{usage}", "{verdict}", "{artifact}"))
+        if index == script_index and arg != "-" and not deferred:
+            path = base / Path(arg.replace("{root}", str(base)).replace("{config_dir}", str(base))).expanduser()
+            # A container can have an absolute entry path inside its image, which need not
+            # exist on the launch host. Relative project entries and local entries must exist.
+            absolute = Path(arg).expanduser().is_absolute() or PurePosixPath(arg).is_absolute()
+            if not path.is_file() and (not container or project_path or not absolute):
+                raise EvalError(f"Workflow entry file does not exist: {path}")
+        if arg and not arg.startswith("-") and not deferred and not project_path and "\n" not in arg:
             try:
                 path = base / Path(arg).expanduser()
                 if path.is_file() and (index != 0 or "/" in arg or "\\" in arg or Path(arg).is_absolute()):
                     arg = entry_path(path.resolve(), base)
-                elif (index == 1 and argv[0] in ("python", "python3", "{python}", "bash", "sh", "node")
-                      and not Path(arg).is_absolute() and Path(arg).suffix.lower() in (".py", ".sh", ".js", ".mjs", ".cjs")):
-                    raise EvalError(f"Workflow entry file does not exist: {path}")
             except (OSError, ValueError):
                 pass
         normalized.append(arg)
@@ -526,7 +561,7 @@ def resolve_candidates(config, base, template, check):
                 argv = ["{python}", entry_path(path, base)]
                 ref = artifact_ref(path)
             else:
-                argv = workflow_command(entry["command"], base, f"{key}.command")
+                argv = workflow_command(entry["command"], base, f"{key}.command", container=bool(config.get("image")))
                 ref = "sha256:" + json_digest({"entry": argv, "files": command_files(argv, base)})[:12]
             adaptation = workflow_input({k: entry[k] for k in ("stdin", "prompt_file", "env") if k in entry}, key)
             candidate = {"id": identifier, "kind": "workflow", "artifact_ref": ref, "entry": argv}
@@ -585,7 +620,8 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
                     hint = f" Or run {login} to sign in and select a subscription profile if needed."
                 else:
                     hint = (f" For trusted local tasks, run {login} and set trusted_local_subscription: true "
-                            "in YAML, select a local subscription profile, or pass --trusted-local-subscription to cap-eval auto.")
+                            "in YAML, select a trusted local profile (profile: default / --profile default uses the built-in one "
+                            "when no software config exists), or pass --trusted-local-subscription to cap-eval auto.")
             check.issue("credentials", f"Configure {names} and any provider base URL for {meter} on the launch host.{hint}")
             warned.add(meter)
     if sandbox and all_metered:
@@ -596,6 +632,30 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
     if credentials and sandbox and active_metered and sys.platform != "linux" and not check.hosts:
         check.issue("image", "A local model relay requires a Linux Docker host.")
     return all_metered
+
+
+def verifier_description(task):
+    if task.get("reviewer"):
+        reviewer = task["reviewer"]
+        return "agent", f"agent · {reviewer['agent']}" + (" + scripts" if reviewer.get("tools") else "")
+    if task.get("backend") == "benchflow":
+        return "benchflow", "benchflow · native verifier"
+    if argv := task.get("verifier"):
+        index = workflow_entry_index(argv)
+        if index is not None:
+            name = Path(argv[index].replace("\\", "/")).name
+            return "script", f"script · {name}"
+        if Path(argv[0]).suffix.lower() in (".py", ".sh", ".js", ".mjs", ".cjs"):
+            return "script", f"script · {Path(argv[0]).name}"
+        executable = "python" if argv[0] == "{python}" else Path(argv[0]).name
+        return "command", f"command · {executable}"
+    return "manual", "manual"
+
+
+def describe_task_verifiers(check):
+    planned = {task["id"]: task for task in check.plan.manifest["tasks"]}
+    for row in check.tasks:
+        row["verifier_kind"], row["verifier"] = verifier_description(planned[row["id"]])
 
 
 def inspect_standard_runtime(check):
@@ -693,6 +753,7 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
             check.tasks = [{"id": task["id"], "timeout_seconds": manifest["timeout_seconds"],
                             "verifier_timeout_seconds": manifest["verifier_timeout_seconds"],
                             "resources": task.get("resources")} for task in manifest["tasks"]]
+            describe_task_verifiers(check)
             if probe_standard:
                 inspect_standard_runtime(check)
             if credentials and (probe_standard or probe_report):
@@ -836,6 +897,7 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
             compact["scheduler"] = "dynamic-v1"
             compact["resource_wait_seconds"] = bounded_int(config.get("resource_wait_seconds", 300), "resource_wait_seconds")
         check.plan = build_plan(expanded, base, compact=compact, config_path=config_path)
+        describe_task_verifiers(check)
         if credentials and (probe_standard or probe_report):
             probe_report_agent(check, connections)
     except (OSError, EvalError, ValueError, UnicodeError) as error:

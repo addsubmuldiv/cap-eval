@@ -6,7 +6,7 @@ Run `cap-eval check` then `cap-eval run` in the project directory. Read `report-
 
 ## Agent review on your laptop
 
-Log in to Codex or Claude Code first, then `cap-eval init my-eval --template agent`, `cd my-eval`, `cap-eval check`, `cap-eval run`. The template uses the default software profile. Run `cap-eval config init` once to edit profiles; select `local-codex` or `local-claude` with `cap-eval config use NAME`. Local copies and subprocesses do not isolate untrusted code or hidden criteria. Subscription token counts are client-observed, not provider-confirmed.
+Log in to Codex or Claude Code first, then `cap-eval init my-eval --template agent`, `cd my-eval`, `cap-eval check`, `cap-eval run`. The template uses the default software profile. Select `local-codex` or `local-claude` with `cap-eval config use NAME` (creates the software config if it does not exist); use `cap-eval config init` only if you want to create an editable config without changing the selection. Local copies and subprocesses do not isolate untrusted code or hidden criteria. Subscription token counts are client-observed, not provider-confirmed.
 
 ## Strict Docker review
 

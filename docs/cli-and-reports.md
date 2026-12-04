@@ -32,7 +32,7 @@ CapEval 提供评测、报告和日志分析命令。
 
 `cap-eval init my-eval --template skill` 默认比较 Skill 和同一裸 Agent，可以在 YAML 中增加 Workflow。`cap-eval check` 和 `cap-eval run` 默认读取当前目录的 eval.yaml。`check` 和 `run` 会列出计划规模；单次报告逐候选描述完成数、用量、耗时及独立指标名次，不做综合排序或选择推荐，不需要额外 `compare`。
 
-使用 `auto` 时，可在真实执行前使用 `--dry-run` 检查凭证及运行环境，不执行试次或创建运行目录；`--write-config PATH` 可选导出等价 YAML（不覆盖已有文件）。本机已登录 CLI 且任务可信时，可使用 `--trusted-local-subscription`。
+使用 `auto` 时，可在真实执行前使用 `--dry-run` 检查凭证及运行环境，不执行试次或创建运行目录；`--write-config PATH` 可选导出等价 YAML（不覆盖已有文件）。本机已登录 CLI 且任务可信时，可显式使用 `--profile default`（未创建软件配置时选择内置可信本机 Profile），或 `--trusted-local-subscription`。没有软件配置且省略 Profile 时保留旧的凭证行为。
 
 ### 预检（`check`）与实时进度
 
@@ -87,7 +87,15 @@ runs/my-eval/
 
 ---
 
+### 单次评测的参照方向与失败明细
+
+默认报告包含同题同轮的实测对照：均通过、仅 A 通过、仅 B 通过、均失败、无双有效判决。缺失、等待验收、验收或基础设施异常均不等于候选失败。本机模式会展示实测对照，但仍不自动放宽严格配对条件。
+
+极简配置的 `baseline: true` 生成的裸 Agent 固定作为参照 A；其他配置如候选 ID 为 `baseline`，则该候选用作参照 A。不存在明确参照时按声明顺序使用 A、B，差值方向始终为 B−A（节省率为 (A−B)/A）。原始日志和失败原因可直接从报告的逐题表及失败明细进入。
+
 ## 四、复用已有基线与跨运行对比（`compare`）
+
+默认严格比较证据不足时，即使已生成对比报告，也返回退出码 2；终端会提示可以显式添加 `--exploratory` 查看允许的探索性差值。硬条件冲突不因该选项而解除。
 
 当基线已经跑完、你只想迭代新版 Workflow 或 Skill 时，无需重跑基线：
 

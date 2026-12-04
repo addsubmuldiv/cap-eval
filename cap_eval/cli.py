@@ -70,7 +70,7 @@ def create_parser() -> argparse.ArgumentParser:
     config_commands.add_parser("init", help="Create the editable software config; never overwrites")
     show = config_commands.add_parser("show", help="Show the config path and profile defaults")
     show.add_argument("--profile", help="Show only the selected profile")
-    use = config_commands.add_parser("use", help="Select the default profile")
+    use = config_commands.add_parser("use", help="Select the default profile; creates the software config if missing")
     use.add_argument("name")
     verify = config_commands.add_parser("check", help="Preflight a profile without running a model")
     verify.add_argument("--profile", help="Check a named profile instead of the default")
@@ -196,7 +196,7 @@ def scale_text(scale):
 
 def load_evaluation_config(path):
     if not path.is_file():
-        raise EvalError(f"Evaluation config not found: {path}. Run cap-eval init my-eval, cd my-eval, then cap-eval check; or provide the correct YAML path.")
+        raise EvalError(f"Evaluation config not found: {path}. Run cap-eval init demo (offline example) or cap-eval init my-eval --template skill, cd into the project, then cap-eval check; or provide the correct YAML path.")
     return load_mapping(path)
 
 
@@ -311,7 +311,42 @@ def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
                      if plan.manifest.get("quickstart", {}).get("scheduler") else None)
         jobs = args.jobs or (len(check.hosts) if resources is not None else 1)
         print("Plan: " + scale_text(plan_scale(plan.manifest, args.only)) + f"; output: {run_dir}", file=sys.stderr)
-        return execute_plan(args, plan, run_dir, jobs, resources)
+        try:
+            return execute_plan(args, plan, run_dir, jobs, resources)
+        except KeyboardInterrupt:
+            if (run_dir / "manifest.json").is_file():
+                print(f'Resume with the same evaluation configuration and options, using -o "{run_dir}".', file=sys.stderr)
+            raise
+
+
+def show_candidate_errors(report, run_dir, only=()):
+    """Surface observed process failures separately from an ordinary negative verdict."""
+    errors = []
+    for row in report["matrix"]:
+        for name, result in row["results"].items():
+            if only and name not in only:
+                continue
+            timing = result.get("timing") or {}
+            status, code = timing.get("candidate_status"), timing.get("candidate_returncode")
+            if status == "timeout":
+                detail = "timed out"
+            elif status == "start_error":
+                detail = "could not start"
+            elif type(code) is int and code != 0:
+                detail = f"exited with code {code}"
+            else:
+                continue
+            errors.append((row, name, result, detail))
+    for row, name, result, detail in errors[:5]:
+        print(f"Candidate execution: {row['task_id']}/{name} #{row['repeat']} {detail} (verdict: {result['verdict']}).", file=sys.stderr)
+        if result.get("record"):
+            log = (run_dir / result["record"]).parent / "candidate.stderr.log"
+            if log.is_file():
+                print(f"  stderr: {log}", file=sys.stderr)
+            else:
+                print(f"  record: {run_dir / result['record']}", file=sys.stderr)
+    if len(errors) > 5:
+        print(f"{len(errors) - 5} additional candidate execution abnormalities; see report-latest.md.", file=sys.stderr)
 
 
 def show_verification_errors(report, run_dir, only=()):
@@ -397,6 +432,8 @@ def execute_plan(args, plan, run_dir, jobs, resource_pool):
             print(f"Latest overview: {run_dir / 'report-latest.md'}", file=sys.stderr)
             if any(r["pending_runs"] for r in rows):
                 print("Pending: see the judge command examples in the report.", file=sys.stderr)
+        if not args.prepare_only:
+            show_candidate_errors(report, run_dir, set(args.only))
         code = 0 if args.prepare_only else show_verification_errors(report, run_dir, set(args.only))
         if code:
             print("Evaluation produced no valid verdicts; see report-latest.md for details.", file=sys.stderr)
@@ -504,7 +541,10 @@ def main(argv: list[str] | None = None) -> int:
             return software_config_command(args)
         if args.command == "init":
             project = init_project(args.directory, args.template)
-            print(f"Created {project}; edit eval.yaml, tasks and acceptance files before running.")
+            if args.template == "script":
+                print(f"Created {project}; the offline example runs unchanged (no credentials or Docker).")
+            else:
+                print(f"Created {project}; edit eval.yaml, tasks and acceptance files for your evaluation.")
             print(f'Next: cap-eval check "{project / "eval.yaml"}"')
             return 0
         if args.command == "compare":
@@ -521,8 +561,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(destination / "comparison.md")
             else:
                 print(output)
-            return 2 if result["status"] == "incompatible" or (
-                not args.exploratory and result["status"] != "compatible") else 0
+            if result["status"] == "incompatible":
+                print("Comparison report is available; incompatible conditions prevent controlled comparison. --exploratory cannot override hard conflicts.", file=sys.stderr)
+                return 2
+            if not args.exploratory and result["status"] != "compatible":
+                print("Comparison report is available, but strict comparability was not established. "
+                      "Use --exploratory to display permitted observational differences (not a controlled comparison).", file=sys.stderr)
+                return 2
+            return 0
         if args.command == "freeze-prices":
             if args.catalog.resolve() == args.output.resolve():
                 raise EvalError("Output must be different from the source catalog")

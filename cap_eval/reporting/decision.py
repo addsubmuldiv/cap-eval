@@ -64,9 +64,11 @@ def single_run_decision(candidates, comparisons, *, model_expected=False):
 
 
 def decision_text(result):
+    if result["rows"] and not any(r["passed"] for r in result["rows"]):
+        return "Observed metrics: no observed passing trials; resource totals are raw consumption, not successful-delivery efficiency"
     parts = []
-    for label, key in (("Most passed trials", "completion_leaders"), ("Lowest total tokens", "token_leaders"),
-                       ("Lowest total time", "time_leaders")):
+    for label, key in (("Most passed trials", "completion_leaders"), ("Lowest raw total tokens", "token_leaders"),
+                       ("Lowest raw total time", "time_leaders")):
         if names := result[key]:
             parts.append(f"{label}: {', '.join(names)}")
     return "Observed metrics: " + "; ".join(parts) if parts else "Observed metrics: insufficient comparable data for ranks"

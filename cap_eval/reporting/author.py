@@ -232,7 +232,7 @@ def script_prompt(template, headers):
         "只输出一个使用 Python 标准库的脚本。执行时 sys.argv[1] 是真实报告 JSON，sys.argv[2] 是本模板文件。"
         "下面是示例数据，用来说明字段。脚本循环读取真实 rows，用 headers 提供的顺序逐行填表，输出完整 Markdown 到 stdout。"
         "保留模板全部二级标题及逐试验表头，不硬编码示例行。前三列是 task、repeat、candidate，第 4 列是 verdict。"
-        "任何字段缺失都显示 —，明确的零保留 0。耗时保留三位小数，缓存命中率保留两位小数并附 %。"
+        "任何字段缺失都显示 —，明确的零保留 0；请求模型 unknown-model 或 auto 显示未显式指定，不当作实际模型。耗时保留三位小数，缓存命中率保留两位小数并附 %。"
         "coverage 为 partial 的已知 token 追加（部分）。缓存明细输入数与总输入数不同或用量部分覆盖时，"
         "已知命中率也追加（部分）。费用优先取 estimated_total，否则取 estimated_observed，"
         "按币种名称排序并用 ' / ' 分隔，pricing_coverage 为 partial 时追加（部分）。"

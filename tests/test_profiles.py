@@ -85,7 +85,8 @@ def test_profile_check_uses_available_authenticated_cli(monkeypatch, capsys):
     data = json.loads(output)
     assert data["profile"] == "local-auto"
     assert data["candidates"][0]["id"] == "raw-claude-code"
-    assert data["tasks"][0]["verifier"] == "claude-code (agent)"
+    assert data["tasks"][0]["verifier"] == "agent · claude-code"
+    assert data["tasks"][0]["verifier_kind"] == "agent"
     assert main(["config", "check", "--profile", "local-api"]) == 1
     assert "credentials" in capsys.readouterr().out
 

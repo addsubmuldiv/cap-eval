@@ -122,7 +122,9 @@ def test_skill_template_and_auto_preflight(tmp_path, monkeypatch, capsys):
     assert preflight(cfg, target).require_plan().manifest["candidates"][1]["id"] == "raw-codex"
     args = ["auto", "--skill", "skills/word-count", "--with-baseline", "--tasks", "tasks", "--verifier", "verify.py", "--dry-run"]
     assert main(args) == 1
-    assert "--trusted-local-subscription" in capsys.readouterr().out
+    hint = capsys.readouterr().out
+    assert "--trusted-local-subscription" in hint and "--profile default" in hint
+    assert main([*args, "--profile", "default"]) == 0
     assert main([*args, "--trusted-local-subscription", "--write-config", "export.yaml"]) == 0
     assert not (target / "runs").exists()
     assert load_mapping(target / "export.yaml")["trusted_local_subscription"] is True
@@ -184,6 +186,14 @@ print(json.dumps({'type':'turn.completed','model':'mock','usage':{'input_tokens'
     assert report["single_run_decision"]["completion_leaders"] == ["word-count"]
     assert report["single_run_decision"]["token_leaders"] == ["word-count"]
     assert report["single_run_decision"]["grade"] == "exploratory"
+    assert report["comparison_reference"] == "raw-codex"
+    pair, = report["comparisons"]
+    assert (pair["baseline"], pair["candidate"]) == ("raw-codex", "word-count")
+    assert [row["task_id"] for row in pair["observed_pairs"]["only_b_pass"]] == ["count-words"]
+    markdown = Path("out/report-latest.md").read_text(encoding="utf-8")
+    assert "沿用 CLI 默认模型" in markdown and "unknown-model" not in markdown
+    assert "所选 Skill 的调用次数未跟踪" in markdown
+    assert "共确认 0 次" not in markdown
     assert not list(Path("out").rglob("auth.json"))
 
 
@@ -195,6 +205,7 @@ def test_manual_judgment_updates_latest_view(tmp_path, monkeypatch):
     assert main(["run", "-o", "out"]) == 0
     archive = Path("out/report.md").read_text(encoding="utf-8")
     assert "cap-eval judge" in archive
+    assert "judge 会自动更新 report-latest.md" in archive
     Path("review.md").write_text("Verified result.txt contains 3.", encoding="utf-8")
     assert main(["judge", "out", "--task", "count-words", "--candidate", "workflow", "--repeat", "1", "--verdict", "pass", "--evidence", "review.md"]) == 0
     assert "cap-eval judge" not in Path("out/report-latest.md").read_text(encoding="utf-8")

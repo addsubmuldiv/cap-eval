@@ -3,9 +3,9 @@ profile: none # Offline example; independent of machine-wide model settings.
 # Use the original launch command; the script runs in the task workspace.
 workflows:
   - name: workflow
-    command: ["python", "./workflow.py"]
+    command: ["{python}", "./workflow.py"]
   - name: line-count-control
-    command: ["python", "./baseline.py"]
+    command: ["{python}", "./baseline.py"]
 # skills: [./skills/my-skill]
 # baseline: true
 # repeats: 1

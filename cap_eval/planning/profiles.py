@@ -206,25 +206,30 @@ def merge_config(project, override=None, *, path=None):
     return merged, name
 
 
-def init_software(path=None):
-    path = path or config_path()
+def create_software_config(path, config):
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with path.open("x", encoding="utf-8") as stream:
             stream.write("# CapEval infrastructure defaults. Keep secrets in environment variables or CLI login.\n"
                          "# docker-linux is an example: build/pull its image and set machines before selecting it.\n")
-            yaml.safe_dump(deepcopy(BUILTIN), stream, sort_keys=False, allow_unicode=True)
+            yaml.safe_dump(config, stream, sort_keys=False, allow_unicode=True)
     except FileExistsError as error:
         raise EvalError(f"Software config already exists: {path}; edit it instead") from error
     return path
 
 
+def init_software(path=None):
+    return create_software_config(path or config_path(), deepcopy(BUILTIN))
+
+
 def use_profile(name, path=None):
     path = path or config_path()
     config, exists = load_software(path)
-    if not exists:
-        raise EvalError("Run cap-eval config init first")
+    # Validate first; an invalid name must not create a configuration file.
     selected, _ = selected_profile(config, name)
     config["default_profile"] = selected
-    write_text(path, yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
+    if exists:
+        write_text(path, yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
+    else:
+        create_software_config(path, config)
     return selected

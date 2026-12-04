@@ -5,10 +5,10 @@
 ## 初始化和修改
 
 ```sh
-cap-eval config init             # 创建文件，不覆盖已有配置
+cap-eval config init             # 可选：只创建文件，不覆盖已有配置
 cap-eval config show             # 显示文件路径和现有 Profile
 cap-eval config show --profile local-codex
-cap-eval config use local-codex   # 修改默认 Profile
+cap-eval config use local-codex   # 修改默认 Profile；文件不存在时自动创建
 cap-eval config check            # 检查 CLI、凭证、机器、镜像和验收环境，不调用模型
 ```
 
@@ -82,4 +82,4 @@ cap-eval run
 4. `profile: none` 或 `--profile none` 禁用继承；完整 V2 YAML 原本就显式定义环境，不自动继承 Profile。
 5. 运行清单记录 Profile 名称和解析后的执行条件，旧运行的报告不受 Profile 修改影响；如果变更导致运行条件不兼容，续跑会拒绝并要求另选输出目录。
 
-`cap-eval auto` 同样支持 `--profile`；`--write-config` 导出的项目配置不复制软件默认参数。若需要一次性覆盖模型运行条件，可继续使用项目级旧字段。
+`cap-eval auto` 同样支持 `--profile`：未创建软件配置时，可信本机任务可显式使用 `--profile default`；省略 Profile 保留旧的凭证行为，不会自动复用订阅。`--write-config` 导出的项目配置不复制软件默认参数。若需要一次性覆盖模型运行条件，可继续使用项目级旧字段。

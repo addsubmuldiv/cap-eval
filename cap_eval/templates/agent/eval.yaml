@@ -3,7 +3,7 @@ profile: default
 # Use the original launch command; the script runs in the task workspace.
 workflows:
   - name: workflow
-    command: ["python", "./workflow.py"]
+    command: ["{python}", "./workflow.py"]
 # skills: [./skills/my-skill]
 # baseline: true
 tasks: ./tasks

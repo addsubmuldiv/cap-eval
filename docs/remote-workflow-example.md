@@ -37,7 +37,7 @@ cap-eval check eval.yaml &&
   cap-eval run eval.yaml --jobs 1 -o runs/workflow-vs-raw
 ```
 
-同一题的候选使用同一验收脚本，交付和验收分别计时。命令结束后，运行目录中有 `report.md` 和 `report.json`。使用宿主适配器时，另按题库说明确认镜像、权重和设备可用。有些适配器在试次启动时才会在容器内实测设备。
+同一题的候选使用同一验收脚本，交付和验收分别计时。命令结束后，运行目录中有 `report-latest.md` 和 `report.json`。使用宿主适配器时，另按题库说明确认镜像、权重和设备可用。有些适配器在试次启动时才会在容器内实测设备。
 
 ### 在本机用 Codex 出报告
 
@@ -48,7 +48,7 @@ mkdir -p reports
 mkdir reports/workflow-vs-raw
 cd reports/workflow-vs-raw
 scp eval-worker:eval-suite/runs/workflow-vs-raw/report.json .
-scp eval-worker:eval-suite/runs/workflow-vs-raw/report.md .
+scp eval-worker:eval-suite/runs/workflow-vs-raw/report-latest.md .
 
 cat > report-prompt.txt <<'PROMPT'
 只输出可运行的 Python 源码，不加代码围栏。
@@ -80,6 +80,6 @@ Get-Content .\report-prompt.txt -Raw -Encoding UTF8 |
   codex exec --skip-git-repo-check --sandbox read-only --output-last-message report-renderer.py -
 ```
 
-分享 `report-codex.md` 前，对照 `report.json` 核对实际候选行、判定、耗时、用量和重试数。生成失败或数值有出入时，把错误和要修的列交给 Codex 改脚本，再重新执行。保留 `report.md` 和 `report.json` 供复核。
+分享 `report-codex.md` 前，对照 `report.json` 核对实际候选行、判定、耗时、用量和重试数。生成失败或数值有出入时，把错误和要修的列交给 Codex 改脚本，再重新执行。保留 `report-latest.md` 和 `report.json` 供复核。
 
 ---

@@ -2,7 +2,7 @@
 
 **CapEval** 是一个面向 Agent、Skill 与 Workflow 的配对评测框架。它让不同候选在**同一批任务、相同的起点与预算**下执行，再通过**独立验收**与**请求级用量账本**，回答最核心的问题：
 
-> 每个候选完成了多少题？花了多少 token、时间和费用？相比基线是提升还是退化？
+> 每个候选完成了多少题？花了多少 token、时间和费用？哪些题目的实际结果不同？
 
 ## 核心特性
 
@@ -22,39 +22,33 @@
 python -m pip install -e .
 ```
 
-如果在 Windows 等客户端需要通过密码登录远程 SSH 执行机（含跳板机复用连接），额外安装 `ssh` 可选依赖：
+## 30 秒跑通第一个评测
+
+**不需要模型、API Key、Docker，也不需要修改任何文件。**
 
 ```sh
-python -m pip install -e ".[ssh]"
+cap-eval init demo
+cd demo
+cap-eval check
+cap-eval run
 ```
+
+默认模板是两个离线 Workflow 的对照。按终端最后给出的路径打开 `report-latest.md`，即可查看通过题数、耗时、逐题对照和失败原因。历史报告保留，最新报告路径始终不变。
+
+如果 `cap-eval` 不在 PATH，在安装 CapEval 的同一 Python 环境中使用 `python -m cap_eval` 替代命令。
 
 ---
 
 ## 快速上手：一次评测中比较 Skill、Workflow 和裸 Agent
 
-### 0. 一次性设置软件运行环境（可选，但推荐）
-
-负责评测基础设施的人只需配置一次。已登录 Codex / Claude Code 的可信本机环境可以直接使用内置 `local-auto`；正式隔离评测应由管理员配置 Linux Docker 和 API 凭证。
-
-```sh
-cap-eval config init
-cap-eval config show
-cap-eval config use local-codex  # 或 local-claude / local-api / 自定义 Profile
-cap-eval config check
-```
-
-软件配置默认保存在 `~/.cap-eval/config.yaml`（Windows 为用户主目录下同名文件），编辑该文件即可统一更换模型、凭证模式、容器和机器。评测项目不需要重复填写这些参数。API Key 留在宿主环境，订阅凭证由 CLI 登录管理。详见 [软件 Profile 配置](docs/software-profiles.md)。
-
 ### 1. 创建 Skill 对照项目
 
-如果基础设施已经配置好，直接创建项目即可。未配置时，内置默认使用可信本机模式；安装并登录 Codex 或 Claude Code，即可使用订阅，也可以使用已配置的宿主 API。
+安装并登录 Codex 或 Claude Code 任选其一。对于你信任的本机项目，Skill 模板自带 `profile: default`，若软件配置还不存在，会选用内置可信本机 Profile（优先已有 API 凭证，否则使用已登录订阅）；已配置环境则直接继承。
 
 ```sh
 cap-eval init my-eval --template skill
 cd my-eval
 ```
-
-如果 `cap-eval` 不在 PATH，在安装 CapEval 的同一 Python 环境中使用 `python -m cap_eval` 替代命令。
 
 ### 2. 修改评测内容
 
@@ -80,7 +74,7 @@ cap-eval run -o runs/my-eval
 
 预检展示候选、题目、请求模型（MODEL）、计费模式（BILLING）、计量方式（METERING）、运行环境和评测规模；使用登录订阅时选择可信本机 Profile。评测结束后直接打开 `runs/my-eval/report-latest.md`，不需要额外运行 `report`。
 
-报告按候选逐一描述通过题数、有效验收数、总 Token 和候选总耗时，分别给出有可比证据的指标名次。不设指标权重、不提供综合胜者或选择建议；原始总消耗包含失败和重试，缺失用量不当作零。可信本机结果明确标为探索性观测。
+报告按候选逐一描述通过题数、有效验收数、总 Token 和候选总耗时，并列出同题同轮双方均通过、仅一方通过、均失败和无双有效判决的实测情况。失败原因及 stderr 链接直接出现在报告中，分别给出有可比证据的指标名次。不设指标权重、不提供综合胜者或选择建议；原始总消耗包含失败和重试，缺失用量不当作零。可信本机结果明确标为探索性观测。
 
 ### 其他可选模板
 
@@ -92,7 +86,33 @@ cap-eval run -o runs/my-eval
 | `hybrid` | 确定性门禁通过后 Agent 验收 |
 | `manual` | 人工验收，报告给出 judge 命令 |
 
-没有模型 CLI 时，可把第 1 步替换为 `cap-eval init my-eval --template script`，不改文件即可看到两候选实际通过与失败的对照报告。详见 [模板指南](cap_eval/templates/README.md)、[真实 FSDPTraining 历史案例](examples/fsdp-onboarding/README.md)。
+也可以使用 `cap-eval init my-eval --template script` 创建离线对照项目（默认）。详见 [模板指南](cap_eval/templates/README.md)、[真实 FSDPTraining 历史案例](examples/fsdp-onboarding/README.md)。
+
+## 可选：统一管理模型、凭证和执行环境
+
+只做离线示例或使用可信本机默认环境时，无需先设置全局配置。需要切换模型、CLI、机器或 Docker 环境时：
+
+```sh
+cap-eval config show
+cap-eval config use local-codex  # 也可选 local-claude / local-api / 自定义 Profile
+cap-eval config check
+```
+
+首次 `config use` 会自动创建软件配置文件 `~/.cap-eval/config.yaml`（Windows 为用户主目录下同名文件）。若只想生成可编辑配置，可手动运行 `cap-eval config init`。API Key 留在宿主环境，订阅凭证由 CLI 登录管理。可信本机模式不提供严格隔离；正式评测应配置 Linux Docker 和 API 凭证。详见 [软件 Profile 配置](docs/software-profiles.md)。
+
+如需免 YAML 快速试跑可信的 Skill，可显式选择默认 Profile：
+
+```sh
+cap-eval auto --skill ./my-skill --with-baseline --tasks ./tasks --verifier ./verify.py --profile default --dry-run
+```
+
+确认预检后去掉 `--dry-run` 即可执行。为保持旧配置的凭证行为，在没有软件配置时，未显式选择 Profile 的 `auto` 和手写 YAML 不会自动复用登录订阅；可信本机任务可使用 `--profile default` 或在 YAML 中填写 `profile: default`。复杂 Workflow 或 Agent 验收建议用 YAML。
+
+需要通过密码登录远程 SSH 执行机时，再额外安装 `ssh` 可选依赖：
+
+```sh
+python -m pip install -e ".[ssh]"
+```
 
 ## 常用操作速查
 
