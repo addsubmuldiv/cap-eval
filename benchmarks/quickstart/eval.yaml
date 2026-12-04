@@ -1,0 +1,9 @@
+tasks: tasks
+verifier:
+  type: script
+  command: verify.py
+candidates:
+  baseline:
+    command: baseline.py
+  improved:
+    command: improved.py

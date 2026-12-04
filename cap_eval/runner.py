@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .config import Plan, expand_root
 from .metering import local_metering
+from .native_usage import read_native_usage
 from .storage import EvalError, copy_pinned, file_digest, now, read_json, write_json, write_text
 from .trials import (
     VERDICTS, Slot, attempt_path, candidate_usage, evidence_list, next_attempt, read_attempts, read_usage,
@@ -29,6 +30,8 @@ class ExecutionContext:
     prompt: Path
     model: str
     slot: Slot
+    inputs: Path | None = None
+    runtime_env: dict | None = None
 
 
 def stop_tree(process: subprocess.Popen, job: WindowsJob | None) -> None:
@@ -77,6 +80,7 @@ def expand_command(argv: list[str], context: ExecutionContext, usage: Path, verd
 def child_env(context: ExecutionContext, usage: Path, verdict: Path, timeout: int, phase: str) -> dict:
     return {
         **os.environ,
+        **(context.runtime_env or {}),
         "CAP_EVAL_ROOT": str(context.config_dir),
         "CAP_EVAL_WORKSPACE": str(context.workspace),
         "CAP_EVAL_PROMPT_FILE": str(context.prompt),
@@ -166,12 +170,17 @@ def attempt_evidence(path: Path) -> list[str]:
 def command_trial(manifest: dict, task: dict, candidate: dict, context: ExecutionContext) -> dict:
     controls = manifest.get("pinned_files", [])
     settings = candidate.get("usage", {})
+    for artifact in ("skill", "plugin"):
+        if artifact in candidate:
+            pinned = candidate[artifact]
+            copy_pinned(context.inputs / pinned["path"], context.attempt_dir / artifact, pinned["sha256"])
     execution = run_command(
         candidate["entry"], candidate["entry_files"] + controls, context, "candidate", manifest["timeout_seconds"],
         meter=settings,
     )
     usage = candidate_usage(
-        context.attempt_dir, manifest["model"], settings,
+        context.attempt_dir, ("unknown-model" if "simple" in manifest and manifest["model"] == "default"
+                              else manifest["model"]), settings,
         partial=execution["status"] != "exited",
     )
     result = {"usage": usage, "execution": execution}
@@ -180,20 +189,39 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     if task["verifier"] is None:
         return {**result, "verdict": "pending", "reason": "Manual judgment required"}
 
+    if "simple" in manifest and (not context.prompt.is_file() or file_digest(context.prompt) != task["prompt"]["sha256"]):
+        return {**result, "verdict": "infra_error", "reason": "Candidate modified the frozen task prompt"}
     verifier_usage, verdict_path = phase_paths(context, "verifier")
     verifier_usage.unlink(missing_ok=True)
     verdict_path.unlink(missing_ok=True)
+    (context.attempt_dir / "verifier-script-usage.json").unlink(missing_ok=True)
+    if "rubric" in task:
+        rubric = task["rubric"]
+        copy_pinned(context.inputs / rubric["path"], context.attempt_dir / "rubric.md", rubric["sha256"])
     verifier_execution = run_command(
         task["verifier"], task["verifier_files"] + controls, context, "verifier", manifest["verifier_timeout_seconds"],
     )
     verification = collect_verdict(verifier_execution, verdict_path)
+    measured = read_usage(verifier_usage) if verifier_usage.exists() else None
+    if measured is None and "judge" in task:
+        log = context.attempt_dir / "verifier-agent.jsonl"
+        if log.is_file():
+            try:
+                settings = dict(task["judge_usage"])
+                if task["judge_model"] != "default":
+                    settings.setdefault("model", task["judge_model"])
+                measured = validate_usage(read_native_usage(log, settings, partial=True))
+            except (EvalError, OSError, ValueError):
+                pass
+    script_usage = context.attempt_dir / "verifier-script-usage.json"
     return {
         **result,
         "verdict": verification["verdict"],
         "reason": verification.get("reason"),
         "verification": verification,
         "verifier_execution": verifier_execution,
-        "verifier_usage": read_usage(verifier_usage) if verifier_usage.exists() else None,
+        "verifier_usage": measured,
+        **({"verifier_script_usage": read_usage(script_usage)} if script_usage.exists() else {}),
     }
 
 
@@ -203,11 +231,16 @@ def prepare_attempt(run_dir: Path, directory: Path, task: dict, plan: Plan, slot
         if key in task:
             pinned = task[key]
             destination = directory / key
+            if key == "workspace" and pinned is None:
+                destination.mkdir()
+                paths[key] = destination
+                continue
             if key == "prompt":
                 destination /= Path(pinned["path"]).name
             copy_pinned(run_dir / "inputs" / pinned["path"], destination, pinned["sha256"])
             paths[key] = destination
-    return ExecutionContext(plan.config_dir, directory, paths["workspace"], paths["prompt"], plan.manifest["model"], slot)
+    return ExecutionContext(plan.config_dir, directory, paths["workspace"], paths["prompt"], plan.manifest["model"], slot,
+                            run_dir / "inputs", plan.manifest.get("simple", {}).get("env"))
 
 
 def benchflow_trial(manifest: dict, task: dict, candidate: dict, context: ExecutionContext) -> dict:
@@ -258,11 +291,17 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
     return record
 
 
-def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False) -> None:
+def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False,
+               only_candidates: set[str] | None = None, progress: bool = False) -> None:
     manifest = plan.manifest
     tasks = {task["id"]: task for task in manifest["tasks"]}
     candidates = {candidate["id"]: candidate for candidate in manifest["candidates"]}
+    selected = set(candidates) if only_candidates is None else only_candidates
+    if unknown := selected - candidates.keys():
+        raise EvalError(f"Candidates outside the run plan: {', '.join(sorted(unknown))}")
     for slot in slots(manifest):
+        if slot.candidate_id not in selected:
+            continue
         attempts = read_attempts(run_dir, manifest, slot, finalize_interrupted=True)
         if attempts and attempts[-1].verdict != "infra_error":
             continue
@@ -271,6 +310,10 @@ def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False) -> None:
         if retry_infra and attempts:
             allowance = max(allowance, 1)
         for offset in range(allowance):
+            if progress:
+                print(f"[run] {slot.task_id} / {slot.candidate_id} / repeat {slot.repeat} / attempt {number + offset}", flush=True)
             result = run_attempt(run_dir, plan, slot, number + offset, tasks[slot.task_id], candidates[slot.candidate_id])
+            if progress:
+                print(f"[{result['verdict']}] {slot.task_id} / {slot.candidate_id}", flush=True)
             if result["verdict"] != "infra_error":
                 break

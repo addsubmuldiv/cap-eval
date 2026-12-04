@@ -2,6 +2,141 @@
 
 CapEval 比较同一批任务上不同 Agent、Skill 和 Workflow 的完成情况、耗时和 token 消耗。候选接收同一份任务描述，任务方提供验收入口。
 
+## 快速开始（新评测场景）
+
+### 先选择模板或参考真实案例
+
+| 入口 | 适用场景 |
+| --- | --- |
+| [模板目录](cap_eval/templates/README.md) | 四种可直接复制修改的评测项目 |
+| [Agent 验收模板](cap_eval/templates/agent/eval.yaml) | 仅提供自然语言验收标准 |
+| [脚本验收模板](cap_eval/templates/script/eval.yaml) | 有确定性测试或正确性检查 |
+| [混合验收模板](cap_eval/templates/hybrid/eval.yaml) | 测试通过后再做 Agent 审查 |
+| [人工验收模板](cap_eval/templates/manual/eval.yaml) | 人工判定 |
+| [Quickstart](benchmarks/quickstart/eval.yaml) | 无模型消耗的完整通过/失败演示 |
+| [FSDPTraining 实战案例](benchmarks/fsdp-onboarding/README.md) | 已实际执行的 NPU 模型接入评测，含自定义 Workflow、独立复跑和固定输入 |
+
+模板提供示例题、配置注释和对应的验收文件；使用者只需要按自己的需求替换内容，不需要从零编写 YAML。使用 `cap-eval init my-eval --template agent`、`--template script`、`--template hybrid` 或 `--template manual` 自动复制对应模板，也可以手动复制整个模板目录。原 `--verifier` 参数仍兼容。
+
+安装一次，然后使用交互式 Agent 或直接使用命令行：
+
+```text
+python -m pip install -e .
+cap-eval init my-eval
+cap-eval check my-eval
+cap-eval run my-eval
+```
+
+`init` 创建一个可运行的示例题目、验收标准和配置，不会覆盖已有目录。用户只需要准备题目、验收标准、候选方案。默认使用本机已安装且已登录的 Codex，不需要编写 Adapter。也可以通过 `--agent claude-code`、`--agent opencode` 或 `--verifier script` 选择项目模板。
+
+### 题目
+
+```text
+my-eval/
+  eval.yaml
+  rubric.md
+  tasks/
+    first.md
+    second/
+      prompt.md
+      workspace/      # 可选，初始输入，每次试验独立复制
+      rubric.md       # 可选，此题专用验收标准
+  my-skill/
+    SKILL.md
+```
+
+`tasks/` 下的 Markdown 文件以及含有 `prompt.md` 的一级子目录自动发现，按名称排序，文件名或目录名作为任务 ID。使用没有空格的 ASCII ID。没有 workspace 的题从空目录开始；也可以在配置顶层指定公共 `workspace: ./fixture`。公共 rubric 可由题目自己的 rubric 覆盖。新增题目无需改 YAML。
+
+### 最小配置
+
+```yaml
+tasks: tasks
+model: default   # 使用本机 Agent 默认模型；正式对照建议填写确定的模型 ID
+verifier:
+  type: agent
+  rubric: rubric.md
+candidates:
+  baseline: codex
+  improved:
+    agent: codex
+    skill: ./my-skill
+```
+
+使用默认 `tasks/` 时可以省略 tasks 字段。根目录有 `rubric.md` 或 `verify.py`（也支持 verify.sh）时可省略整个 verifier 块：仅有 rubric 自动使用 agent，只有脚本使用 script，两者同时存在使用 hybrid。验收前冻结 rubric，验收模型可通过 `verifier.agent` 和 `verifier.model` 单独指定。候选按 YAML 顺序排列，默认 1 次重复、候选 1800 秒、验收 300 秒、基础设施自动重试 0 次。可覆盖 `repeats`、`timeout_seconds`、`verifier_timeout_seconds` 和 `infra_retries`。
+
+候选支持下面几种形式，可自由混合：
+
+| 配置 | 用途 |
+| --- | --- |
+| `baseline: codex` | Codex CLI 原生执行，自动采集 JSONL 用量 |
+| `baseline: claude-code` | Claude Code CLI 原生执行，自动采集 JSON 用量 |
+| `baseline: opencode` | OpenCode CLI 原生执行，自动采集 JSON 事件 |
+| `agent: codex` + `skill: ./skill` | 将 Skill 冻结到每次试验并加载；三种原生 Agent 均支持 |
+| `agent: claude-code` + `plugin: ./plugin` | 加载本地 Claude Code 插件目录（需插件 manifest） |
+| `command: ./run.py` | 现有 Python Workflow，无需额外适配启动脚本 |
+| `command: ./run.sh` | 使用 Bash 运行现有 Workflow |
+| `command: ["{python}", "{root}/run.py", "--mode", "v2"]` | 自定义参数，保留原有 CAP_EVAL_* 协议 |
+
+自定义 Workflow 可以使用 `CAP_EVAL_PROMPT_FILE` 环境变量，也可以通过参数传入任务，如 `command: [my-workflow, "--prompt-file", "{prompt}"]`。工作目录为候选的独立 workspace，另支持 `{workspace}`、`{attempt_dir}`、`{usage}` 等占位符。可设置 `usage: {format: codex}` 自动解析标准输出，或按已有协议写入 usage 文件；不要伪造缺失的 token 统计。原生 Agent 的登录、模型服务与默认配置由用户预先配置。Skill 和插件目录的内容摘要自动进入 manifest，自定义脚本的直接命令文件自动校验；复杂命令的其他依赖仍可以通过 `pinned_files` 声明。
+
+### 选择验收方式
+
+| 类型 | 配置 | 行为 |
+| --- | --- | --- |
+| agent | `{type: agent, rubric: rubric.md, agent: codex}` | 独立 Codex/Claude Code 会话按标准审查交付物并输出通过/失败与证据 |
+| script | `{type: script, command: verify.py}` | 独立脚本退出码 0=通过、1=失败、其他=环境故障；也可写原有 verdict JSON |
+| hybrid | `{type: hybrid, rubric: rubric.md, command: verify.py}` | 先执行确定性脚本；通过后才启动验收 Agent，两者均通过才算通过 |
+| manual | `{type: manual}` | 人工验收，使用原有 `judge` 命令 |
+
+验收 Agent 的工作目录独立于候选，读取提交的副本；Codex 使用只读沙箱，Claude Code 仅开放读取、搜索工具。Agent 验收消耗单独计入报告，不计入候选 token。对算子、训练、测试等有客观结果的任务，优先使用确定性 script 或 hybrid，并先用已知正确、错误的样例校验验收标准。
+
+**本地执行边界：** 内置运行方式面向可信的本地 Agent、Skill、插件和脚本；工作目录和会话隔离不等于主机级安全隔离。全局 Agent 配置、已安装能力和账号状态仍可能影响实验；做受控对照时应在干净的 Agent 配置中运行。对不可信代码、隐藏测试或需要严格访问边界的场景，沿用现有 Docker/BenchFlow/自定义隔离后端，不要把本地简化模式当成安全沙箱。
+
+### 复用环境（可选）
+
+简单场景可省略 runtime，或选择 `codex-local`、`claude-local`、`opencode-local`。在项目的 `profiles.yaml` 或用户目录的 `~/.cap-eval/profiles.yaml` 中定义可复用的配置；同名项目预设优先。示例：
+
+```yaml
+ascend-a2:
+  agent: codex
+  model: default
+  timeout_seconds: 3600
+  verifier_timeout_seconds: 1200
+  environment: {device: Ascend 910B3}
+  env:
+    HCCL_CONNECT_TIMEOUT: "120"
+  requires_env: [FSDP_EVAL_ROOT, FSDP_TRAIN_PYTHON]
+claude-glm:
+  agent: claude-code
+  usage:
+    provider: zhipu
+    billing: subscription
+  requires_env: [ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN]
+```
+
+评测 YAML 只需写 `runtime: ascend-a2` 或 `runtime: claude-glm`，可省略候选的 agent 字段（如 `baseline: {}` 与 `improved: {skill: ./my-skill}`）。预设内的 `env` 为非敏感环境变量并随 manifest 冻结；凭证通过已有环境注入，使用 `requires_env` 检查，不要把它们放进 YAML。预设不自动安装驱动、部署 NPU 或配置 SSH；特殊硬件仍需相应的实际运行环境或 Workflow。
+
+### 检查、执行、复用
+
+```text
+cap-eval check my-eval
+cap-eval check my-eval --offline
+cap-eval check my-eval --json
+cap-eval run my-eval -o runs/my-comparison
+cap-eval run my-eval -o runs/my-comparison --retry-infra
+cap-eval report runs/my-comparison
+```
+
+`check` 检查文件、配置、CLI 是否可用及必要环境变量，并显示计划试验数，不调用模型；offline 只检查配置，json 输出解析后的完整 manifest。运行展示逐试验开始和判定。指定相同输出目录可继续未完成试验，变更题目、标准、候选或冻结输入则必须开启新运行。
+
+对纯命令模式的无模型快速体验：`cap-eval run benchmarks/quickstart`。该示例有确定性通过和失败，不调用付费模型。
+
+也可以直接让 Codex/Claude Code 按仓库内 `skills/cap-eval/SKILL.md` 的流程工作，或者将该目录作为项目 Skill 安装到对应 Agent，让 Agent 按自然语言需求创建题集、设计验收标准并驱动评测流程。
+
+## 高级模式（兼容原有 YAML）
+
+简化格式在内部解析为与原有执行引擎兼容的 manifest。已有列表式 candidates、tasks、suite、BenchFlow、A2 和 FSDP 评测的配置保持不变。
+
 ## 运行与报告
 
 ```text

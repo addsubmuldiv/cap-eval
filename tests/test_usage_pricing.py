@@ -11,7 +11,7 @@ def write_json(path, value):
 
 
 def write_events(path, *events):
-    path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    path.write_text("".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events), encoding="utf-8")
 
 
 def claude_result(model="claude-sonnet-4-6"):
@@ -174,6 +174,7 @@ def test_codex_request_ledger_can_be_priced_by_request(tmp_path):
     write_events(source,
                  {"type": "session_meta", "payload": {"id": "actual-run"}},
                  {"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}},
+                 {"type": "response_item", "payload": {"output": "a\u2028b\u2029c"}},
                  charge, charge, {"type": "token_usage_record", "payload": {"response_id": "two", "usage": usage}},
                  {"type": "event_msg", "payload": {"type": "task_complete"}})
     assert main(["usage", "codex", str(source), "--provider", "openai", "--prices", "official",

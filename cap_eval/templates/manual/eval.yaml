@@ -1,0 +1,14 @@
+# 人工验收模板：候选结束后使用 cap-eval judge 录入判定和证据。
+tasks: tasks
+# model: your-model-id
+# repeats: 1
+# timeout_seconds: 1800
+verifier:
+  type: manual
+candidates:
+  baseline: codex
+  # improved:
+  #   agent: codex
+  #   skill: ./my-skill
+  # workflow:
+  #   command: [my-workflow, "--prompt-file", "{prompt}"]

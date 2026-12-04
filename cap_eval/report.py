@@ -49,7 +49,8 @@ def attempts_costs(attempt_lists: list[list[Attempt]], prices: dict | None = Non
     def usage(attempts):
         return [attempt.record["usage"] for attempt in attempts]
 
-    verifier = [attempt.record["verifier_usage"] for attempt in all_attempts if attempt.record.get("verifier_usage") is not None]
+    verifier = [attempt.record[key] for attempt in all_attempts
+                for key in ("verifier_script_usage", "verifier_usage") if attempt.record.get(key) is not None]
     groups = {
         "effective_judged": usage([attempt for attempt in effective if attempt.verdict in VALID_VERDICTS]),
         "pending": usage([attempt for attempt in effective if attempt.verdict == "pending"]),

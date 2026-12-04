@@ -1,0 +1,19 @@
+# 混合验收模板：先通过 verify.py，后按 rubric.md 进行 Agent 验收。
+tasks: tasks
+# model: your-model-id
+# repeats: 1
+# timeout_seconds: 1800
+# verifier_timeout_seconds: 300
+verifier:
+  type: hybrid
+  command: verify.py
+  agent: codex
+  rubric: rubric.md
+  # model: your-judge-model-id
+candidates:
+  baseline: codex
+  # improved:
+  #   agent: codex
+  #   skill: ./my-skill
+  # workflow:
+  #   command: [my-workflow, "--prompt-file", "{prompt}"]

@@ -134,6 +134,7 @@ def record_identity(manifest: dict, slot: Slot, number: int) -> dict:
 def interrupted_record(path: Path, identity: dict, manifest: dict) -> dict:
     reason = "Attempt was interrupted before its record was written"
     candidate = next(entry for entry in manifest["candidates"] if entry["id"] == identity["candidate_id"])
+    script_usage = path / "verifier-script-usage.json"
     return {
         **identity,
         "source": "interrupted",
@@ -141,6 +142,7 @@ def interrupted_record(path: Path, identity: dict, manifest: dict) -> dict:
         "reason": reason,
         "usage": candidate_usage(path, manifest["model"], candidate.get("usage", {}), partial=True),
         "verifier_usage": read_usage(path / "verifier-usage.json") if (path / "verifier-usage.json").exists() else None,
+        **({"verifier_script_usage": read_usage(script_usage)} if script_usage.exists() else {}),
         "evidence": sorted(entry.name for entry in path.iterdir()),
     }
 
@@ -168,6 +170,8 @@ def read_attempts(run_dir: Path, manifest: dict, slot: Slot, *, finalize_interru
             validate_usage(record.get("usage"))
             if record.get("verifier_usage") is not None:
                 validate_usage(record["verifier_usage"])
+            if record.get("verifier_script_usage") is not None:
+                validate_usage(record["verifier_script_usage"])
             evidence_list(record.get("evidence", []))
         else:
             record = interrupted_record(child, identity, manifest)
