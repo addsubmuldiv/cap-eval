@@ -68,7 +68,7 @@ resource_wait_seconds: 300
 | `baseline` | 否 | `false` | 设为 `true` 时自动添加同宿主、同模型、同隔离条件的裸基线候选（ID 为 `raw-codex` 或 `raw-claude-code`） |
 | `harness` | 否 | `auto` | 原生宿主类型：`auto`、`codex` 或 `claude-code`。`auto` 在执行环境中自动探测，两者都可用时优先选 `codex` |
 | `model` | 否 | `auto` | 传递给原生宿主的模型 ID；`auto` 沿用 CLI 默认模型，报告以实测模型为准 |
-| `tasks` | **是** | — | 题库根目录路径，自动扫描含 `prompt.md` 的直接子目录 |
+| `tasks` | **是** | — | 题库根目录路径，扫描直接子目录，缺 `prompt.md` 则报错；任务 ID 使用安全 ASCII 名称 |
 | `verifier` | **是** | — | Python 验收脚本路径（`.py`），或独立验收 Agent 对象（见 [验收指南](verification.md)） |
 | `defaults` | 否 | 见右 | 题目默认预算：`cards: 0`、`timeout_seconds: 600`、`verifier_timeout_seconds: 60` |
 | `machines` | 否 | `["local"]` | 执行机器列表，支持 `local` 和 `ssh://[user@]host[:port]`（可用本机 SSH 别名） |

@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **极简上手，平滑扩展**：支持一条 `cap-eval auto` 命令免写 YAML 试跑，也支持 5 行极简配置或完整 V2 配置。
-- **候选与验收彻底隔离**：支持确定性脚本验收与只读的**独立验收 Agent**（离线必过检查 + 私有标准/审查 Skill + 独立计量）。
+- **独立验收与两种运行模式**：可信本机开发使用独立进程及副本，正式评测使用 Docker 隔离、离线必过检查、私有标准及独立计量。
 - **多机与动态分卡**：原生支持本机进程、单机 Docker 与 SSH 多机 Docker，自动探测 NVIDIA GPU / Ascend NPU 并按任务卡数整组分配租约。
 - **精确的用量与计费**：内置 OpenAI / Anthropic / Gemini 宿主 API 中继与 11 种原生 CLI/SDK 日志解析，自带 `official` / `litellm` 价格快照与自定义价目表。
 - **严格可复现与跨运行对比**：运行前冻结任务输入、候选版本、镜像 ID 与价格快照；支持复用已有基线，用 `compare` 自动核对可比条件。
@@ -35,17 +35,18 @@ python -m pip install -e ".[ssh]"
 | 模板 | 验收方式 |
 | --- | --- |
 | `script`（默认） | 本机可运行的确定性验收 |
-| `agent` | 独立 Agent 审查，需要 Docker 和宿主 API 凭证 |
-| `hybrid` | 离线测试通过后独立 Agent 审查 |
+| `agent` | 可信本机 Agent 审查（已登录 Codex）；可切换严格 Docker 模式 |
+| `hybrid` | 确定性测试通过后独立 Agent 审查（本机开发或 Docker） |
 | `manual` | 人工验收，完整 V2 配置 |
 
 ```sh
 cap-eval init my-eval --template script
-cap-eval check my-eval/eval.yaml
-cap-eval run my-eval/eval.yaml -o runs/my-eval
+cd my-eval
+cap-eval check
+cap-eval run
 ```
 
-复制后编辑 `eval.yaml`、`tasks/<id>/prompt.md`、可选 `workspace/` 与对应的验收文件。模板使用 V2 原生协议，不需要自行编写适配器。`agent` 和 `hybrid` 先将示例镜像替换为实际可用的评测镜像。详见 [模板指南](cap_eval/templates/README.md)、[FSDPTraining 历史实战案例](examples/fsdp-onboarding/README.md)。
+复制后编辑 `eval.yaml`、`tasks/<id>/prompt.md`、可选 `workspace/` 与对应的验收文件。模板使用 V2 原生协议，不需要自行编写适配器。`agent` 和 `hybrid` 默认使用显式可信本机开发模式，先登录 Codex；无需 Docker。正式评测按模板注释切换 Docker 模式，并构建参考镜像。详见 [模板指南](cap_eval/templates/README.md)、[FSDPTraining 历史实战案例](examples/fsdp-onboarding/README.md)。
 
 ## 5 分钟快速上手
 

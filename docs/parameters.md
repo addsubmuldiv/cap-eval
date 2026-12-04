@@ -90,17 +90,17 @@ cap-eval run examples/workflow/parameters/eval.full.yaml -o runs/parameters-full
 
 | 参数 | 类型或默认值 | 用法 |
 | --- | --- | --- |
-| **`tasks`** | 必填，目录 | 每个含 `prompt.md` 的直接子目录是一道题。可在题目录下提供初始 `workspace/` |
+| **`tasks`** | 必填，目录 | 每个直接子目录必须有 `prompt.md`，缺失会报错；任务 ID 用 ASCII 字母/数字开头，可含 `-_.`，不可是 Windows 保留名。可提供初始 `workspace/` |
 | **`workflows`** | 列表，默认 `[]` | 每项写 `{name: workflow, path: ./workflow.py}` |
 | **`skills`** | 目录列表或候选 ID 到目录的映射，默认 `[]` | 目录含 `SKILL.md`。与 `workflows` 至少填一个，可一起使用 |
-| **`verifier`** | 必填，Python 脚本路径或对象 | 脚本示例 `./verify.py`。使用独立验收 Agent 时填写 `agent` 和 `rubric`，可选 `model`（默认 `auto`）、`skills`、`tools`、`usage` |
+| **`verifier`** | 必填，Python 脚本路径或对象 | 脚本示例 `./verify.py`。使用独立验收 Agent 时填写 `agent` 和 `rubric`，可选 `model`（默认 `auto`）、`skills`、`tools`、`usage`、`runtime`（默认 `docker`；`local` 为可信本机开发，不需要镜像） |
 | **`baseline`** | 布尔值，默认 `false` | 设为 `true` 加入同宿主的裸基线，例如 `raw-codex` |
 | **`harness` / `model`** | 均默认 `auto` | 宿主可选 `codex`、`claude-code`。复现实验宜明确模型 ID；这里的模型是候选 Agent 调用的模型 |
 | **`image` / `machines`** | 镜像默认省略；机器默认 `[local]` | 镜像可写标签或完整 ID；只有镜像时在发起命令的主机使用 Docker。远端执行可写 `machines: ["ssh://worker"]` 并配置镜像 |
 | `defaults.cards` | 非负整数，默认 `0` | 单题需要的加速卡数。正数启用动态分卡 |
 | `defaults.timeout_seconds` / `defaults.verifier_timeout_seconds` | 正整数，默认 `600` / `60` | 候选和验收各自的时间预算，单位为秒 |
 | `resource_wait_seconds` | 正整数，默认 `300` | 动态分卡时，单试次等候空闲卡组的秒数 |
-| `trusted_local_subscription` | 布尔值，默认 `false` | 允许可信候选复用本机 CLI 订阅。适用于本机进程方式 |
+| `trusted_local_subscription` | 布尔值，默认 `false` | 允许可信候选及 `verifier.runtime: local` 的验收 Agent 复用本机 CLI 订阅。不适用于 Docker |
 | `mounts`、`env`、`init_shell`、`shm_size`、`pids_limit`、`tmpfs_exec` | 需要 Docker，默认不填 | 见下方容器参数。极简格式把它们放在顶层 |
 | `repeats`、`infra_retries`、`schedule`、`pricing`、`usage`、`cache_policy`、`pinned_files`、`verifier_inputs` | 可选 | 见下方共享参数 |
 | `metrics`、`report_columns`、`report_agent` | 可选 | 见下方报表与计量参数 |

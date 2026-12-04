@@ -107,7 +107,7 @@ def child_env(
     for key in (host_system_env or {}).get(os.name, ()):
         if key in os.environ:
             inherited[key] = os.environ[key]
-    if phase == "verifier":
+    if phase in ("verifier", "reviewer"):
         blocked = {key.upper() for key in candidate_only_env}
         inherited = {k: v for k, v in inherited.items()
                      if not k.upper().startswith(("ANTHROPIC_", "OPENAI_", "GOOGLE_", "GEMINI_"))
@@ -153,12 +153,12 @@ def check_command_inputs(files: list[dict], config_dir: Path) -> None:
 
 def run_command(
     argv: list[str], files: list[dict], context: ExecutionContext, phase: str, timeout: int,
-    *, meter: dict | None = None, pass_env=(), capture=None, overhead=0, adapter=None,
+    *, meter: dict | None = None, pass_env=(), capture=None, overhead=0, adapter=None, review_skills=(), temporary_home=False,
 ) -> dict:
     started = time.monotonic()
     usage, verdict = phase_paths(context, phase)
     expanded = expand_command(argv, context, usage, verdict)
-    if phase == "candidate" and (context.candidate or {}).get("prompt_stdin"):
+    if phase in ("candidate", "reviewer") and (context.candidate or {}).get("prompt_stdin"):
         if executable := shutil.which(expanded[0]):
             expanded[0] = str(Path(executable).resolve())
     adapter_options = {"managed_metering": (), "candidate_only_env": (), "candidate_home_defaults": {}, "host_system_env": {}}
@@ -181,8 +181,8 @@ def run_command(
         ):
             options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
             candidate = getattr(context, "candidate", None) or {}
-            subscription = phase == "candidate" and candidate.get("credential_mode") == "subscription"
-            home = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="capeval-auth-"))) if subscription else None
+            subscription = phase in ("candidate", "reviewer") and candidate.get("credential_mode") == "subscription"
+            home = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="capeval-auth-"))) if subscription or temporary_home else None
             env = child_env(
                 context, usage, verdict, timeout, phase, pass_env,
                 candidate_only_env=adapter_options["candidate_only_env"],
@@ -203,6 +203,11 @@ def run_command(
                     shutil.copytree(context.artifact, target)
                     outcome["skill_installation"] = {"harness": context.candidate["harness"], "name": target.name,
                                                      "path": str(target), "method": "copy", "trigger_status": "unknown"}
+            if phase == "reviewer":
+                for artifact, skill in review_skills:
+                    target = skill_installation(skill, artifact, Path(env["HOME"]), local=True)
+                    if target is not None:
+                        shutil.copytree(artifact, target)
             protocol = (meter or {}).get("metering")
             if protocol and (not adapter or protocol in adapter_options["managed_metering"]):
                 keys = {"anthropic-relay": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"),
@@ -219,7 +224,7 @@ def run_command(
                         expanded = fixed_codex_relay(expanded, env["OPENAI_BASE_URL"])
                         outcome["argv"] = expanded
             stdin = subprocess.DEVNULL
-            if phase == "candidate" and (context.candidate or {}).get("prompt_stdin"):
+            if phase in ("candidate", "reviewer") and (context.candidate or {}).get("prompt_stdin"):
                 stdin = resources.enter_context(context.prompt.open("rb"))
             process = subprocess.Popen(
                 expanded, cwd=context.workspace, env=env,
@@ -350,9 +355,11 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     if task.get("reviewer"):
         from .reviewer import run_reviewer
         if progress := getattr(context, "progress", None):
-            progress("phase", slot=context.slot, phase="verifier", host=sandbox.get("host", "local"),
-                     devices=sandbox.get("_card_keys", sandbox.get("devices", [])))
+            progress("phase", slot=context.slot, phase="verifier", host=(sandbox or {}).get("host", "local"),
+                     devices=(sandbox or {}).get("_card_keys", (sandbox or {}).get("devices", [])))
         verification, verifier_execution, review_usage = run_reviewer(task, context, timeout, execution.get("isolation", {}))
+        if task["reviewer"].get("runtime") == "local":
+            isolation["verifier"] = "trusted-local-process"
         write_json(verdict_path, verification)
         if review_usage is not None:
             write_json(verifier_usage, review_usage)

@@ -31,7 +31,7 @@ def create_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="Create or resume a run")
-    run.add_argument("config", type=Path, help="Evaluation YAML configuration")
+    run.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML (default: ./eval.yaml)")
     auto = commands.add_parser("auto", help="Evaluate Skills and Workflows without writing YAML")
     auto.add_argument("--skill", action="append", default=[])
     auto.add_argument("--workflow", action="append", default=[], metavar="NAME=PYTHON_PATH")
@@ -52,9 +52,10 @@ def create_parser() -> argparse.ArgumentParser:
         mode.add_argument("--retry-infra", action="store_true", help="Allow another attempt for exhausted infrastructure failures")
     init = commands.add_parser("init", help="Copy an editable V2 evaluation template")
     init.add_argument("directory", type=Path)
-    init.add_argument("--template", choices=("script", "agent", "hybrid", "manual"), default="script")
+    init.add_argument("--template", choices=("script", "agent", "hybrid", "manual"), default="script",
+                      help="script: deterministic tests; agent: model review; hybrid: tests then model review; manual: human judgment")
     check = commands.add_parser("check", help="Check a plan and its environment before running it")
-    check.add_argument("config", type=Path)
+    check.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML (default: ./eval.yaml)")
     check.add_argument("--json", action="store_true")
 
     report = commands.add_parser("report", help="Refresh the report for an archived run")
@@ -251,7 +252,17 @@ def execute_plan(args, plan, run_dir, jobs, resource_pool):
                     for token, detail in resource_pool.cleanup_errors.items():
                         print(f"cap-eval: {resource_pool.reservations[token]['host']} ({token[:8]}): {detail}",
                               file=sys.stderr)
-        return write_report(run_dir, plan.manifest, offline=args.prepare_only and plan.report_agent is not None)
+        report_path = write_report(run_dir, plan.manifest, offline=args.prepare_only and plan.report_agent is not None)
+        report = read_json(run_dir / "report.json")
+        rows = report["candidates"]
+        if not args.prepare_only:
+            print("Results: " + "; ".join(
+                f"{r['id']}: {r['passed_runs']}/{r['planned_runs']} passed, {r['failed_runs']} failed, "
+                f"{r['pending_runs']} pending, {r['infra_error_runs']} infra errors, {r['missing_runs']} missing"
+                for r in rows), file=sys.stderr)
+            if any(r["pending_runs"] for r in rows):
+                print("Pending: see the judge command examples in the report.", file=sys.stderr)
+        return report_path
 
 
 def update_run(args: argparse.Namespace) -> Path:

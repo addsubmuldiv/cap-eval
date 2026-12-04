@@ -88,7 +88,17 @@ def artifact_ref(path):
 def scan_tasks(config, base, check):
     try:
         root = existing_path(config.get("tasks"), base, "tasks", directory=True)
-        dirs = [path for path in sorted(root.iterdir()) if path.is_dir() and (path / "prompt.md").is_file()]
+        dirs = []
+        for path in sorted(root.iterdir()):
+            if path.name.startswith("."):
+                continue
+            if path.is_dir():
+                if (path / "prompt.md").is_file():
+                    dirs.append(path)
+                else:
+                    check.issue(f"tasks/{path.name}", f"Missing {path / 'prompt.md'}. Rename the task prompt to prompt.md or remove the non-task directory from tasks/.")
+            elif path.suffix.lower() == ".md" and path.name.lower() != "readme.md":
+                check.issue(f"tasks/{path.name}", f"Expected tasks/<id>/prompt.md; move {path.name} into a task subdirectory.")
         if not dirs:
             raise EvalError(f"No tasks with prompt.md found in {root}. Add a task subdirectory.")
     except (OSError, EvalError) as error:
@@ -132,18 +142,26 @@ def verifier_command(value, base):
     return ["{python}", entry_path(path, base)]
 
 
-def reviewer_config(value, base, sandbox, check, *, credentials):
-    if set(value) - {"agent", "rubric", "skills", "tools", "model", "usage"}:
-        raise EvalError("Agent verifier accepts agent, rubric, skills, tools, model and usage.")
+def reviewer_config(value, base, sandbox, check, *, credentials, trusted_local=False):
+    if set(value) - {"agent", "rubric", "skills", "tools", "model", "usage", "runtime"}:
+        raise EvalError("Agent verifier accepts agent, rubric, skills, tools, model, runtime and usage.")
     agent = value.get("agent")
     if not isinstance(agent, str) or agent not in HARNESSES:
         raise EvalError("Use codex or claude-code as the verifier agent.")
-    if not sandbox:
-        raise EvalError("Agent verification requires a Docker image for read-only judging and offline checks.")
-    if credentials and sys.platform != "linux" and not check.hosts:
-        check.issue("verifier.agent", "A local verifier model relay requires Linux Docker.")
+    runtime = value.get("runtime", "docker")
+    if runtime not in ("docker", "local"):
+        raise EvalError("verifier.runtime must be docker or local.")
+    local = runtime == "local"
+    if local and sandbox:
+        raise EvalError("Local reviewer requires local process execution without image or remote machines; use runtime: docker for strict evaluation.")
+    if not local and not sandbox:
+        raise EvalError("Agent verification requires a Docker image for strict judging. For trusted local development, set verifier.runtime: local explicitly.")
+    if not local and credentials and sys.platform != "linux" and not check.hosts:
+        check.issue("verifier.agent", "Strict local model relay requires Linux Docker; use WSL/Linux or configure machines: [ssh://host].")
     if not harness_executable(agent, sandbox, check.hosts):
-        check.issue("verifier.agent", f"Install {HARNESSES[agent][0]} in the evaluation image.")
+        check.issue("verifier.agent", f"Install {HARNESSES[agent][0]} {'on PATH' if local else 'in the evaluation image'}.")
+    if local:
+        check.issue("verifier.runtime", "Trusted local development only: process/workspace copies are not host isolation; do not use for untrusted candidates or hidden tests.", severity="warning")
     rubric = existing_path(value.get("rubric"), base, "verifier.rubric")
     model = value.get("model", "auto")
     if not isinstance(model, str) or not re.fullmatch(r"[\w./:+-]{1,160}", model):
@@ -156,14 +174,26 @@ def reviewer_config(value, base, sandbox, check, *, credentials):
         raise EvalError("verifier.tools must map tool names to Python scripts.")
     usage = usage_settings(value.get("usage", {}))
     meter = HARNESSES[agent][1]
-    if usage.get("metering", meter) != meter or usage.get("format", agent) != agent or usage.get("billing") == "subscription":
-        raise EvalError("The verifier Agent uses its own host API relay.")
-    usage.update(format=agent, metering=meter)
-    if credentials and not relay_ready(meter, usage):
-        check.issue("verifier.usage", f"Configure host API credentials for the independent {meter} verifier.")
+    if usage.get("format", agent) != agent or usage.get("metering", meter) != meter:
+        raise EvalError("Verifier usage format and relay must match its agent.")
+    subscription = usage.get("billing") == "subscription"
+    if local and trusted_local and not usage.get("metering") and not usage.get("billing"):
+        subscription = not relay_ready(meter, usage) and bool(subscription_file(agent))
+    if subscription:
+        if not local or not trusted_local or usage.get("metering"):
+            raise EvalError("Verifier subscription requires runtime: local and trusted_local_subscription: true, without API metering.")
+        usage.update(format=agent, billing="subscription")
+        if credentials and not subscription_file(agent):
+            check.issue("verifier.usage", f"Log in to {agent} or configure its subscription credential file.")
+    else:
+        usage.update(format=agent, metering=meter)
+        if credentials and not relay_ready(meter, usage):
+            hint = " Or enable trusted_local_subscription: true and verifier.usage.billing: subscription for a logged-in CLI." if local else ""
+            check.issue("verifier.usage", f"Configure host API credentials for the independent {meter} verifier.{hint}")
     return {"agent": agent, "model": model, "rubric": str(rubric), "usage": usage,
             "skills": [str(existing_path(path, base, "verifier.skills", directory=True)) for path in skills],
-            "tools": {name: verifier_command(path, base) for name, path in tools.items()}}
+            "tools": {name: verifier_command(path, base) for name, path in tools.items()},
+            **({"runtime": "local", "credential_mode": "subscription" if subscription else "api"} if local else {})}
 
 
 def inspect_image(image, frozen):
@@ -462,7 +492,9 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
             _, names = {"openai-relay": ("openai", "OPENAI_API_KEY"),
                         "anthropic-relay": ("anthropic", "ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"),
                         "gemini-relay": ("gemini", "GOOGLE_API_KEY or GEMINI_API_KEY")}[meter]
-            check.issue("credentials", f"Configure {names} and any provider base URL for {meter} on the launch host.")
+            hint = (" For trusted local native candidates with an already logged-in CLI, set "
+                    "trusted_local_subscription: true instead (not available with Docker)." if not sandbox and candidate.get("harness") in HARNESSES else "")
+            check.issue("credentials", f"Configure {names} and any provider base URL for {meter} on the launch host.{hint}")
             warned.add(meter)
     if sandbox and all_metered:
         for candidate in candidates:
@@ -593,7 +625,8 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
         value = config.get("verifier")
         if isinstance(value, dict):
             verifier = None
-            reviewer = reviewer_config(value, base, sandbox, check, credentials=credentials)
+            reviewer = reviewer_config(value, base, sandbox, check, credentials=credentials,
+                                       trusted_local=config.get("trusted_local_subscription") is True)
             for row in check.tasks:
                 row["verifier"] = reviewer["agent"] + " (agent)"
         else:

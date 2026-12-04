@@ -11,7 +11,7 @@
 | 验收方式 | 适用场景 | 运行环境 | 判决产出 |
 | --- | --- | --- | --- |
 | **确定性脚本验收** | 单测、输出比对、静态检查、短训指标门禁 | 本机或 Docker | 脚本写入 `CAP_EVAL_VERDICT_FILE` |
-| **独立验收 Agent** | 代码审查、架构/风格评估、测试 + 人工标准结合 | Linux Docker | 离线必过工具 + 独立只读审查 Agent |
+| **独立验收 Agent** | 代码审查、架构/风格评估、测试 + 人工标准结合 | 可信本机开发或 Linux Docker | 必过工具 + 独立审查 Agent |
 | **人工录入 / 外部导入** | 需要人工复核的 `pending` 试验或外部系统结果 | 离线 CLI | `cap-eval judge` / `cap-eval import` |
 
 ---
@@ -69,9 +69,23 @@ Path(os.environ["CAP_EVAL_VERDICT_FILE"]).write_text(
 
 ## 二、独立验收 Agent
 
-当任务既有客观必过检查（如单测、构建），又需要结合代码质量、设计规范或 diff 进行主观判断时，可在 Linux Docker 环境下启用独立验收 Agent。
+当任务既有客观必过检查（如单测、构建），又需要结合代码质量、设计规范或 diff 进行主观判断时，可使用可信本机开发模式或 Linux Docker 严格模式。
 
-### 配置示例
+### 可信本机开发模式（无 Docker）
+
+```yaml
+trusted_local_subscription: true
+verifier:
+  agent: codex
+  runtime: local
+  rubric: ./acceptance.md
+  usage: {billing: subscription}
+defaults: {verifier_timeout_seconds: 600}
+```
+
+本机已登录 CLI 时可使用订阅；也可改为宿主 API 中继。仅支持本机进程执行，不同时启用 Docker 或远程机器。候选与验收者使用不同的工作目录和会话，验收只读审查提交副本，必过脚本使用独立副本（不强制断网）。但普通本机进程不具备容器级文件系统和网络隔离，验收材料不应被视为隐藏测试。本机结果标为开发态、证据有限，不可作为严格受控比较。正式评测使用下方 Docker 模式。
+
+### 严格 Docker 模式配置示例
 
 ```yaml
 image: eval-review:v1
@@ -104,7 +118,7 @@ flowchart LR
 
 ### 计量与对比注意事项
 
-- 验收 Agent 使用**独立的宿主 API 中继**访问模型（不支持订阅模式），其耗时、token 与费用单独归档，不混入候选执行成本。
+- 严格 Docker 验收使用独立宿主 API 中继，不支持订阅；可信本机验收可使用订阅，其模型用量来自客户端日志，不保证服务端确认。两种模式的耗时、token 与费用均单独归档，不混入候选执行成本。
 - `rubric`、`skills`、`tools` 和 `model` 都会随运行清单冻结。若两次运行更改了验收标准、审查 Skill、检查工具或验收模型，`cap-eval compare` 会将其标记为不可直接正式对比。
 
 ---

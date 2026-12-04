@@ -495,6 +495,11 @@ def build_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, e
                                  if name in task} for key, task in tasks.items()},
         "costs": attempts_costs(list(trials.values()), prices),
     }
+    report["model_usage_expected"] = any(
+        c.get("harness") or c.get("usage")
+        for c in manifest["candidates"]
+    ) or any(t.get("reviewer") for t in manifest["tasks"])
+    report["local_reviewer"] = any(t.get("reviewer", {}).get("runtime") == "local" for t in manifest["tasks"])
     if prices is not None:
         report["pricing_snapshot"] = {"sha256": json_digest(prices), "catalog": prices}
     return report
@@ -726,8 +731,11 @@ def assessment_markdown(pair):
     return lines
 
 
-def markdown(report: dict) -> str:
+def markdown(report: dict, run_dir: Path | None = None) -> str:
     candidates = report["candidates"]
+    observed = report["costs"]["observed_total"]
+    show_model = (report.get("model_usage_expected", True) or bool(observed.get("by_model"))
+                  or bool((observed.get("pricing") or {}).get("reported")))
     lines = [
         "# CapEval 评测报告", "",
         f"默认请求模型为 {table_value(report['model'])}。共 {report['task_count']} 道题，每题重复 {report['repeats']} 次。", "",
@@ -753,6 +761,21 @@ def markdown(report: dict) -> str:
         if row.get("kind") == "skill" and row.get("skill_activity"):
             line += skill_note(row["skill_activity"])
         lines.append(line)
+
+    if not show_model:
+        lines[2] = f"共 {report['task_count']} 道题，每题重复 {report['repeats']} 次。"
+        # Replace model-specific candidate summary columns and remove model notes.
+        header_index = next(i for i, line in enumerate(lines) if line.startswith("| 候选 |"))
+        lines = lines[:header_index] + [
+            "| 候选 | 至少通过一次的题数 | 有效验收 | 通过 | 失败 | 待验收 | 基础设施故障 | 缺失 |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            *(f"| {r['id']} | {r['passed_tasks']}/{r['task_count']} | {r['valid_runs']}/{r['planned_runs']} | "
+              f"{r['passed_runs']} | {r['failed_runs']} | {r['pending_runs']} | {r['infra_error_runs']} | {r['missing_runs']} |"
+              for r in candidates),
+            "", "未配置模型计量且未观测到模型用量。模型费用未知或不适用；未将缺失用量视为零。",
+        ]
+    if report.get("local_reviewer"):
+        lines += ["", "**本机开发模式（可信输入）**：验收 Agent 使用独立副本与本机进程，不提供容器级隔离；仅供开发调试，不能视为严格受控评测。"]
 
     if report["repeats"] > 1:
         lines += ["", "## 重复试验", "", "平均通过率只统计每一轮都完成验收的题目。", "",
@@ -816,45 +839,55 @@ def markdown(report: dict) -> str:
             results.append(verdict)
         lines.append(f"| {row['task_id']} | {row['repeat']} | " + " | ".join(results) + " |")
 
-    lines += ["", "## 已观测模型用量", "", "| 类别 | token |", "| --- | ---: |"]
-    labels = {"effective_judged": "有效试验中的候选", "pending": "等待验收的候选",
-              "infrastructure_attempts": "基础设施故障的尝试", "verifier": "独立验收",
-              "observed_total": "本次评测合计"}
-    for key, label in labels.items():
-        lines.append(f"| {label} | {observed_tokens(report['costs'][key])} |")
+    pending = next(((row["task_id"], arm, row["repeat"]) for row in report["matrix"]
+                    for arm, result in row["results"].items() if result["verdict"] == "pending"), None)
+    if pending:
+        task_id, arm, repeat = pending
+        command_dir = str(run_dir.resolve()) if run_dir is not None else "<run-dir>"
+        lines += ["", "## 待人工验收", "", "先检查交付物，将证据写入 review-notes.md（替换为实际证据路径），按真实结果选择 pass 或 fail：", "",
+                  "```sh", f'cap-eval judge "{command_dir}" --task {task_id} --candidate {arm} --repeat {repeat} --verdict pass --evidence review-notes.md',
+                  "```", "", "判定后刷新报告。" if run_dir is not None else "将 <run-dir> 替换为本次运行目录，然后刷新报告。"]
+    if show_model:
+        lines += ["", "## 已观测模型用量", "", "| 类别 | token |", "| --- | ---: |"]
+        labels = {"effective_judged": "有效试验中的候选", "pending": "等待验收的候选",
+                  "infrastructure_attempts": "基础设施故障的尝试", "verifier": "独立验收",
+                  "observed_total": "本次评测合计"}
+        for key, label in labels.items():
+            lines.append(f"| {label} | {observed_tokens(report['costs'][key])} |")
 
-    if any(row["usage"]["by_model"] for row in candidates):
-        show_cache = any(
-            "cache" in usage for row in candidates for usage in row["usage"]["by_model"].values()
-        )
-        header = "| 候选 | 模型 | 输入 token | 输出 token | 已知未缓存输入 | 已知缓存写入 |"
-        divider = "| --- | --- | ---: | ---: | ---: | ---: |"
-        if show_cache:
-            header += " 缓存读取 token | 缓存明细已测输入 token | 已测命中率 |"
-            divider += " ---: | ---: | ---: |"
-        lines += ["", "有效试验中的候选用量按模型列出。", "", header, divider]
-        for row in candidates:
-            for model, usage in sorted(row["usage"]["by_model"].items()):
-                label = model + ("（含未经确认的模型名）" if model in row["usage"]["unconfirmed_models"] else "")
-                line = f"| {row['id']} | {table_value(label)} | {number(usage['input_tokens'])} | {number(usage['output_tokens'])} |"
-                breakdown = usage.get("input_breakdown", {})
-                line += f" {number(breakdown.get('uncached_input_tokens'))} | {number(breakdown.get('cache_write_input_tokens'))} |"
-                if show_cache:
-                    cache = usage.get("cache", {})
-                    line += (
-                        f" {number(cache.get('read_input_tokens'))} | {number(cache.get('measured_input_tokens'))} |"
-                        f" {percent(cache.get('hit_rate_percent'))} |"
-                    )
-                lines.append(line)
-        if show_cache:
-            lines += ["", "已测命中率为缓存读取 token 除以缓存明细已测输入 token。"]
-    lines += efficiency_markdown((c["id"], c["all_attempts"], c["passed_usage"]) for c in candidates)
+        if any(row["usage"]["by_model"] for row in candidates):
+            show_cache = any(
+                "cache" in usage for row in candidates for usage in row["usage"]["by_model"].values()
+            )
+            header = "| 候选 | 模型 | 输入 token | 输出 token | 已知未缓存输入 | 已知缓存写入 |"
+            divider = "| --- | --- | ---: | ---: | ---: | ---: |"
+            if show_cache:
+                header += " 缓存读取 token | 缓存明细已测输入 token | 已测命中率 |"
+                divider += " ---: | ---: | ---: |"
+            lines += ["", "有效试验中的候选用量按模型列出。", "", header, divider]
+            for row in candidates:
+                for model, usage in sorted(row["usage"]["by_model"].items()):
+                    label = model + ("（含未经确认的模型名）" if model in row["usage"]["unconfirmed_models"] else "")
+                    line = f"| {row['id']} | {table_value(label)} | {number(usage['input_tokens'])} | {number(usage['output_tokens'])} |"
+                    breakdown = usage.get("input_breakdown", {})
+                    line += f" {number(breakdown.get('uncached_input_tokens'))} | {number(breakdown.get('cache_write_input_tokens'))} |"
+                    if show_cache:
+                        cache = usage.get("cache", {})
+                        line += (
+                            f" {number(cache.get('read_input_tokens'))} | {number(cache.get('measured_input_tokens'))} |"
+                            f" {percent(cache.get('hit_rate_percent'))} |"
+                        )
+                    lines.append(line)
+            if show_cache:
+                lines += ["", "已测命中率为缓存读取 token 除以缓存明细已测输入 token。"]
+        lines += efficiency_markdown((c["id"], c["all_attempts"], c["passed_usage"]) for c in candidates)
     metrics = [(row["task_id"], row["repeat"], arm, key, val) for row in report["matrix"] for arm, r in row["results"].items()
                for key, val in r.get("metrics", {}).items() if type(val) in (int, float)]
     if metrics:
         lines += ["", "## 验收指标", "", "| 任务 | 轮次 | 候选 | 指标 | 实测值 |", "| --- | ---: | --- | --- | ---: |"]
         lines.extend(f"| {t} | {i} | {a} | {table_value(k)} | {v:g} |" for t, i, a, k, v in metrics)
-    lines += pricing_markdown(report)
+    if show_model:
+        lines += pricing_markdown(report)
     return "\n".join(lines) + "\n"
 
 
@@ -884,5 +917,5 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
     if author is not None:
         return write_agent_report(report, destination, report_agent_profile(author))
     markdown_path, _ = next_report_paths(destination)
-    write_text(markdown_path, markdown(report))
+    write_text(markdown_path, markdown(report, run_dir))
     return markdown_path

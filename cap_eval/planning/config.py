@@ -72,7 +72,7 @@ def entries(value, label: str) -> list[dict]:
         identifier = nonempty(entry.get("id"), f"{label} id")
         if (not SAFE_ID.fullmatch(identifier) or identifier.endswith(".")
                 or PureWindowsPath(identifier).is_reserved()):
-            raise EvalError(f"Invalid {label} id: {identifier}")
+            raise EvalError(f"Invalid {label} id: {identifier}. Use ASCII letters/digits, hyphens, underscores or dots; start with a letter/digit, up to 80 characters, no trailing dot or Windows reserved name (e.g. word-count).")
         if identifier.casefold() in known:
             raise EvalError(f"Duplicate {label} id: {identifier}")
         known.add(identifier.casefold())
@@ -328,7 +328,8 @@ def freeze_reviewer(spec, task_rubric, base, prefix, sources):
             pin = register_input(sources, str(source), base, root / "tools" / tool["id"], directory=False)
             tools.append({"id": tool["id"], "script": {**pin, "mount_path": phase_target(source, base)}})
     return {"protocol": 1, "agent": spec["agent"], "model": spec["model"], "usage": spec["usage"], "rubrics": criteria,
-            "skills": skills, "tools": tools}
+            "skills": skills, "tools": tools,
+            **({"runtime": "local", "credential_mode": spec["credential_mode"]} if spec.get("runtime") == "local" else {})}
 
 
 def reviewer_input_paths(reviewer, sources):
@@ -600,7 +601,7 @@ def load_manifest(run_dir: Path) -> dict:
 def prepare_run(plan: Plan, run_dir: Path) -> None:
     output = run_dir.resolve()
     for task in plan.manifest["tasks"]:
-        if ("reviewer" not in task or task["sandbox"].get("host", "local") != "local"
+        if ("reviewer" not in task or not task.get("sandbox") or task["sandbox"].get("host", "local") != "local"
                 or "local" not in plan.manifest.get("quickstart", {}).get("machines", ["local"])):
             continue
         for mount in task["sandbox"].get("mounts", []):
