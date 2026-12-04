@@ -2,14 +2,15 @@
 
 ## 一、CLI 子命令一览
 
-CapEval 提供 9 个子命令，覆盖从零配置试跑到正式多轮对比的全流程：
+CapEval 提供评测、报告和日志分析命令。
 
 | 命令 | 用途 | 常用示例 |
 | --- | --- | --- |
 | `cap-eval auto` | 免写 YAML 直接评测 Skill / Workflow | `cap-eval auto --workflow review=./wf.py --tasks ./tasks --verifier ./verify.py` |
 | `cap-eval check` | 预检配置、题库、凭证、机器、镜像与空闲卡 | `cap-eval check eval.yaml` / `cap-eval check eval.yaml --json` |
-| `cap-eval run` | 创建或续跑评测，生成 `report.md` 和 `report.json` | `cap-eval run eval.yaml -o runs/v1` |
-| `cap-eval report` | 离线重算已有归档的报告（支持切换价格快照） | `cap-eval report runs/v1 --prices litellm -o runs/v1-repriced` |
+| `cap-eval run` | 创建或续跑评测，输出 Markdown 和 `report.json` | `cap-eval run eval.yaml -o runs/v1` |
+| `cap-eval report` | 重出已有归档的报告，沿用已配置的报表 Agent | `cap-eval report runs/v1 --prices litellm -o runs/v1-repriced` |
+| `cap-eval analyze-failures` | 用 Agent 分析最终失败的归档日志并刷新报告 | `cap-eval analyze-failures runs/v1 --image <image-id> --model <model-id>` |
 | `cap-eval compare` | 跨多次归档按题配对比较候选，核对可比条件 | `cap-eval compare --arm raw=runs/base:raw --arm wf=runs/new:wf` |
 | `cap-eval usage` | 解析单次试验的原生日志并可选估算费用 | `cap-eval usage claude-code out.jsonl --prices official` |
 | `cap-eval freeze-prices` | 从本地 LiteLLM 价目文件提取指定模型并冻结快照 | `cap-eval freeze-prices catalog.json --model foo --as-of 2026-12-01 -o prices.json` |
@@ -29,7 +30,7 @@ CapEval 提供 9 个子命令，覆盖从零配置试跑到正式多轮对比的
 
 `cap-eval check eval.yaml` 不发起真实模型请求，也不自动拉取镜像，而是一次性汇总所有可发现的问题（缺失文件、验收入口放进工作区、缺少 API Key、镜像缺失或不一致、机器卡数不足等），发现错误时返回非零退出码。加 `--json` 可输出机器可读的诊断结构，便于接入 CI。
 
-在交互终端运行 `cap-eval run` 时，stderr 会实时刷新当前完成数、通过/失败/故障/重试统计以及各机器和卡号上的执行阶段；当 stdout 被重定向时，stdout 依然只输出最终 `report.md` 的路径。
+在交互终端运行 `cap-eval run` 时，stderr 会实时刷新当前完成数、通过/失败/故障/重试统计以及各机器和卡号上的执行阶段；当 stdout 被重定向时，stdout 依然只输出实际生成的报告路径。
 
 ---
 
@@ -52,6 +53,14 @@ runs/my-eval/
 ---
 
 ## 三、报告指标怎么看
+
+配置 `report_agent` 后，Markdown 报告的逐试验指标一览按任务、轮次和候选列出最终结果、耗时、用量、费用及已配置的任务指标。失败原因列来自最终交付、读取交付物或独立验收。最终通过时该列显示 `—`。
+
+已有归档也可以用 `cap-eval report runs/v1 --agent codex --image <sha256:ID> --model <模型ID>` 让 Agent 出报表。程序生成模板，Agent 写 Python 脚本，框架在关闭网络的容器里执行脚本并校验表格数值。校验出错会打回修改脚本。通过后保存 Markdown 和对应的 Python 脚本，报表 Agent 的运行信息另存 `report-author.json`。
+
+Markdown 默认保存为 `report.md`。同名时保留旧文件，新报告按 `report-2.md`、`report-3.md` 编号。Agent 生成的脚本使用相同编号，例如 `report-renderer-2.py`。输入和配置完全一致时，Agent 报表复用上一次校验通过的文件。只重新取数时，用 `cap-eval report runs/v1 --offline` 生成 `report.json`。
+
+可以单独运行 `analyze-failures`，让通用 Agent 分析归档中的相关日志。使用包含 Python 和对应 CLI 的 Docker 镜像，`--image` 填完整的 `sha256:` 镜像 ID。命令默认使用 Codex，也可指定 `--harness claude-code`。本机模型中继需要 Linux Docker，其他系统可用 `--host ssh://...` 指定执行机。分析只使用框架选出的日志片段，通过配置的模型中继发送。分析用量单独归档，结果写回同一列，判定和评测费用仍取原记录。
 
 1. **通过率与状态分类**：
    - 逐题通过率的分母为**有效验收次数**（`pass + fail`）。

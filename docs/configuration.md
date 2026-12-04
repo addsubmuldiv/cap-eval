@@ -136,7 +136,7 @@ Skill 和 Workflow 的展示版本（`artifact_ref`）优先取 Git 提交号；
 
 ## 二、完整配置（Standard V2 Config）
 
-当需要自定义任意命令行候选、逐题指定不同验收命令、使用 BenchFlow 任务包、精细配置静态 `resources` 或业务指标 `metrics` 时，使用完整配置：
+当需要自定义任意命令行候选、逐题指定不同验收命令、使用 BenchFlow 任务包或精细配置静态 `resources` 时，使用完整配置：
 
 ```yaml
 schema_version: 1
@@ -204,6 +204,42 @@ tasks:
 
 ---
 
+### 任务指标与总表
+
+极简配置和完整版都支持 `metrics` 与 `report_columns`。共享指标写在 `eval.yaml` 顶层。单题可以在极简配置的 `task.yaml` 或完整版的 `tasks` 条目追加不同名的指标。一个任务内重复声明同名指标时，预检会指出两处声明位置。自定义列头与内置列头或同一任务的其他列头重名时，预检也会报错。多道任务可以共用一列，前提是该列的指标键、格式和单位一致。
+
+```yaml
+metrics:
+  start:
+    label: 首步 Loss
+    format: ".4f"
+  end:
+    label: 末步 Loss
+    format: ".4f"
+  accuracy: higher
+report_columns:
+  - label: 训练 Loss
+    pair: [start, end]
+```
+
+验收器在 `verdict.json` 的 `metrics` 中写原始数值。带 `direction` 的指标参与质量对比，省略方向的指标只展示。可用 `label`、`unit` 和 `format` 控制显示。Agent Reviewer 的离线工具指标用 `source: {tool: tests, metric: accuracy}` 绑定到指定工具。
+
+验收器用已有的 `reason` 字段描述最终验收失败。交付物无法打开或解析时可附 `phase: read_delivery`，总表会标明失败环节。
+
+### 让 Agent 生成最终报表
+
+在评测配置顶层指定一次报表 Agent。CapEval 按固定字段和本次自定义指标生成模板。Agent 根据模板和示例写 Python 脚本，CapEval 在关闭网络的容器中把真实报告数据交给脚本填表。
+
+```yaml
+report_agent:
+  agent: codex
+  image: "sha256:<完整 Docker 镜像 ID>"
+  model: "<模型 ID>"
+  # host: ssh://docker-worker
+```
+
+`check` 会验证报表镜像、执行机和中继凭证。程序校验脚本输出的章节、表头、行列、判定和数值。错误会退给同一 Agent 修改脚本，最多打回两次。机器可读的 `report.json` 会先保存。
+
 ## 三、命令契约：占位符与环境变量
 
 无论极简配置还是完整配置，命令候选与验收脚本均通过以下约定与 CapEval 交互：
@@ -224,4 +260,5 @@ tasks:
 | `CAP_EVAL_WORKSPACE` | 候选 / 验收 | 本次试验的工作区路径（候选可写，验收阶段只读） |
 | `CAP_EVAL_TASK_ID` | 候选 / 验收 | 当前题目 ID（多题共用一个验收脚本时用于区分题目） |
 | `CAP_EVAL_USAGE_FILE` | 候选 | 候选自行写出标准用量 JSON 的目标文件路径 |
+| `CAP_EVAL_DIAGNOSTICS_FILE` | 候选 | 可选诊断 JSON，支持 `review_rejections` 和 `first_pass` |
 | `CAP_EVAL_VERDICT_FILE` | 验收 | 验收脚本写出判决 JSON 的目标文件路径（如 `{"verdict": "pass"}`） |

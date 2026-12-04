@@ -180,11 +180,12 @@ flowchart LR
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [配置指南](docs/configuration.md) | 极简配置与完整配置全字段说明、题库目录约定、凭证模式、环境变量与占位符契约 |
+| [V2 参数参考](docs/parameters.md) | 必填项、默认值、极简和完整 YAML 字段、CLI 参数 |
+| [配置指南](docs/configuration.md) | 极简配置与完整配置配置示例、题库目录约定、凭证模式、环境变量与占位符契约 |
 | [验收机制指南](docs/verification.md) | 确定性脚本验收、独立验收 Agent（rubric / 审查 Skill / 离线工具）、`judge` 人工复核与 `import` 导入 |
 | [运行环境、多机与动态分卡](docs/runtime-and-scheduling.md) | 本机进程 vs Docker 隔离、容器参数、SSH 多机认证、GPU/NPU 探测、动态分卡与断线租约回收 |
 | [Token 用量与费用核算](docs/usage-and-pricing.md) | 宿主 API 中继、11 种原生日志格式、Claude Code 接入 GLM 等第三方渠道、`official`/`litellm`/自定义价目表 |
-| [CLI 参考、报告与对比](docs/cli-and-reports.md) | 全部 9 个子命令用法、归档目录结构、通过率/耗时/成本指标解读、复用基线与 `compare` 核对规则 |
+| [CLI 参考、报告与对比](docs/cli-and-reports.md) | 子命令用法、归档目录结构、通过率/耗时/成本指标解读、复用基线与 `compare` 核对规则 |
 | [架构设计与核心原则](docs/architecture.md) | V2 设计理念、核心数据流与源码各模块职责 |
 
 ---

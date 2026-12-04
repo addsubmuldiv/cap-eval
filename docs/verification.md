@@ -123,7 +123,7 @@ cap-eval judge runs/my-eval \
   --reason "Verified edge case handling manually"
 ```
 
-可多次传入 `--evidence` 附加多份证据文件；录入后会自动重算运行目录中的 `report.md` 和 `report.json`。
+可多次传入 `--evidence` 附加多份证据文件；录入后会刷新运行目录中的 `report.json`，并输出本次 Markdown 报告的路径。同名的旧 Markdown 会保留。
 
 ### 导入外部运行结果
 
