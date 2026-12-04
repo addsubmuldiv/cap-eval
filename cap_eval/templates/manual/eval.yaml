@@ -1,0 +1,14 @@
+# Full V2 configuration: omit verifier for manual judgment.
+schema_version: 1
+model: local
+timeout_seconds: 600
+candidates:
+  - id: workflow
+    kind: workflow
+    artifact_ref: example-v1
+    entry: ["{python}", "{root}/workflow.py"]
+  # Add a second candidate using the same task.
+tasks:
+  - id: count-words
+    prompt: tasks/count-words/prompt.md
+    workspace: tasks/count-words/workspace

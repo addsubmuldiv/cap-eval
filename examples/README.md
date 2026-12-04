@@ -35,3 +35,7 @@ cap-eval run examples/benchflow/eval.yaml -o runs/example-benchflow
 如 `bench` 不在默认 `PATH` 中，可通过环境变量 `CAP_EVAL_BENCHFLOW_BIN` 指定其可执行路径。BenchFlow 任务包使用其自身的验收时限；普通命令任务使用 CapEval 配置中的 `verifier_timeout_seconds`。
 
 相关文件：[eval.yaml](benchflow/eval.yaml) · [order-totals/task.md](benchflow/order-totals/task.md)
+
+## 3. FSDPTraining historical case
+
+[Real NPU evaluation reference](fsdp-onboarding/README.md): task design, historical source and verified replay results. The historical host adapter requires a V2 port.

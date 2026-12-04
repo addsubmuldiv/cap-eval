@@ -20,6 +20,7 @@ from .reporting.crossrun import compare_runs, comparison_markdown
 from .accounting.litellm import import_catalog
 from .accounting.usage import NATIVE_FORMATS, usage_settings, validate_usage
 from .planning.quickstart import Check, is_compact, preflight
+from .planning.templates import init_project
 from .execution.progress import TerminalProgress
 from .sandbox.remote_docker import parse_remote_host
 from .sandbox.resource_pool import ResourcePool
@@ -49,6 +50,9 @@ def create_parser() -> argparse.ArgumentParser:
         mode = command.add_mutually_exclusive_group()
         mode.add_argument("--prepare-only", action="store_true", help="Write the manifest and snapshots without executing trials")
         mode.add_argument("--retry-infra", action="store_true", help="Allow another attempt for exhausted infrastructure failures")
+    init = commands.add_parser("init", help="Copy an editable V2 evaluation template")
+    init.add_argument("directory", type=Path)
+    init.add_argument("--template", choices=("script", "agent", "hybrid", "manual"), default="script")
     check = commands.add_parser("check", help="Check a plan and its environment before running it")
     check.add_argument("config", type=Path)
     check.add_argument("--json", action="store_true")
@@ -317,6 +321,11 @@ def read_usage_command(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = create_parser().parse_args(argv)
     try:
+        if args.command == "init":
+            project = init_project(args.directory, args.template)
+            print(f"Created {project}; edit eval.yaml, tasks and acceptance files before running.")
+            print(f'Next: cap-eval check "{project / "eval.yaml"}"')
+            return 0
         if args.command == "compare":
             result = compare_runs(args.arm, args.baseline, load_prices(args.prices) if args.prices else None,
                                   exploratory=args.exploratory)

@@ -30,6 +30,23 @@ python -m pip install -e ".[ssh]"
 
 ---
 
+## 项目模板
+
+| 模板 | 验收方式 |
+| --- | --- |
+| `script`（默认） | 本机可运行的确定性验收 |
+| `agent` | 独立 Agent 审查，需要 Docker 和宿主 API 凭证 |
+| `hybrid` | 离线测试通过后独立 Agent 审查 |
+| `manual` | 人工验收，完整 V2 配置 |
+
+```sh
+cap-eval init my-eval --template script
+cap-eval check my-eval/eval.yaml
+cap-eval run my-eval/eval.yaml -o runs/my-eval
+```
+
+复制后编辑 `eval.yaml`、`tasks/<id>/prompt.md`、可选 `workspace/` 与对应的验收文件。模板使用 V2 原生协议，不需要自行编写适配器。`agent` 和 `hybrid` 先将示例镜像替换为实际可用的评测镜像。详见 [模板指南](cap_eval/templates/README.md)、[FSDPTraining 历史实战案例](examples/fsdp-onboarding/README.md)。
+
 ## 5 分钟快速上手
 
 ### 方式 1：跑通自带示例（无需模型 Key）

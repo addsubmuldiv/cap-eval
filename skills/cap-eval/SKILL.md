@@ -1,0 +1,15 @@
+---
+name: cap-eval
+description: Create and run paired CapEval V2 evaluations for benign engineering tasks, comparing Agent, Skill and Workflow completion, token usage and time.
+---
+
+# CapEval V2 workflow
+
+Use the V2 repository README, `docs/configuration.md`, and `docs/verification.md`. Check that the checkout is V2 (contains `cap_eval/planning/quickstart.py`) before making changes. Do not assume an older checkout has the same schema.
+
+1. Identify the candidate versions, model, comparable execution environment, tasks and measurable completion criteria. Reuse frozen existing tasks where appropriate.
+2. Run `cap-eval init <directory> --template <script|agent|hybrid|manual>`. Edit the copied template, not the framework. For compact projects place each prompt at `tasks/<id>/prompt.md` with optional `workspace/` and `task.yaml` for budgets.
+3. Prefer deterministic acceptance whenever possible. The script writes verdict JSON to `CAP_EVAL_VERDICT_FILE`; independent Agent review requires Docker and host API relay. Define criteria before evaluating candidates, keep private reference inputs isolated, and test positive/negative controls.
+4. Configure compact `skills`, `workflows`, `baseline`, `harness`, `model`, `tasks` and `verifier` as needed. For custom commands use the documented full V2 configuration. For historical hardware workflows see `examples/fsdp-onboarding/README.md`; do not claim the old adapter is V2-compatible until independently validated.
+5. Run `cap-eval check <directory>/eval.yaml`, resolve preflight failures, verify the planned task/candidate count and environment. Confirm costly runs if scope is not already approved.
+6. Run `cap-eval run <directory>/eval.yaml -o <output>`. Keep raw evidence, reuse output only for compatible runs and retry infrastructure failures separately. Use `cap-eval compare` for compatible archived runs; report planned, valid and passed counts, separate verification cost, token coverage and runtime. Do not infer savings from missing usage or treat infrastructure failure as task failure.

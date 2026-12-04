@@ -1,0 +1,12 @@
+# Compact V2 configuration. Replace the example candidate and task.
+workflows:
+  - name: workflow
+    path: ./workflow.py
+# skills: [./skills/my-skill]
+# baseline: true
+# harness: codex
+# model: auto
+# repeats: 1
+# defaults: {cards: 0, timeout_seconds: 600, verifier_timeout_seconds: 60}
+tasks: ./tasks
+verifier: ./verify.py
