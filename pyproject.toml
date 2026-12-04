@@ -16,4 +16,4 @@ cap-eval = "cap_eval.cli:main"
 include = ["cap_eval*"]
 
 [tool.setuptools.package-data]
-cap_eval = ["official-prices.json", "templates/*/*.yaml", "templates/*/*.md", "templates/*/*.py", "templates/*/tasks/*.md"]
+cap_eval = ["official-prices.json"]

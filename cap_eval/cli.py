@@ -16,7 +16,6 @@ from .pricing import load_prices, summarize_pricing
 from .storage import EvalError, json_digest, run_lock, write_json
 from .trials import validate_usage
 from .usage import NATIVE_FORMATS, usage_settings
-from .simple import AGENTS, init_project, preflight
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -24,24 +23,11 @@ def create_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="Create or resume a run")
-    run.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML or project directory (default: eval.yaml)")
+    run.add_argument("config", type=Path, help="Evaluation YAML configuration")
     run.add_argument("-o", "--output", "--run-dir", type=Path, help="Run directory")
-    run.add_argument("--candidate", action="append", metavar="ID", help="Execute only this candidate in the existing plan")
     mode = run.add_mutually_exclusive_group()
     mode.add_argument("--prepare-only", action="store_true", help="Write the manifest and snapshots without executing trials")
     mode.add_argument("--retry-infra", action="store_true", help="Allow another attempt for exhausted infrastructure failures")
-
-    init = commands.add_parser("init", help="Create a ready-to-edit evaluation project")
-    init.add_argument("directory", type=Path)
-    init.add_argument("--agent", choices=AGENTS, default="codex")
-    init.add_argument("--template", "--verifier", dest="verifier",
-                      choices=("agent", "script", "hybrid", "manual"), default="agent",
-                      help="Copy a reusable project template (default: agent)")
-
-    check = commands.add_parser("check", help="Validate configuration and show trial count without running agents")
-    check.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"))
-    check.add_argument("--offline", action="store_true", help="Skip local executable and environment checks")
-    check.add_argument("--json", action="store_true", help="Show the fully resolved manifest")
 
     report = commands.add_parser("report", help="Recompute a run's JSON and Markdown reports offline")
     report.add_argument("run_dir", type=Path)
@@ -80,36 +66,9 @@ def new_run_path(config: Path) -> Path:
     return config.resolve().parent / "runs" / f"{config.stem}-{timestamp}-{uuid4().hex[:8]}"
 
 
-def config_path(path: Path) -> Path:
-    return path / "eval.yaml" if path.is_dir() else path
-
-
-def print_plan(manifest: dict) -> None:
-    tasks, candidates = manifest["tasks"], manifest["candidates"]
-    repeats = manifest["repeats"]
-    print(f"{len(tasks)} task(s) x {len(candidates)} candidate(s) x {repeats} repeat(s) = "
-          f"{len(tasks) * len(candidates) * repeats} trials")
-    print("Tasks: " + ", ".join(t["id"] for t in tasks))
-    print("Candidates: " + ", ".join(c["id"] for c in candidates))
-    print(f"Model: {manifest['model']}; timeout: {manifest['timeout_seconds']}s; "
-          f"verifier timeout: {manifest['verifier_timeout_seconds']}s")
-    if manifest["model"] == "default" and (any("agent" in c for c in candidates) or any("judge" in t for t in tasks)):
-        print("Note: native agent defaults are used; specify model for a controlled comparison.")
-    if any(t["backend"] == "command" and t["verifier"] is None for t in tasks):
-        print("Note: tasks without a verifier need manual judgment.")
-
-
 def run_from_config(args: argparse.Namespace) -> Path:
-    config = config_path(args.config)
-    plan = load_plan(config)
-    selected = set(args.candidate) if args.candidate else None
-    if selected and (unknown := selected - {c["id"] for c in plan.manifest["candidates"]}):
-        raise EvalError(f"Candidates outside the run plan: {', '.join(sorted(unknown))}")
-    if not args.prepare_only:
-        preflight(plan.manifest, selected)
-    if "simple" in plan.manifest:
-        print_plan(plan.manifest)
-    run_dir = (args.output or new_run_path(config)).resolve()
+    plan = load_plan(args.config)
+    run_dir = (args.output or new_run_path(args.config)).resolve()
     for source, _ in plan.sources.values():
         if source.is_dir() and run_dir.is_relative_to(source):
             raise EvalError(f"Run directory must be outside pinned task input: {source}")
@@ -117,8 +76,7 @@ def run_from_config(args: argparse.Namespace) -> Path:
     with run_lock(run_dir):
         prepare_run(plan, run_dir)
         if not args.prepare_only:
-            run_trials(run_dir, plan, retry_infra=args.retry_infra,
-                       only_candidates=selected, progress="simple" in plan.manifest)
+            run_trials(run_dir, plan, retry_infra=args.retry_infra)
         write_report(run_dir, plan.manifest)
     return run_dir
 
@@ -166,22 +124,6 @@ def read_usage_command(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = create_parser().parse_args(argv)
     try:
-        if args.command == "init":
-            project = init_project(args.directory, agent=args.agent, verifier=args.verifier)
-            print(f"Created {project}")
-            print(f'Next: cap-eval check "{project}"')
-            print(f'Run:  cap-eval run "{project}"')
-            return 0
-        if args.command == "check":
-            plan = load_plan(config_path(args.config))
-            if not args.offline:
-                preflight(plan.manifest)
-            if args.json:
-                print(json.dumps(plan.manifest, ensure_ascii=False, indent=2, allow_nan=False))
-            else:
-                print_plan(plan.manifest)
-                print("Configuration OK")
-            return 0
         if args.command == "usage":
             read_usage_command(args)
             return 0

@@ -6,4 +6,3 @@ __pycache__/
 build/
 dist/
 runs/
-benchmarks/fsdp-onboarding/eval.local*.yaml

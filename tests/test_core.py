@@ -104,24 +104,6 @@ def test_isolates_inputs_and_pairs_independent_verdicts(fixture):
     assert main(["run", str(config), "-o", str(output)]) != 0
 
 
-def test_candidate_filter_resumes_selected_slots_without_changing_manifest(fixture):
-    config = configure(fixture, ["old", "next", "retry"])
-    output = fixture / "filtered"
-    args = ["run", str(config), "-o", str(output)]
-    assert main([*args, "--candidate", "old"]) == 0
-    manifest = read(output / "manifest.json")
-    previous = read(record_dir(output, "old") / "record.json")
-    unfinished = record_dir(output, "retry")
-    unfinished.mkdir(parents=True)
-
-    assert main([*args, "--candidate", "old", "--candidate", "next"]) == 0
-    assert read(output / "manifest.json") == manifest
-    assert read(record_dir(output, "old") / "record.json") == previous
-    assert read(record_dir(output, "next") / "record.json")["verdict"] == "pass"
-    assert not (unfinished / "record.json").exists()
-    assert main([*args, "--candidate", "typo"]) == 1
-
-
 def test_runner_prices_native_usage_and_recomputes_without_source_catalog(fixture):
     output = fixture / "out"
     config = configure(fixture, ["retry"], retries=1)

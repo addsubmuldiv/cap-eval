@@ -44,7 +44,7 @@ def read_events(path: Path) -> tuple[list[dict], bool]:
         events = objects(parsed)
         return events, len(events) != len(parsed)
     events, truncated = [], False
-    for line in text.split("\n"):
+    for line in text.splitlines():
         line = line.strip()
         if line.startswith("data:"):
             line = line[5:].lstrip()

@@ -167,18 +167,11 @@ def load_tasks(config: dict, config_dir: Path, sources: dict) -> list[dict]:
             "id": entry["id"],
             "backend": backend,
             "prompt": register_input(sources, entry.get("prompt"), base, prefix / "prompt", directory=False),
-            "workspace": (register_input(sources, entry.get("workspace"), base, prefix / "workspace", directory=True)
-                          if "workspace" in entry or not entry.get("simple") else None),
+            "workspace": register_input(sources, entry.get("workspace"), base, prefix / "workspace", directory=True),
             "verifier": verifier,
             "verifier_files": command_files(verifier, config_dir),
             "environment": metadata(entry.get("environment", {}), f"{prefix} environment"),
         }
-        if entry.get("simple"):
-            if "rubric" in entry:
-                task["rubric"] = register_input(sources, entry["rubric"], base, prefix / "rubric", directory=False)
-                task["judge"] = entry["judge"]
-                task["judge_model"] = entry["judge_model"]
-                task["judge_usage"] = usage_settings(entry["judge_usage"])
         if backend == "benchflow":
             if verifier is not None:
                 raise EvalError(f"{prefix} uses the verifier in its native BenchFlow task")
@@ -209,31 +202,18 @@ def load_candidates(config: dict, config_dir: Path, backends: set[str]) -> list[
         usage = {**default_usage, **usage_settings(entry.get("usage", {}))}
         if usage:
             candidate["usage"] = usage
-        if config.get("simple") and "agent" in entry:
-            candidate["agent"] = entry["agent"]
-            for artifact in ("skill", "plugin"):
-                if artifact in entry:
-                    candidate[artifact + "_source"] = entry[artifact]
         candidates.append(candidate)
     return candidates
 
 
 def load_plan(path: Path) -> Plan:
-    from .simple import normalize
-
     path = path.resolve()
-    config = normalize(load_mapping(path), path.parent)
+    config = load_mapping(path)
     if type(config.get("schema_version")) is not int or config["schema_version"] != SCHEMA_VERSION:
         raise EvalError(f"schema_version must be {SCHEMA_VERSION}")
     sources = {}
     tasks = load_tasks(config, path.parent, sources)
     candidates = load_candidates(config, path.parent, {task["backend"] for task in tasks})
-    for candidate in candidates:
-        for artifact in ("skill", "plugin"):
-            if artifact + "_source" in candidate:
-                candidate[artifact] = register_input(sources, candidate.pop(artifact + "_source"), path.parent,
-                                                     Path("candidates") / candidate["id"] / artifact, directory=True)
-                candidate["artifact_ref"] += "@sha256:" + candidate[artifact]["sha256"]
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "model": nonempty(config.get("model"), "model"),
@@ -254,8 +234,6 @@ def load_plan(path: Path) -> Plan:
         manifest["pinned_files"] = pinned_files(config["pinned_files"], path.parent, sources)
     if "pricing" in config:
         manifest["pricing"] = load_prices(nonempty(config["pricing"], "pricing"), path.parent)
-    if "simple" in config:
-        manifest["simple"] = config["simple"]
     manifest["fingerprint"] = json_digest(manifest)
     return Plan(path.parent, manifest, sources)
 
