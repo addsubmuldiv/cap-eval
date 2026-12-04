@@ -24,7 +24,8 @@ CONTAINER_OPTIONS = ("shm_size", "pids_limit", "tmpfs_exec", "init_shell", "env"
 COMPACT_FIELDS = {
     "skills", "workflows", "tasks", "verifier", "baseline", "harness", "machines", "image", "mounts",
     "defaults", "model", "pricing", "repeats", "infra_retries", "schedule", "pinned_files", "usage",
-    "verifier_inputs", "cache_policy", "trusted_local_subscription", "resource_wait_seconds", *CONTAINER_OPTIONS,
+    "verifier_inputs", "cache_policy", "trusted_local_subscription", "resource_wait_seconds", "metrics",
+    "report_columns", "report_agent", *CONTAINER_OPTIONS,
 }
 BUDGETS = {"cards": 0, "timeout_seconds": 600, "verifier_timeout_seconds": 60}
 HARNESSES = {"codex": ("codex", "openai-relay"), "claude-code": ("claude", "anthropic-relay")}
@@ -103,8 +104,8 @@ def scan_tasks(config, base, check):
         try:
             spec = path / "task.yaml"
             override = load_mapping(spec) if spec.exists() else {}
-            if override.keys() - BUDGETS.keys():
-                raise EvalError("Task overrides support cards, timeout_seconds, and verifier_timeout_seconds.")
+            if override.keys() - (BUDGETS.keys() | {"metrics", "report_columns"}):
+                raise EvalError("Task overrides support budgets, metrics, and report_columns.")
             budget = {name: bounded_int(override.get(name, defaults.get(name, value)), name, int(name != "cards"))
                       for name, value in BUDGETS.items()}
             check.tasks.append({"id": path.name, **budget})
@@ -117,6 +118,7 @@ def scan_tasks(config, base, check):
             for name in ("timeout_seconds", "verifier_timeout_seconds"):
                 if name in override:
                     task[name] = budget[name]
+            task.update({name: override[name] for name in ("metrics", "report_columns") if name in override})
             tasks.append(task)
         except (OSError, EvalError) as error:
             check.issue(key, error)
@@ -298,12 +300,13 @@ def harness_executable(harness, sandbox, hosts=()):
     return executable if docker_program(sandbox, executable) else None
 
 
-def docker_program(sandbox, executable):
+def docker_program(sandbox, executable, *, remote=None):
     entry, *argv = apply_init_shell(["/bin/sh", "-c", 'command -v "$1"', "capeval", executable],
                                    sandbox.get("init_shell"))
     try:
-        checked_docker(["run", "--rm", "--pull=never", "--network", "none", "--read-only",
-                        *probe_options(sandbox), "--entrypoint", entry, sandbox["image"], *argv])
+        probe = remote.docker if remote is not None else checked_docker
+        probe(["run", "--rm", "--pull=never", "--network", "none", "--read-only",
+               *probe_options(sandbox), "--entrypoint", entry, sandbox["image"], *argv])
     except (OSError, EvalError, subprocess.SubprocessError):
         return False
     return True
@@ -517,11 +520,41 @@ def inspect_standard_runtime(check):
                 check.issue("credentials", f"Set the host API credentials for {candidate['id']} ({meter}).")
 
 
-def preflight(config, base, *, existing=None, only=(), credentials=True, probe_standard=False, connections=None):
+def probe_report_agent(check, connections):
+    profile = check.plan.report_agent
+    if profile is None:
+        return
+    executable, meter = HARNESSES[profile["agent"]]
+    if not relay_ready(meter, {}):
+        check.issue("report_agent.credentials", f"Configure the host API credentials for {meter}.")
+    address = profile.get("host")
+    remote = (connections or {}).get(address)
+    if address and (remote is None or isinstance(remote, Exception)):
+        check.issue("report_agent.host", f"Could not connect to the report Agent Docker host: {remote or address}")
+        return
+    if remote is None and sys.platform != "linux":
+        check.issue("report_agent.host", "Use local Linux Docker or set report_agent.host to an SSH Docker host.")
+        return
+    image = profile["image"]
+    try:
+        if remote is None:
+            inspect_image(image, image)
+        elif remote.docker(["image", "inspect", "--format", "{{.Id}}", image]) != image:
+            raise EvalError("The report Agent Docker host returned a different image ID.")
+    except (OSError, EvalError, subprocess.SubprocessError) as error:
+        check.issue("report_agent.image", error)
+        return
+    for program in ("python3", executable):
+        if not docker_program({"image": image}, program, remote=remote):
+            check.issue("report_agent.image", f"Install {program} in the report Agent image.")
+
+
+def preflight(config, base, *, existing=None, only=(), credentials=True, probe_standard=False, connections=None,
+              config_path=None, probe_report=False):
     check = Check()
     if not is_compact(config):
         try:
-            check.plan = build_plan(config, base)
+            check.plan = build_plan(config, base, config_path=config_path)
             check.candidates = check.plan.manifest["candidates"]
             manifest = check.plan.manifest
             check.tasks = [{"id": task["id"], "timeout_seconds": manifest["timeout_seconds"],
@@ -529,6 +562,8 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
                             "resources": task.get("resources")} for task in manifest["tasks"]]
             if probe_standard:
                 inspect_standard_runtime(check)
+            if credentials and (probe_standard or probe_report):
+                probe_report_agent(check, connections)
         except (OSError, EvalError, ValueError) as error:
             check.issue("config", error)
         return check
@@ -608,7 +643,8 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
     if any(issue["severity"] == "error" for issue in check.issues):
         return check
     expanded = {key: config[key] for key in ("pricing", "repeats", "infra_retries", "schedule",
-                                                    "pinned_files", "verifier_inputs", "cache_policy") if key in config}
+                                                    "pinned_files", "verifier_inputs", "cache_policy", "metrics",
+                                                    "report_columns", "report_agent") if key in config}
     defaults = config.get("defaults", {})
     expanded.update(schema_version=SCHEMA_VERSION, tasks=tasks, candidates=candidates, verifier=verifier,
                     model="unknown-model" if model == "auto" else model,
@@ -634,7 +670,9 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
         if dynamic:
             compact["scheduler"] = "dynamic-v1"
             compact["resource_wait_seconds"] = bounded_int(config.get("resource_wait_seconds", 300), "resource_wait_seconds")
-        check.plan = build_plan(expanded, base, compact=compact)
+        check.plan = build_plan(expanded, base, compact=compact, config_path=config_path)
+        if credentials and (probe_standard or probe_report):
+            probe_report_agent(check, connections)
     except (OSError, EvalError, ValueError, UnicodeError) as error:
         check.issue("config", error)
     return check

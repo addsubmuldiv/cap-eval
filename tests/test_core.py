@@ -2,6 +2,7 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -299,7 +300,7 @@ def test_manual_judgment_and_import_are_bound_to_run(fixture):
     assert main(["import", str(blank), str(envelope)]) != 0
 
 
-def test_reports_paired_wall_time_from_imported_trials(fixture):
+def test_reports_paired_wall_time_from_imported_trials(fixture, capsys):
     output = fixture / "out"
     config = configure(fixture, ["old", "next"])
     assert main(["run", str(config), "-o", str(output), "--prepare-only"]) == 0
@@ -321,7 +322,8 @@ def test_reports_paired_wall_time_from_imported_trials(fixture):
     }
     assert report["candidates"][0]["timing"]["verifier"]["observed_seconds"] == 0
     assert report["candidates"][1]["timing"]["verifier"]["observed_seconds"] is None
-    markdown = (output / "report.md").read_text(encoding="utf-8")
+    markdown_path = Path(capsys.readouterr().out.splitlines()[-1])
+    markdown = markdown_path.read_text(encoding="utf-8")
     assert "执行 15.000 秒" in markdown
     assert "25.00%" in markdown
 

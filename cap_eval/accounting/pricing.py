@@ -247,6 +247,23 @@ def price_observation(book: dict, sample: dict) -> tuple[str | None, Decimal | N
     return currency, sum(known, Decimal(0)) if known else None, gap
 
 
+def confirmed_free_usage(usage):
+    if usage["coverage"] != "complete" or usage["by_model"] or usage.get("reported_amounts"):
+        return False
+    requests = usage.get("requests")
+    source, provenance = usage.get("source"), usage.get("provenance")
+    # Older controllers encoded provenance in their source labels.
+    legacy_controller = (isinstance(source, str) and source.endswith(":no_model_call")
+                         and provenance == f"{source.removesuffix(':no_model_call')}_controller")
+    controller = provenance == "host_controller" or legacy_controller
+    relay = provenance == "host_relay" or (provenance is None and str(source).endswith("_gateway"))
+    return (
+        (source == "benchflow:no_model_call" and provenance != "command_reported")
+        or (controller and type(requests) is int and requests == 0)
+        or (relay and type(requests) is int and 0 < requests == usage.get("non_billable_requests"))
+    )
+
+
 def estimate(book: dict, usages: list[dict], expected: int) -> dict:
     totals: dict[str, Decimal] = defaultdict(Decimal)
     gaps = Counter()
@@ -254,18 +271,7 @@ def estimate(book: dict, usages: list[dict], expected: int) -> dict:
     scopes, priced_scopes, assumptions = Counter(), Counter(), Counter()
     for usage in usages:
         samples = usage.get("observations", [])
-        requests = usage.get("requests")
-        source, provenance = usage.get("source"), usage.get("provenance")
-        # Older controllers encoded provenance in their source labels.
-        legacy_controller = (isinstance(source, str) and source.endswith(":no_model_call")
-                             and provenance == f"{source.removesuffix(':no_model_call')}_controller")
-        controller = provenance == "host_controller" or legacy_controller
-        relay = provenance == "host_relay" or (provenance is None and str(source).endswith("_gateway"))
-        free = not usage["by_model"] and not usage.get("reported_amounts") and (
-            (source == "benchflow:no_model_call" and provenance != "command_reported")
-            or (controller and type(requests) is int and requests == 0)
-            or (relay and type(requests) is int and 0 < requests == usage.get("non_billable_requests")))
-        if usage["coverage"] == "complete" and (samples or free):
+        if usage["coverage"] == "complete" and (samples or confirmed_free_usage(usage)):
             covered += 1
         else:
             gaps["incomplete_usage" if samples else "missing_breakdown"] += 1

@@ -580,6 +580,9 @@ def test_remote_ssh_sandbox_uploads_runs_with_reverse_relay_and_downloads_output
             (local_dir / "result.txt").write_text("from-remote", encoding="utf-8")
 
         def download_file(self, remote_path, local_path, *, max_bytes):
+            if remote_path.endswith("/output/diagnostics.json"):
+                local_path.write_text("[invalid" if bad_usage else '{"review_rejections":2}', encoding="utf-8")
+                return True
             if bad_usage and len(creates) == 1 and remote_path.endswith("/output/usage.json"):
                 assert (context.workspace / "result.txt").is_file()
                 raise sandbox.EvalError("Receipt exceeds size limit")
@@ -614,6 +617,10 @@ def test_remote_ssh_sandbox_uploads_runs_with_reverse_relay_and_downloads_output
     assert cand["status"] == "exited" and cand["returncode"] == 0
     if bad_usage:
         assert cand["self_report_error"] == "Receipt exceeds size limit"
+        assert "diagnostics_warning" in cand
+    else:
+        receipt = context.attempt_dir / "candidate-diagnostics.json"
+        assert json.loads(receipt.read_text(encoding="utf-8")) == {"review_rejections": 2}
     assert (context.workspace / "result.txt").read_text(encoding="utf-8") == "from-remote"
     assert len(sockets) == 1 and sockets[0][2] == 43210
     assert "ephemeral-secret" not in " ".join(creates[0])

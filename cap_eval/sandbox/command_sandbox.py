@@ -22,6 +22,8 @@ from . import sandbox_network
 from ..native_harness import skill_installation
 from ..accounting.metering import local_metering
 from .remote_docker import RemoteHost, parse_remote_host
+from ..diagnostics import MAX_DIAGNOSTICS, read_candidate_diagnostics
+from ..metrics import checked_verdict_metrics
 from ..storage import EvalError, checked_mode, copy_pinned, read_json, write_json
 from ..accounting.usage import validate_usage
 
@@ -143,6 +145,8 @@ def output_receipt(source: Path, destination: Path, *, self_report=False) -> Non
         if not isinstance(value, dict):
             raise EvalError("Candidate-reported usage must be an object")
         value = validate_usage({**value, "source": "self_reported"})
+    if source.name == "verdict.json":
+        value = checked_verdict_metrics(value)
     write_json(destination, value)
 
 
@@ -158,6 +162,8 @@ def phase_env(context, phase, timeout, artifact):
         "CAP_EVAL_REPEAT": str(context.slot.repeat),
         "CAP_EVAL_TIMEOUT_SECONDS": str(timeout),
     }
+    if phase == "candidate":
+        env["CAP_EVAL_DIAGNOSTICS_FILE"] = f"{OUTPUT}/diagnostics.json"
     if phase != "reviewer":
         env["CAP_EVAL_CANDIDATE_ID"] = context.slot.candidate_id
     # Suppress proxy injection by the Docker client when its user configuration contains proxies.
@@ -382,7 +388,9 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             if model_phase:
                 args, web_search = sandbox_network.fixed_cli_argv(args)
             outcome["argv"] = args
-            env = {**phase_env(context, phase, timeout, artifact), **static_env}
+            env = {**phase_env(context, phase, timeout, artifact), **{
+                key: value for key, value in static_env.items() if key.upper() != "CAP_EVAL_DIAGNOSTICS_FILE"
+            }}
             # Only explicit non-credential values reach the candidate. Relay keys are replaced below.
             reserved = {key.upper() for key in env}
             inherited = {key: os.environ[key] for key in pass_env if phase == "candidate" and key in os.environ
@@ -511,7 +519,16 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                 assert remote_dir is not None
                 verifier_exited = phase == "verifier" and outcome["status"] == "exited"
                 if phase == "candidate":
-                    remote.download_dir(f"{remote_dir}/workspace", context.workspace)
+                    try:
+                        remote.download_dir(f"{remote_dir}/workspace", context.workspace)
+                    except (EvalError, OSError, subprocess.SubprocessError):
+                        outcome["failure_phase"] = "read_delivery"
+                        raise
+                    try:
+                        remote.download_file(f"{remote_dir}/output/diagnostics.json", stage / "diagnostics.json",
+                                             max_bytes=MAX_DIAGNOSTICS)
+                    except (EvalError, OSError, subprocess.SubprocessError) as exc:
+                        outcome["diagnostics_warning"] = str(exc)
                 elif verifier_exited:
                     remote.download_file(f"{remote_dir}/output/verdict.json", stage / "verdict.json", max_bytes=MAX_RECEIPT)
                 if phase == "candidate" or verifier_exited:
@@ -545,6 +562,11 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                     outcome["skill_installation"] = {"harness": context.candidate["harness"], "name": install.name,
                                                      "path": install.as_posix(), "method": "read-only-bind",
                                                      "trigger_status": "unknown"}
+                try:
+                    if (receipt := stage / "diagnostics.json").exists() or receipt.is_symlink():
+                        write_json(directory / "candidate-diagnostics.json", read_candidate_diagnostics(receipt))
+                except (OSError, ValueError, EvalError, RecursionError) as exc:
+                    outcome["diagnostics_warning"] = str(exc)
                 try:
                     output_receipt(stage / "usage.json", directory / "candidate-reported-usage.json", self_report=True)
                 except (OSError, ValueError, EvalError, RecursionError) as exc:

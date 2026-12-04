@@ -210,6 +210,9 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
         "routes": {model: sorted(values, key=str) for model, values in routes.items()}, "gaps": sorted(gaps),
         "meter_limitations": sorted(meter_gaps),
     }
+    scored_sources = {key: source for key, source in task.get("metric_sources", {}).items() if key in result["metrics"]}
+    if scored_sources:
+        result["metric_sources"] = scored_sources
     if task.get("reviewer"):
         result["reviewer_protocol"] = task["reviewer"]
         result["reviewer_models"] = sorted(reviewer_models)

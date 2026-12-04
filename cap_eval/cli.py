@@ -53,10 +53,25 @@ def create_parser() -> argparse.ArgumentParser:
     check.add_argument("config", type=Path)
     check.add_argument("--json", action="store_true")
 
-    report = commands.add_parser("report", help="Recompute a run's JSON and Markdown reports offline")
+    report = commands.add_parser("report", help="Refresh the report for an archived run")
     report.add_argument("run_dir", type=Path)
     report.add_argument("--prices", help="Use 'official', 'litellm', or a frozen price JSON file")
     report.add_argument("-o", "--output", type=Path, help="Write recomputed reports outside the archived run")
+    author = report.add_mutually_exclusive_group()
+    author.add_argument("--agent", choices=("codex", "claude-code"), help="Use an Agent to author Markdown")
+    author.add_argument("--offline", action="store_true", help="Refresh report.json without calling an Agent")
+    report.add_argument("--image", help="Report Agent Docker image ID (sha256)")
+    report.add_argument("--model", help="Report Agent model ID")
+    report.add_argument("--host", help="Optional SSH Docker host for the report Agent")
+
+    analysis = commands.add_parser("analyze-failures", help="Analyze final delivery or verification logs in an archived run")
+    analysis.add_argument("run_dir", type=Path)
+    analysis.add_argument("--image", required=True, help="Docker image ID (sha256) with Python and the selected harness")
+    analysis.add_argument("--model", required=True)
+    analysis.add_argument("--harness", choices=("codex", "claude-code"), default="codex")
+    analysis.add_argument("--host", help="Optional ssh:// Docker host (local execution requires Linux Docker)")
+    analysis.add_argument("--limit", type=int, default=10, help="Maximum number of new analyses")
+    analysis.add_argument("--timeout", type=int, default=120, help="Seconds per analysis")
 
     compare = commands.add_parser("compare", help="Compare candidates from compatible archived runs")
     compare.add_argument("--arm", action="append", required=True, metavar="LABEL=DIRECTORY:CANDIDATE")
@@ -123,12 +138,14 @@ def auto_config(args):
     return config
 
 
-def machine_connections(config, stack):
+def machine_connections(config, stack, *, include_report_agent=True):
     machines = config.get("machines", [])
     connections = {}
-    if not (is_compact(config) and isinstance(machines, list) and config.get("image")):
-        return connections
-    for address in machines:
+    addresses = list(machines) if is_compact(config) and isinstance(machines, list) and config.get("image") else []
+    author = config.get("report_agent")
+    if include_report_agent and isinstance(author, dict) and author.get("host"):
+        addresses.append(author["host"])
+    for address in addresses:
         if not isinstance(address, str) or address == "local" or address in connections:
             continue
         try:
@@ -144,7 +161,8 @@ def check_command(args):
         path = args.config.resolve()
         config = load_mapping(path)
         with ExitStack() as stack:
-            result = preflight(config, path.parent, probe_standard=True, connections=machine_connections(config, stack))
+            result = preflight(config, path.parent, probe_standard=True, config_path=path,
+                               connections=machine_connections(config, stack))
     except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
         result = Check()
         result.issue("config", error)
@@ -178,8 +196,9 @@ def run_from_config(args: argparse.Namespace) -> Path:
     run_dir = (args.output or new_run_path(path)).resolve()
     existing = load_manifest(run_dir) if (run_dir / "manifest.json").is_file() else None
     with ExitStack() as stack:
-        check = preflight(config, path.parent, existing=existing, only=set(args.only),
-                          credentials=not args.prepare_only, connections=machine_connections(config, stack))
+        connections = machine_connections(config, stack, include_report_agent=not args.prepare_only)
+        check = preflight(config, path.parent, existing=existing, only=set(args.only), probe_report=True,
+                          credentials=not args.prepare_only, config_path=path, connections=connections)
         if (existing and not args.prepare_only and (run_dir / "resource-leases.json").is_file()
                 and (check.plan is None or any(issue["severity"] == "error" for issue in check.issues))):
             with run_lock(run_dir):
@@ -204,6 +223,11 @@ def execute_plan(args, plan, run_dir, jobs, resource_pool):
     run_dir.mkdir(parents=True, exist_ok=True)
     with run_lock(run_dir):
         prepare_run(plan, run_dir)
+        from .reporting.author import CONFIG
+        if plan.report_agent is None:
+            (run_dir / CONFIG).unlink(missing_ok=True)
+        else:
+            write_json(run_dir / CONFIG, plan.report_agent)
         if not args.prepare_only:
             scope_path = run_dir / "execution-scope.json"
             selected = set(args.only) or {c["id"] for c in plan.manifest["candidates"]}
@@ -223,22 +247,37 @@ def execute_plan(args, plan, run_dir, jobs, resource_pool):
                     for token, detail in resource_pool.cleanup_errors.items():
                         print(f"cap-eval: {resource_pool.reservations[token]['host']} ({token[:8]}): {detail}",
                               file=sys.stderr)
-        write_report(run_dir, plan.manifest)
-    return run_dir
+        return write_report(run_dir, plan.manifest, offline=args.prepare_only and plan.report_agent is not None)
 
 
 def update_run(args: argparse.Namespace) -> Path:
     run_dir = args.run_dir.resolve()
+    author = None
+    offline = getattr(args, "offline", False)
+    if args.command == "report":
+        if args.agent:
+            from .planning.report_metrics import report_agent_profile
+            author = report_agent_profile({**{"agent": args.agent, "image": args.image, "model": args.model},
+                                           **({"host": args.host} if args.host else {})})
+        elif any((args.image, args.model, args.host)):
+            raise EvalError("--image, --model and --host require --agent")
     if args.command == "report" and args.output:
         destination = args.output.resolve()
         if destination.is_relative_to(run_dir):
             raise EvalError("Use a report output directory outside the source run")
         destination.mkdir(parents=True, exist_ok=True)
         prices = load_prices(args.prices) if args.prices else None
-        write_report(run_dir, load_manifest(run_dir), prices=prices, destination=destination, exploratory=args.exploratory)
-        return destination
+        with run_lock(destination):
+            return write_report(run_dir, load_manifest(run_dir), prices=prices, destination=destination,
+                                exploratory=args.exploratory, author=author, offline=offline)
     with run_lock(run_dir):
         manifest = load_manifest(run_dir)
+        if author is not None:
+            from .reporting.author import CONFIG
+            write_json(run_dir / CONFIG, author)
+        if args.command == "analyze-failures":
+            from .execution.failure_analysis import analyze_failures
+            analyze_failures(run_dir, manifest, args)
         if args.command == "import":
             count = import_results(run_dir, manifest, args.envelope)
             print(f"Imported {count} result(s).")
@@ -246,8 +285,8 @@ def update_run(args: argparse.Namespace) -> Path:
             slot = known_slot(manifest, args.task, args.candidate, args.repeat)
             judge(run_dir, manifest, slot, args.verdict, args.reason, args.evidence)
         prices = load_prices(args.prices) if getattr(args, "prices", None) else None
-        write_report(run_dir, manifest, prices=prices, exploratory=getattr(args, "exploratory", False))
-    return run_dir
+        return write_report(run_dir, manifest, prices=prices, exploratory=getattr(args, "exploratory", False),
+                            author=author, offline=offline)
 
 
 def read_usage_command(args: argparse.Namespace) -> None:
@@ -307,12 +346,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "check":
             return check_command(args)
-        run_dir = run_from_config(args) if args.command in ("run", "auto") else update_run(args)
+        report_path = run_from_config(args) if args.command in ("run", "auto") else update_run(args)
     except (EvalError, OSError, ValueError) as exc:
         print(f"cap-eval: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("cap-eval: interrupted", file=sys.stderr)
         return 130
-    print(run_dir / "report.md")
+    print(report_path)
     return 0

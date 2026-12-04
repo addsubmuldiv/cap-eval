@@ -38,7 +38,7 @@ def load_arm(directory, candidate_id, override):
         for repeat in range(1, manifest["repeats"] + 1):
             slot = Slot(task["id"], candidate_id, repeat)
             attempts[slot] = read_attempts(directory, manifest, slot)
-        rows = [r["results"][candidate_id] for r in matrix_rows(directory, attempts)]
+        rows = [r["results"][candidate_id] for r in matrix_rows(directory, attempts, tasks={task["id"]: task})]
         tasks[task["id"]] = task_evidence(manifest, task, rows, list(attempts.values()), prices)
     return info, tasks
 

@@ -12,6 +12,7 @@ import yaml
 from ..accounting.pricing import load_prices, validate_prices
 from ..accounting.usage import usage_settings
 from ..native_harness import skill_installation, skill_name
+from ..report_columns import overview_columns
 from ..storage import EvalError, copy_pinned, file_digest, json_digest, path_digest, read_json, write_json
 from ..yaml_config import ConfigLoader
 
@@ -26,6 +27,7 @@ class Plan:
     manifest: dict
     sources: dict[Path, tuple[Path | None, str]]
     schedule_defaulted: bool = False
+    report_agent: dict | None = None
 
 
 def load_mapping(path: Path) -> dict:
@@ -335,8 +337,13 @@ def reviewer_input_paths(reviewer, sources):
     return {sources[Path(pin["path"])][0] for pin in pins}
 
 
-def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False) -> list[dict]:
+def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False, config_path=None) -> list[dict]:
+    from .report_metrics import task_metric_config
+
     suite, base = task_documents(config, config_dir)
+    common = [(str(config_path or config_dir / 'eval.yaml'), config)]
+    if suite is not config:
+        common.append((str((config_dir / config['suite']).resolve()), suite))
     shared_verifier = suite.get("verifier", config.get("verifier"))
     tasks = []
     for entry in entries(suite.get("tasks"), "tasks"):
@@ -360,12 +367,6 @@ def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False) 
                     task[key] = bounded_int(entry[key], f"{prefix} {key}")
             if "cards" in entry:
                 task["cards"] = bounded_int(entry["cards"], f"{prefix} cards", 0)
-        metric_rules = entry.get("metrics", suite.get("metrics", config.get("metrics")))
-        if metric_rules is not None:
-            if (not isinstance(metric_rules, dict) or any(not isinstance(key, str) or not key.strip()
-                    or direction not in ("higher", "lower") for key, direction in metric_rules.items())):
-                raise EvalError(f"{prefix} metrics must map verifier metric names to higher or lower")
-            task["metrics"] = metric_rules
         sandbox = entry.get("sandbox", suite.get("sandbox", config.get("sandbox")))
         if sandbox is not None:
             if backend != "command":
@@ -375,6 +376,8 @@ def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False) 
         if compact and "reviewer" in config:
             task["reviewer"] = freeze_reviewer(config["reviewer"], entry.get("reviewer_rubric"),
                                                config_dir, prefix, sources)
+        task_label = Path(entry['prompt']).with_name('task.yaml') if compact else f"{common[-1][0]}:{prefix.as_posix()}"
+        task_metric_config(task, [*common, (str(task_label), entry)])
         verifier_inputs = entry.get("verifier_inputs", suite.get("verifier_inputs", config.get("verifier_inputs")))
         if verifier_inputs is not None:
             if not sandbox or (verifier is None and "reviewer" not in task):
@@ -473,15 +476,16 @@ def load_plan(path: Path) -> Plan:
     config = load_mapping(path)
     from .quickstart import is_compact, preflight
     if is_compact(config):
-        return preflight(config, path.parent).require_plan()
-    return build_plan(config, path.parent)
+        return preflight(config, path.parent, config_path=path).require_plan()
+    return build_plan(config, path.parent, config_path=path)
 
 
-def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None) -> Plan:
+def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None, config_path=None) -> Plan:
     if type(config.get("schema_version")) is not int or config["schema_version"] != SCHEMA_VERSION:
         raise EvalError(f"schema_version must be {SCHEMA_VERSION}")
     sources = {}
-    tasks = load_tasks(config, config_dir, sources, compact=compact is not None)
+    tasks = load_tasks(config, config_dir, sources, compact=compact is not None, config_path=config_path)
+    overview_columns({task["id"]: task for task in tasks})
     candidates = load_candidates(config, config_dir, {task["backend"] for task in tasks}, sources,
                                  compact=compact is not None)
     for candidate in candidates:
@@ -574,7 +578,9 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None) -
     if compact is not None:
         manifest["quickstart"] = compact
     manifest["fingerprint"] = json_digest(manifest)
-    return Plan(config_dir, manifest, sources, "schedule" not in config)
+    from .report_metrics import report_agent_profile
+    author = report_agent_profile(config["report_agent"]) if "report_agent" in config else None
+    return Plan(config_dir, manifest, sources, "schedule" not in config, author)
 
 
 def load_manifest(run_dir: Path) -> dict:

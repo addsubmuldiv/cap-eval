@@ -12,6 +12,7 @@ import stat
 import time
 
 from ..accounting.native_usage import read_events, read_native_usage
+from ..metrics import verifier_metrics
 from ..storage import EvalError, checked_mode, copy_pinned, write_text
 from .trials import evidence_path
 from ..accounting.usage import route_usage, validate_usage
@@ -212,8 +213,14 @@ def run_reviewer(task, context, timeout, candidate_isolation):
     evidence_trust = "independent"
     host = candidate_isolation.get("docker_host")
 
-    def verified(result):
-        return {**result, "evidence_trust": evidence_trust, "tools": checks, "agent_started": agent_started}
+    def verified(result, source, tool=None):
+        receipt = {**result, "evidence_trust": evidence_trust, "tools": checks, "agent_started": agent_started,
+                   "verdict_source": source}
+        if tool is not None:
+            receipt["verdict_tool"] = tool
+        if task.get("metric_sources"):
+            receipt["metrics"] = verifier_metrics(task, receipt)
+        return receipt
 
     def time_left():
         return int(deadline - time.monotonic() + 0.999)
@@ -246,7 +253,7 @@ def run_reviewer(task, context, timeout, candidate_isolation):
             if isinstance(tool_trust, str) and trust_order.get(tool_trust, 0) > trust_order[evidence_trust]:
                 evidence_trust = tool_trust
             if result["verdict"] != "pass":
-                return verified(result), execution, usage
+                return verified(result, "reviewer_tool", tool["id"]), execution, usage
         if time_left() <= 0:
             raise EvalError("Verifier budget expired before Agent review.")
         prompt = root / "prompt.md"
@@ -294,8 +301,8 @@ def run_reviewer(task, context, timeout, candidate_isolation):
         if incomplete_native_candidate(execution, stdout):
             raise EvalError(execution.get("reason") or "Independent reviewer did not finish successfully.")
         message = latest_review_message(stdout, reviewer["agent"])
-        return verified(assess_message(message, context.workspace, checks, original)), execution, usage
+        return verified(assess_message(message, context.workspace, checks, original), "reviewer"), execution, usage
     except (EvalError, OSError, ValueError, RecursionError) as error:
-        return verified({"verdict": "infra_error", "reason": str(error)}), execution, usage
+        return verified({"verdict": "infra_error", "reason": str(error)}, "runner"), execution, usage
     finally:
         execution["duration_seconds"] = round(time.monotonic() - started, 3)

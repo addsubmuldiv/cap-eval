@@ -20,6 +20,7 @@ from ..native_harness import AUTH_FILES, skill_installation, subscription_file
 from .harness import skill_activation
 from ..accounting.metering import local_metering
 from ..accounting.native_usage import read_events
+from ..metrics import checked_verdict_metrics
 from ..storage import EvalError, copy_pinned, file_digest, now, read_json, write_json, write_text
 from .trials import (
     VERDICTS, Slot, attempt_path, candidate_usage, evidence_list, next_attempt, read_attempts, read_usage,
@@ -101,7 +102,7 @@ def child_env(
 ) -> dict:
     system = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE", "LANG", "LC_ALL",
               "LD_LIBRARY_PATH", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
-    allowed = {key.upper() for key in (*system, *pass_env)}
+    allowed = {key.upper() for key in (*system, *pass_env)} - {"CAP_EVAL_DIAGNOSTICS_FILE"}
     inherited = {key: value for key, value in os.environ.items() if key.upper() in allowed}
     for key in (host_system_env or {}).get(os.name, ()):
         if key in os.environ:
@@ -130,6 +131,8 @@ def child_env(
         "CAP_EVAL_PROMPT_FILE": str(context.prompt),
         "CAP_EVAL_ATTEMPT_DIR": str(context.attempt_dir),
         "CAP_EVAL_USAGE_FILE": str(usage),
+        **({"CAP_EVAL_DIAGNOSTICS_FILE": str(context.attempt_dir / "candidate-diagnostics.json")}
+           if phase == "candidate" else {}),
         "CAP_EVAL_VERDICT_FILE": str(verdict),
         "CAP_EVAL_MODEL": context.model,
         "CAP_EVAL_TASK_ID": context.slot.task_id,
@@ -257,7 +260,7 @@ def collect_verdict(execution: dict, verdict_path: Path) -> dict:
         expected_codes = (0, 1) if reported["verdict"] == "fail" else (0,)
         if execution["returncode"] not in expected_codes:
             return {"verdict": "infra_error", "reason": f"Verifier exited with code {execution['returncode']}"}
-    return reported
+    return checked_verdict_metrics(reported)
 
 
 def incomplete_native_candidate(execution, log):
@@ -299,6 +302,8 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
 
     execution = execute(candidate["entry"], candidate["entry_files"], "candidate",
                         task.get("timeout_seconds", manifest["timeout_seconds"]))
+    from ..diagnostics import candidate_diagnostics
+    candidate_diagnostics(context.attempt_dir / "candidate-diagnostics.json", execution)
     if task.get("adapter"):
         execution["duration_scope"] = "adapter_wall"
     timing_file = context.attempt_dir / "candidate-timing.json"
@@ -330,6 +335,7 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         result["activation"] = skill_activation(installation, execution["argv"], context.attempt_dir / "candidate.stdout.log")
     reported_infra_error = not candidate.get("prompt_stdin") and execution["status"] == "exited" and execution["returncode"] == 70
     if execution["status"] == "start_error" or reported_infra_error:
+        execution.setdefault("failure_phase", "delivery")
         receipt = context.attempt_dir / "candidate-verdict.json"
         detail = read_json(receipt) if task.get("adapter") and receipt.is_file() else {}
         return {**result, "verdict": "infra_error", "reason": execution.get("reason") or detail.get("reason") or

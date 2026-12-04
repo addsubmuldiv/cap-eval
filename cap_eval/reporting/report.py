@@ -3,13 +3,18 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from decimal import Decimal
 from itertools import combinations
+
+from ..diagnostics import normalize_candidate_diagnostics
+from ..metrics import verifier_metrics
+from .failures import failure
+from ..execution.failure_analysis import saved_analysis
 from math import inf
 from pathlib import Path, PurePosixPath
 import re
 
 from .conditions import assess, task_conditions, usage_models
 from ..accounting.pricing import cost_change, summarize_pricing
-from ..storage import json_digest, write_json, write_text
+from ..storage import json_digest, read_json, write_json, write_text
 from .task_stats import (delivery, exploratory_merge_evidence, merge_evidence, metric_changes, pareto_outcome,
                          task_difference, task_sample)
 from ..accounting.usage import CACHE_FIELDS, INPUT_COMPONENTS, TOKEN_FIELDS, decimal_text
@@ -227,7 +232,7 @@ def confirmed_prelaunch(record):
             and (record.get("execution") or {}).get("candidate_started") is False)
 
 
-def attempt_conditions(record):
+def attempt_conditions(record, task=None):
     verification = record["verification"] if isinstance(record.get("verification"), dict) else {}
     result = {
         "repeat": record["repeat"],
@@ -235,7 +240,7 @@ def attempt_conditions(record):
         "source": (record.get("judgment") or record)["source"],
         "isolation": record.get("isolation") or verification.get("isolation"),
         "evidence_trust": verification.get("evidence_trust"),
-        "metrics": verification.get("metrics") if isinstance(verification.get("metrics"), dict) else {},
+        "metrics": verifier_metrics(task or {}, verification),
         "jobs": record.get("jobs"), "usage": record["usage"], "timing": trial_timing(record),
     }
     if verification.get("agent_started"):
@@ -245,7 +250,8 @@ def attempt_conditions(record):
     return result
 
 
-def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict | None = None) -> list[dict]:
+def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict | None = None,
+                tasks: dict | None = None) -> list[dict]:
     rows = {}
     for slot, attempts in trials.items():
         results = rows.setdefault((slot.task_id, slot.repeat), {})
@@ -257,8 +263,17 @@ def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict |
         path = attempt.path.relative_to(run_dir)
         judgment = record.get("judgment")
         evidence = [*record["evidence"], *(judgment["evidence"] if judgment else [])]
+        execution = record.get("execution")
+        diagnostics = execution.get("diagnostics") if isinstance(execution, dict) else None
+        why = failure(record)
+        if why and (analysis := saved_analysis(attempt.path, record)) and analysis["status"] == "explained":
+            why["analysis"] = {**analysis, "evidence": [
+                {**item, "record_path": (path / item["file"]).as_posix()} for item in analysis["evidence"]
+            ]}
         results[slot.candidate_id] = add_pricing({
-            **attempt_conditions(record),
+            **attempt_conditions(record, (tasks or {}).get(slot.task_id)),
+            "failure": why,
+            "diagnostics": normalize_candidate_diagnostics(diagnostics),
             "attempts": len(attempts),
             "attempt": record["attempt"],
             "reason": judgment.get("reason") if judgment else record.get("reason"),
@@ -273,7 +288,13 @@ def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict |
 
 
 def task_evidence(manifest, task, rows, attempt_lists, prices):
-    outcomes = task_sample(rows)
+    displayed_only = task.get("metric_display", {}).keys() - task.get("metrics", {}).keys()
+    if displayed_only:
+        statistical_rows = [{**row, "metrics": {key: value for key, value in row.get("metrics", {}).items()
+                                               if key not in displayed_only}} for row in rows]
+    else:
+        statistical_rows = rows
+    outcomes = task_sample(statistical_rows)
     outcomes["skill_activity"] = skill_activity([row for row in rows if row["verdict"] != "missing"])
     usages = [row["usage"] for row in rows if row["verdict"] in VALID_VERDICTS]
     attempts = [attempt_conditions(a.record) for values in attempt_lists for a in values
@@ -404,7 +425,8 @@ def compare(baseline: str, candidate: str, matrix: list[dict]) -> dict:
 def build_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, exploratory=False) -> dict:
     prices = prices if prices is not None else manifest.get("pricing")
     trials = {slot: read_attempts(run_dir, manifest, slot) for slot in slots(manifest)}
-    matrix = matrix_rows(run_dir, trials, prices)
+    tasks = {task["id"]: task for task in manifest["tasks"]}
+    matrix = matrix_rows(run_dir, trials, prices, tasks)
     candidates = [candidate_summary(candidate, trials, prices) for candidate in manifest["candidates"]]
     for summary in candidates:
         summary["requested_model"] = summary["requested_model"] or manifest["model"]
@@ -469,6 +491,8 @@ def build_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, e
         "candidates": candidates,
         "comparisons": comparisons,
         "matrix": matrix,
+        "metric_layouts": {key: {name: task[name] for name in ("metrics", "metric_display", "metric_order", "report_columns")
+                                 if name in task} for key, task in tasks.items()},
         "costs": attempts_costs(list(trials.values()), prices),
     }
     if prices is not None:
@@ -634,7 +658,8 @@ def condition_text(keys):
              "actual_model_unconfirmed": "实际模型未确认", "client_metering": "用量来自客户端或候选自报",
              "service_tier_unrecorded": "服务档位未确认", "search_policy_unverified": "联网搜索权限未确认",
              "backend_image_unrecorded": "缺少后端运行镜像", "missing_valid_trials": "缺少有效验收",
-             "metrics": "预先指定的验收指标不同", "reviewer_protocol": "独立验收协议不同",
+             "metrics": "预先指定的验收指标不同", "metric_sources": "评判指标来源不同",
+             "reviewer_protocol": "独立验收协议不同",
              "reviewer_models": "验收 Agent 实际模型不同", "reviewer_model_unconfirmed": "验收 Agent 实际模型未确认",
              "reviewer_routes": "验收 Agent 请求渠道不同", "reviewer_route_unconfirmed": "验收 Agent 请求渠道未确认",
              "observed_placement": "同轮实测机器或设备分配不同", "observed_hardware": "实测加速卡规格或驱动不同",
@@ -834,7 +859,11 @@ def markdown(report: dict) -> str:
 
 
 def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, destination: Path | None = None,
-                 exploratory=False) -> dict:
+                 exploratory=False, author=None, offline=False) -> Path:
+    from ..planning.report_metrics import report_agent_profile
+    from .author import CONFIG, write_agent_report
+    from .report_files import next_report_paths
+
     report = build_report(run_dir, manifest, prices=prices, exploratory=exploratory)
     destination = destination or run_dir
     if destination.resolve() != run_dir.resolve():
@@ -844,6 +873,16 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
                 if entry.get("record"):
                     entry["record"] = (run_dir / entry["record"]).resolve().as_uri()
                 entry["evidence"] = [(run_dir / p).resolve().as_uri() for p in entry.get("evidence", [])]
-    write_json(destination / "report.json", report)
-    write_text(destination / "report.md", markdown(report))
-    return report
+                for item in (entry.get("failure") or {}).get("analysis", {}).get("evidence", []):
+                    item["record_path"] = (run_dir / item["record_path"]).resolve().as_uri()
+    json_path = destination / "report.json"
+    write_json(json_path, report)
+    if offline:
+        return json_path
+    if author is None and (run_dir / CONFIG).is_file():
+        author = read_json(run_dir / CONFIG)
+    if author is not None:
+        return write_agent_report(report, destination, report_agent_profile(author))
+    markdown_path, _ = next_report_paths(destination)
+    write_text(markdown_path, markdown(report))
+    return markdown_path

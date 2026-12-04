@@ -48,6 +48,7 @@ def test_agent_review_preserves_tool_gate_private_inputs_and_evidence(configured
     root, config = configured
     config["verifier_inputs"] = ["test.py"]
     config["cache_policy"] = "trial_prefix"
+    config["metrics"] = {"error": {"direction": "lower", "source": {"tool": "tests", "metric": "max_error"}}}
     (root / "candidate-skill").mkdir()
     (root / "candidate-skill" / "SKILL.md").write_text(
         "---\nname: candidate-only\n---\nCandidate skill", encoding="utf-8")
@@ -71,7 +72,9 @@ def test_agent_review_preserves_tool_gate_private_inputs_and_evidence(configured
             assert options["sandbox"]["network"] == "none"
             assert not options.get("meter")
             assert len(files) == 1 and files[0]["mount_path"].endswith("/test.py")
-            (context.attempt_dir / "verdict.json").write_text(json.dumps({"verdict": mandatory}), encoding="utf-8")
+            (context.attempt_dir / "verdict.json").write_text(
+                json.dumps({"verdict": mandatory, "metrics": {"max_error": 0.25}}), encoding="utf-8",
+            )
         else:
             assert options["sandbox"]["network"] == "relay"
             assert options["meter"]["metering"] == "openai-relay"
@@ -95,6 +98,10 @@ def test_agent_review_preserves_tool_gate_private_inputs_and_evidence(configured
     record = read_json(record_file)
     assert record["verdict"] == expected and trace == stages, record.get("reason")
     assert record["verification"]["evidence_trust"] == "independent"
+    assert record["verification"]["metrics"]["error"] == 0.25
+    assert record["verification"]["tools"]["tests"]["metrics"] == {"max_error": 0.25}
+    if mandatory == "fail":
+        assert record["verification"]["verdict_tool"] == "tests"
     if "reviewer" in stages:
         assert record["verifier_usage"]["source"] == "mock_relay"
 
