@@ -22,6 +22,66 @@ cap-eval check eval.yaml &&
 
 `--only` 可只执行指定候选，原清单里的其他候选仍在覆盖范围里，未运行时会显示缺失。要生成只有两个候选的完整计划，在题库生成配置时选好这两个候选。
 
+## 可以直接运行的配置示例
+
+下面两份配置共用一道词数统计题。候选读取工作区中的 `sample.txt`，把计数写入 `result.txt`，然后由独立脚本验收。只需安装 CapEval 和 Python。
+
+### 极简示例
+
+只填候选、任务目录和验收器。CapEval 扫描任务目录，默认每题对每个候选执行一次。[eval.compact.yaml](../examples/workflow/parameters/eval.compact.yaml)
+
+```yaml
+workflows:
+  - name: workflow
+    path: ./workflow.py
+tasks: ./tasks
+verifier: ./verify.py
+```
+
+```sh
+cap-eval check examples/workflow/parameters/eval.compact.yaml
+cap-eval run examples/workflow/parameters/eval.compact.yaml -o runs/parameters-compact
+```
+
+### 完整示例
+
+明确列出两组候选，让它们对同一输入执行词数统计和行数统计，并用同一验收器评分。这里也配置了两个阶段的时间预算和一个只展示的数字指标。[eval.full.yaml](../examples/workflow/parameters/eval.full.yaml)
+
+```yaml
+schema_version: 1
+model: local
+timeout_seconds: 10
+verifier_timeout_seconds: 10
+repeats: 1
+infra_retries: 0
+
+candidates:
+  - id: workflow
+    kind: workflow
+    artifact_ref: word-count-v1
+    entry: ["{python}", "{root}/workflow.py", words]
+  - id: baseline
+    artifact_ref: line-count-v1
+    entry: ["{python}", "{root}/workflow.py", lines]
+
+verifier: ["{python}", "{root}/verify.py"]
+tasks:
+  - id: count-words
+    prompt: ./tasks/count-words/prompt.md
+    workspace: ./tasks/count-words/workspace
+
+metrics:
+  reported_count:
+    label: 交付计数
+```
+
+```sh
+cap-eval check examples/workflow/parameters/eval.full.yaml
+cap-eval run examples/workflow/parameters/eval.full.yaml -o runs/parameters-full
+```
+
+完整版有两行结果。词数候选通过，交付计数为 `3`。行数基线未通过，交付计数为 `1`。两个计数由验收器上报，CapEval 将它们写入 `report.json`。真实 Workflow 与裸 Codex 的 Docker 和 SSH 配置见 [README 的执行机示例](../README.md#ssh-执行机上对比-workflow-和裸-agent)。
+
 ## YAML 参数
 
 ### 极简配置
