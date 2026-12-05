@@ -5,6 +5,7 @@
 ## 目录
 
 - [一、CLI 子命令一览](#一cli-子命令一览)
+  - [本地 Web 界面](#本地-web-界面)
   - [`run` 与 `auto` 常用参数](#run-与-auto-常用参数)
   - [单次评测怎么用（不用配 `compare`）](#单次评测怎么用不用配-compare)
   - [预检（`check`）与实时进度](#预检check与实时进度)
@@ -27,12 +28,19 @@
 | `cap-eval auto` | 免写 YAML 直接评测 Skill / Workflow | `cap-eval auto --workflow review=./wf.py --tasks ./tasks --verifier ./verify.py` |
 | `cap-eval check` | 预检配置、题库、凭证、机器、镜像与空闲卡 | `cap-eval check eval.yaml` / `cap-eval check eval.yaml --json` |
 | `cap-eval run` | 创建或续跑评测，输出 Markdown 和 `report.json` | `cap-eval run eval.yaml -o runs/v1` |
+| `cap-eval ui` | 编辑配置、启动评测并查看进度与结果 | `cap-eval ui .` |
 | `cap-eval report` | 重出已有归档的报告（支持重算价格或 AI 排版） | `cap-eval report runs/v1 --prices litellm -o runs/v1-repriced` |
 | `cap-eval analyze-failures` | 用 Agent 总结最终失败的日志并刷新报告 | `cap-eval analyze-failures runs/v1 --image <image-id> --model <model-id>` |
 | `cap-eval compare` | 跨多次运行按题配对比较候选，核对可比条件 | `cap-eval compare --arm raw=runs/base:raw-agent --arm wf=runs/new:workflow` |
 | `cap-eval usage` | 解析单次试验的原生日志并可选估算费用 | `cap-eval usage claude-code out.jsonl --prices official` |
 | `cap-eval freeze-prices` | 从本地 LiteLLM 价目文件提取指定模型并锁定快照 | `cap-eval freeze-prices catalog.json --model foo --as-of 2026-12-01 -o prices.json` |
 | `cap-eval import` | 向 `--prepare-only` 创建的归档导入外部结果 | `cap-eval import runs/ext results.json` |
+
+### 本地 Web 界面
+
+在评测项目目录运行 `cap-eval ui .`。默认打开 `http://127.0.0.1:18765/`，读取项目的 `eval.yaml` 和 `runs/`。需要指定其他配置或归档目录时，可以加 `--config` 或 `--runs-dir`。用 `--port` 更换端口，用 `--no-browser` 跳过自动打开浏览器。
+
+网页保存前会运行预检。运行任务使用 CapEval 的 CLI，并把配置、进度和结果关联到同一份运行归档。结果页可以筛选试次，打开归档题目、日志和交付物。
 
 ### `run` 与 `auto` 常用参数
 

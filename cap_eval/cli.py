@@ -131,6 +131,13 @@ def create_parser() -> argparse.ArgumentParser:
     ingest.add_argument("run_dir", type=Path)
     ingest.add_argument("envelope", type=Path)
 
+    ui = commands.add_parser("ui", help="Launch the local CapEval Web UI console")
+    ui.add_argument("workspace", type=Path, nargs="?", default=Path("."), help="Project directory (default: .)")
+    ui.add_argument("--config", type=Path, help="Evaluation YAML path (default: <workspace>/eval.yaml)")
+    ui.add_argument("--runs-dir", type=Path, help="Runs directory (default: <workspace>/runs)")
+    ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    ui.add_argument("--port", type=int, default=18765, help="Bind port (default: 18765)")
+    ui.add_argument("--no-browser", action="store_true", help="Do not open the browser automatically")
     return parser
 
 
@@ -714,6 +721,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "usage":
             read_usage_command(args)
+            return 0
+        if args.command == "ui":
+            from .ui.server import serve_ui
+            serve_ui(
+                args.workspace,
+                config_path=args.config,
+                runs_root=args.runs_dir,
+                host=args.host,
+                port=args.port,
+                open_browser=not args.no_browser,
+            )
             return 0
         if args.command == "check":
             return check_command(args)

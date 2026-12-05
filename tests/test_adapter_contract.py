@@ -1,8 +1,11 @@
 import json
 from pathlib import Path
+from queue import SimpleQueue
 import shutil
 import subprocess
 import sys
+from threading import Thread
+from urllib.request import urlopen
 import zipfile
 
 import pytest
@@ -123,7 +126,7 @@ def test_public_workspace_cannot_include_grader_and_benchflow_uses_native_prompt
         load_plan(write(path, config))
 
 
-def test_wheel_runs_repository_example_from_standalone_install(tmp_path):
+def test_wheel_runs_repository_example_and_serves_ui_from_standalone_install(tmp_path):
     source = tmp_path / "source"
     shutil.copytree(ROOT / "cap_eval", source / "cap_eval", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copyfile(ROOT / "pyproject.toml", source / "pyproject.toml")
@@ -136,6 +139,7 @@ def test_wheel_runs_repository_example_from_standalone_install(tmp_path):
     wheel_path, = wheels.glob("cap_eval-*.whl")
     with zipfile.ZipFile(wheel_path) as archive:
         assert all(path.startswith("cap_eval/") or ".dist-info/" in path for path in archive.namelist())
+        assert {f"cap_eval/ui/static/{asset}" for asset in ("index.html", "app.js", "styles.css")} <= set(archive.namelist())
 
     standalone = tmp_path / "standalone"
     shutil.copytree(ROOT / "examples" / "workflow", standalone)
@@ -151,3 +155,31 @@ def test_wheel_runs_repository_example_from_standalone_install(tmp_path):
         outcomes[result["candidate_id"]] = result["verdict"]
     assert outcomes == {"workflow": "pass", "baseline": "fail"}
     assert (run_dir / "report.md").is_file()
+
+    with subprocess.Popen(
+        [sys.executable, "-I", "-u", "-c", run_script, str(installed), "ui", str(standalone),
+         "--runs-dir", str(standalone), "--port", "0", "--no-browser"],
+        cwd=standalone, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+    ) as server:
+        assert server.stdout is not None
+        startup = SimpleQueue()
+        Thread(target=lambda: startup.put(server.stdout.readline()), daemon=True).start()
+        try:
+            banner = startup.get(timeout=20).strip()
+            prefix = "CapEval Web UI running at "
+            assert banner.startswith(prefix), banner
+            base = banner.removeprefix(prefix)
+            with urlopen(base, timeout=5) as response:
+                assert response.status == 200 and "CapEval" in response.read().decode("utf-8")
+            with urlopen(base + "static/app.js", timeout=5) as response:
+                javascript = response.read().decode("utf-8")
+                assert "function renderResults" in javascript and "renderManualJudge" not in javascript
+            with urlopen(base + "api/project-config", timeout=5) as response:
+                assert json.load(response)["exists"]
+            with urlopen(base + "api/runs/run", timeout=5) as response:
+                results = json.load(response)["report"]["matrix"][0]["results"]
+                assert {name: entry["verdict"] for name, entry in results.items()} == outcomes
+        finally:
+            if server.poll() is None:
+                server.terminate()
+            server.communicate(timeout=10)

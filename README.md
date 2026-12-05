@@ -50,6 +50,8 @@ cap-eval run
 
 默认模板会自动对比两个本地 Python 脚本。跑完后，按终端最后打印的路径打开 `report-latest.md`，就能看到各方案的通过题数、耗时、逐题对比和失败原因。每次运行的历史报告都会保留，而 `report-latest.md` 始终指向最新一份。
 
+也可以在项目目录运行 `cap-eval ui .` 打开本地网页，编辑和预检配置、启动评测、查看运行进度与历史结果。网页使用同一个 `eval.yaml` 和评测归档。 [Web 界面命令](docs/cli-and-reports.md#本地-web-界面)
+
 > 如果终端提示找不到 `cap-eval`，可以用当前 Python 环境的 `python -m cap_eval` 代替。
 
 ---

@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CapEval Console — 评测配置、实时监控与结果看板</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Navigation -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M12 2L2 7l10 5 10-5-10-5z" />
+            <path d="M2 17l10 5 10-5" />
+            <path d="M2 12l10 5 10-5" />
+          </svg>
+          <span class="brand-name">CapEval</span>
+          <span class="brand-badge">CONSOLE</span>
+        </div>
+
+        <nav class="nav-tabs" role="tablist" aria-label="主功能导航">
+          <button class="nav-tab active" data-tab="config" role="tab" aria-selected="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>1. 编辑配置</span>
+          </button>
+          <button class="nav-tab" data-tab="live" role="tab" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span>2. 运行进展</span>
+            <span id="live-badge" class="tab-pill hidden">RUN</span>
+          </button>
+          <button class="nav-tab" data-tab="results" role="tab" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>
+            <span>3. 结果看板</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <div class="run-picker-wrap">
+          <label for="run-selector" class="sr-only">选择运行归档</label>
+          <select id="run-selector" class="select-input" title="切换查看历史运行归档"></select>
+        </div>
+        <button id="btn-global-run" class="btn btn-primary" title="使用当前配置启动一次新评测">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          <span>开始评测</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Workspace Context Strip -->
+    <div class="context-strip">
+      <div class="context-item">
+        <span class="context-label">工作区</span>
+        <code id="ctx-workspace" class="mono">loading...</code>
+      </div>
+      <div class="context-item">
+        <span class="context-label">配置文件</span>
+        <code id="ctx-config" class="mono">eval.yaml</code>
+      </div>
+      <div class="context-item">
+        <span class="context-label">全局 Profile</span>
+        <select id="profile-selector" class="select-compact"></select>
+      </div>
+      <div class="context-item env-keys" id="env-keys-strip"></div>
+    </div>
+
+    <!-- Main Content -->
+    <main class="main-content">
+      <!-- TAB 1: CONFIG EDITOR -->
+      <section id="tab-config" class="tab-panel active">
+        <div class="panel-toolbar">
+          <div>
+            <h1 class="panel-title">评测配置与预检</h1>
+            <p class="panel-subtitle">修改候选、题库、验收方式和预算。<code class="mono">cap-eval check</code> 预检通过后写入配置（不消耗模型费用）。</p>
+          </div>
+          <div class="toolbar-actions">
+            <div class="segmented" role="group" aria-label="编辑模式">
+              <button id="mode-form-btn" class="seg-btn active">表单模式</button>
+              <button id="mode-yaml-btn" class="seg-btn">YAML 源码</button>
+            </div>
+            <button id="btn-save-check" class="btn btn-secondary">保存并预检</button>
+            <button id="btn-save-run" class="btn btn-primary">保存并开跑</button>
+          </div>
+        </div>
+
+        <div class="grid-config">
+          <!-- Left 2/3: Form or YAML -->
+          <div class="config-editor-col">
+            <div id="config-form-view" class="stack-md">
+              <!-- Candidates Card -->
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">候选方案 (candidates)</h2>
+                    <p class="card-desc">配置要同场对比的 Skill、Workflow 或裸 Agent。</p>
+                  </div>
+                  <button id="btn-add-candidate" class="btn btn-sm btn-secondary">+ 添加候选</button>
+                </div>
+                <div id="candidates-list" class="stack-sm"></div>
+              </div>
+
+              <!-- Tasks & Verifier Card -->
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">题库与验收 (tasks & verifier)</h2>
+                    <p class="card-desc">指定题目目录、验收规则和基准对比方向。</p>
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="cfg-tasks-dir">题库目录 (<code class="mono">tasks.directory</code>)</label>
+                    <input id="cfg-tasks-dir" type="text" class="text-input mono" placeholder="./tasks" />
+                  </div>
+                  <div class="field">
+                    <label for="cfg-reference">对比基准 (<code class="mono">reference</code>)</label>
+                    <input id="cfg-reference" type="text" class="text-input mono" placeholder="raw-agent" />
+                  </div>
+                  <div class="field">
+                    <label for="cfg-verifier-kind">验收方式 (<code class="mono">verifier.kind</code>)</label>
+                    <select id="cfg-verifier-kind" class="select-input">
+                      <option value="script">script（脚本自动验收）</option>
+                      <option value="agent">agent（独立验收 Agent）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label id="lbl-verifier-target" for="cfg-verifier-target">验收路径 (<code class="mono">verifier.path</code>)</label>
+                    <input id="cfg-verifier-target" type="text" class="text-input mono" placeholder="./verify.py" />
+                  </div>
+                </div>
+              </div>
+
+              <!-- Execution & Budgets Card -->
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">预算、环境与计价 (defaults & runtime)</h2>
+                    <p class="card-desc">控制超时、重复轮数、加速卡数和 Docker 隔离镜像。</p>
+                  </div>
+                </div>
+                <div class="form-grid-3">
+                  <div class="field">
+                    <label for="cfg-repeats">重复轮数 (<code class="mono">repeats</code>)</label>
+                    <input id="cfg-repeats" type="number" min="1" class="text-input mono" value="1" />
+                  </div>
+                  <div class="field">
+                    <label for="cfg-timeout">候选超时秒数</label>
+                    <input id="cfg-timeout" type="number" min="10" class="text-input mono" value="600" />
+                  </div>
+                  <div class="field">
+                    <label for="cfg-vtimeout">验收超时秒数</label>
+                    <input id="cfg-vtimeout" type="number" min="5" class="text-input mono" value="60" />
+                  </div>
+                  <div class="field">
+                    <label for="cfg-cards">默认卡数 (<code class="mono">cards</code>)</label>
+                    <input id="cfg-cards" type="number" min="0" class="text-input mono" value="0" />
+                  </div>
+                  <div class="field">
+                    <label for="cfg-pricing">价目表 (<code class="mono">pricing</code>)</label>
+                    <select id="cfg-pricing" class="select-input">
+                      <option value="official">official（内置官方价目）</option>
+                      <option value="litellm">litellm（LiteLLM 快照）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="cfg-image">Docker 镜像（可选）</label>
+                    <input id="cfg-image" type="text" class="text-input mono" placeholder="留空表示本机进程" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- YAML Raw Editor -->
+            <div id="config-yaml-view" class="card hidden">
+              <div class="card-header">
+                <h2 class="card-title">eval.yaml 源码编辑</h2>
+                <span class="muted-text mono">直接编辑 YAML，保存时自动校验</span>
+              </div>
+              <textarea id="yaml-editor" class="yaml-textarea mono" spellcheck="false"></textarea>
+            </div>
+          </div>
+
+          <!-- Right 1/3: Live Preflight -->
+          <aside class="preflight-col">
+            <div class="card sticky-card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">实时预检 (check)</h2>
+                  <p class="card-desc">验证文件、题库、环境与预期规模</p>
+                </div>
+                <span id="preflight-status-pill" class="status-pill muted">未检查</span>
+              </div>
+              <div id="preflight-body" class="stack-sm">
+                <p class="muted-text">点击“保存并预检”查看候选、题目和环境校验结果。</p>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- TAB 2: LIVE RUN PROGRESS -->
+      <section id="tab-live" class="tab-panel">
+        <div class="panel-toolbar">
+          <div>
+            <h1 class="panel-title">运行进展与实时日志</h1>
+            <p class="panel-subtitle">实时追踪每一道题、每一个候选的执行与独立验收状态。</p>
+          </div>
+          <div class="toolbar-actions">
+            <span id="live-run-id" class="mono muted-text">暂无活动运行</span>
+            <button id="btn-goto-results" class="btn btn-primary hidden">查看最终结果看板 →</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">总进度</div>
+            <div id="live-kpi-progress" class="kpi-value mono">0 / 0</div>
+            <div class="progress-track"><div id="live-progress-bar" class="progress-fill" style="width:0%"></div></div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">通过 (PASS)</div>
+            <div id="live-kpi-pass" class="kpi-value mono text-pass">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">失败 (FAIL)</div>
+            <div id="live-kpi-fail" class="kpi-value mono text-fail">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">待判 / 故障</div>
+            <div id="live-kpi-other" class="kpi-value mono text-warn">0</div>
+          </div>
+        </div>
+
+        <div class="grid-live">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">试次状态矩阵</h2>
+              <span class="muted-text">每 1.5 秒自动刷新</span>
+            </div>
+            <div id="live-trials-grid" class="live-trials-grid">
+              <p class="muted-text">点击右上角“开始评测”后，这里会实时显示每个试次从排队、执行、验收到完成的状态变化。</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">实时终端输出</h2>
+              <span id="live-job-status" class="status-pill muted">IDLE</span>
+            </div>
+            <pre id="live-console" class="console-box mono">等待启动评测...</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: RESULTS DASHBOARD -->
+      <section id="tab-results" class="tab-panel">
+        <div class="panel-toolbar">
+          <div>
+            <h1 class="panel-title">评测结果看板</h1>
+            <p class="panel-subtitle">同题对照通过矩阵、资源消耗对比与逐轮日志下钻。</p>
+          </div>
+          <div class="toolbar-actions">
+            <select id="filter-task" class="select-compact" aria-label="按题目筛选">
+              <option value="">全部题目</option>
+            </select>
+            <select id="filter-cand" class="select-compact" aria-label="按候选筛选">
+              <option value="">全部候选</option>
+            </select>
+            <select id="filter-verdict" class="select-compact" aria-label="按判定筛选">
+              <option value="">全部状态</option>
+              <option value="pass">仅 PASS</option>
+              <option value="fail">仅 FAIL</option>
+              <option value="pending">仅 PENDING</option>
+              <option value="infra_error">仅 INFRA_ERROR</option>
+              <option value="verification_error">仅 VERIFICATION_ERROR</option>
+              <option value="missing">仅 MISSING</option>
+            </select>
+            <button id="btn-reset-filters" class="btn btn-sm btn-secondary hidden">重置筛选</button>
+            <button id="btn-load-mock" class="btn btn-secondary">预览 Mock 看板数据</button>
+            <button id="btn-refresh-runs" class="btn btn-secondary">刷新归档列表</button>
+          </div>
+        </div>
+
+        <div id="results-kpi" class="kpi-grid"></div>
+
+        <div class="grid-results">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">题目 × 候选 对照矩阵</h2>
+                <p class="card-desc">点击任意格子查看该轮次的执行日志、报错原因和用量明细</p>
+              </div>
+            </div>
+            <div id="results-matrix-wrap" class="table-wrap"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">候选通过率与 Token 对比</h2>
+                <p class="card-desc">实测通过数与总消耗对比</p>
+              </div>
+            </div>
+            <div id="results-chart-wrap" class="chart-wrap"></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 16px;">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">逐题详细明细表</h2>
+              <p class="card-desc">按任务与候选展示候选耗时、独立验收耗时、输入/输出 Token、估算费用、重试次数与失败原因（点击行可看日志）</p>
+            </div>
+          </div>
+          <div id="detail-table-summary" class="detail-summary"></div>
+          <div id="results-detail-table-wrap" class="table-wrap"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-over Trial Detail Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="trial-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div class="drawer-header">
+      <div>
+        <h2 id="drawer-title" class="drawer-title mono">Trial Detail</h2>
+        <span id="drawer-subtitle" class="muted-text"></span>
+      </div>
+      <button id="btn-close-drawer" class="btn btn-sm btn-secondary" aria-label="关闭详情">关闭</button>
+    </div>
+    <div id="drawer-body" class="drawer-body stack-md"></div>
+  </aside>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
