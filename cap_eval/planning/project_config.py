@@ -77,6 +77,11 @@ def has_native_candidates(config):
     return bool(config.get("skills")) or config.get("baseline") is True
 
 
+def require_profile_model(value, label, field="model"):
+    if isinstance(value, dict) and "model" in value:
+        raise EvalError(f"{label} is not supported. Set {field} in the selected Profile.")
+
+
 def candidate_specs(config, check, *, unified):
     """Translate legacy shortcuts into the same candidate records used by new YAML."""
     if unified:
@@ -85,7 +90,7 @@ def candidate_specs(config, check, *, unified):
             check.issue("candidates", "Provide a nonempty list of candidates (kind: skill, workflow, agent, or benchflow).")
             return []
         result = []
-        common = {"id", "kind", "artifact_ref", "model", "usage", "environment"}
+        common = {"id", "kind", "artifact_ref", "usage", "environment"}
         by_kind = {"skill": {"path", "harness", "command", "trigger_mode", "trigger", "prompt_suffix"},
                    "agent": {"harness", "command", "artifact"}, "workflow": {"path", "command", "stdin", "prompt_file", "env", "artifact"},
                    "benchflow": {"agent"}}
@@ -93,6 +98,7 @@ def candidate_specs(config, check, *, unified):
             key = f"candidates[{index}]"
             try:
                 row = mapping(row, key)
+                require_profile_model(row, f"{key}.model")
                 kind = row.get("kind")
                 if not isinstance(kind, str) or kind not in by_kind:
                     raise EvalError(f"{key}.kind must be skill, workflow, agent, or benchflow")
@@ -246,6 +252,8 @@ def read_task_collection(config, base, *, unified):
                 reject_fields(override, TASK_FIELDS, f"{key}/task.yaml")
                 declared = mapping(inline.get(identifier, {}), f"tasks.entries.{identifier}")
                 reject_fields(declared, TASK_FIELDS, f"tasks.entries.{identifier}")
+                require_profile_model(override.get("verifier"), f"{key}/task.yaml verifier.model", "reviewer.model")
+                require_profile_model(declared.get("verifier"), f"tasks.entries.{identifier}.verifier.model", "reviewer.model")
                 override = merge_task_overrides(override, declared, key, shared_verifier=config.get("verifier"))
             elif override.keys() - (BUDGETS.keys() | {"metrics", "report_columns"}):
                 raise EvalError("Task overrides support budgets, metrics, and report_columns.")

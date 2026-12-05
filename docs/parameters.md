@@ -47,7 +47,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | **`verifier`** | 默认验收对象（也可逐题指定） | 选择 `kind: script / agent / benchflow` |
 | `profile` | 可选，`default` | 继承全局默认环境；没有全局配置文件则使用内置 `local-auto`；`none` 禁止继承 |
 | `reference` | 可选候选 ID | 指定单次报告里以谁作为对比基准，不影响执行 |
-| `harness` / `model` | `auto` / `auto` | 原生 CLI 和请求模型；可由 Profile 或单候选覆盖 |
+| `harness` | `auto` | 原生 CLI。请求模型由所选 Profile 的 `model` 提供 |
 | `defaults.cards` | 非负整数，`0` | 默认每题需要的 GPU/NPU 卡数 |
 | `defaults.timeout_seconds` | 正整数，`600` | 候选单轮时间预算（秒） |
 | `defaults.verifier_timeout_seconds` | 正整数，`60` | 验收单轮时间预算（秒）；Profile 可覆盖 |
@@ -74,7 +74,6 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | `command` | Workflow 原始命令参数数组（与 `path` 二选一）；Skill/Agent 也可显式提供 CLI 完整命令 |
 | `stdin` / `prompt_file` / `env` | Workflow 的输入适配：`stdin: prompt`、工作区相对输入文件名，或映射脚本原有环境变量 |
 | `harness` | Skill/Agent 的 CLI：`auto`、`codex` 或 `claude-code` |
-| `model` | 候选请求模型，可覆盖项目默认 |
 | `trigger_mode` / `trigger` / `prompt_suffix` | Skill 触发方式：默认 `explicit`（显式提示）；`implicit` 测试自然触发。`prompt_suffix` 仅显式模式可用 |
 | `agent` | BenchFlow 候选的原生 agent 名称（如 `oracle`） |
 | `artifact` | Workflow 或裸 Agent 的附加文件/目录快照，可用 `{artifact}` 引用 |
@@ -110,7 +109,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | `rubric` | `agent` 验收标准文件（必填） |
 | `tools` | `agent` 可选，名称到检查脚本路径的映射（启用“先脚本后 Agent”混合验收） |
 | `skills` | `agent` 可选，验收专用 Skill 路径列表 |
-| `agent` / `model` / `runtime` / `usage` | Agent 验收使用的 CLI、模型、运行环境与计费设置，默认继承 Profile |
+| `agent` / `runtime` / `usage` | Agent 验收使用的 CLI、运行环境与计费设置。验收模型在 Profile 的 `reviewer.model` 中设置 |
 | `benchflow` | 只需声明 `kind` |
 
 详细契约见 [验收机制指南](verification.md)。
@@ -142,7 +141,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | `usage.billing` / `price_tier` / `cache_write_ttl` | 可省略 | `api` / `subscription` / `gateway`，价格档位与缓存写入 TTL |
 | `metrics` | 可省略 | 业务指标声明（如 `score: higher`），支持 `direction`、`label`、`format`、`unit`、`source` |
 | `report_columns` | 按指标声明 | 自定义总表列，支持 `label`、`metric` 或 `pair`，及 `format` |
-| `report_agent` | 可省略 | 容器 AI 报表：需指定完整镜像 ID 和 `model`；可选 `agent`（默认 `codex`）、`host`、`timeout`（默认 180 秒） |
+| `report_agent` | 可省略 | 容器 AI 报表使用 Profile 的模型。需指定完整镜像 ID，可选 `agent`（默认 `codex`）、`host`、`timeout`（默认 180 秒） |
 
 详见 [Token 用量与费用核算](usage-and-pricing.md) 和 [任务指标与总表](configuration.md#任务指标与总表)。
 

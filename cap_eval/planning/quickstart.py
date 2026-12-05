@@ -499,11 +499,11 @@ def native_template(config, sandbox, check, existing):
     harness, credential_mode = select_credential_route(available, common, trusted_subscription=trusted_subscription,
                                                        frozen_agent=frozen, frozen_mode=prior.get("credential_mode"))
     binary, meter = HARNESSES[harness]
-    argv = ([binary, "-c", 'web_search="disabled"', "exec", "--json", "--skip-git-repo-check",
+    argv = ([binary, "-c", "sandbox_workspace_write.network_access=true", "exec", "--json", "--skip-git-repo-check",
              "--sandbox", "workspace-write"]
             if harness == "codex" else
             [binary, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
-             "--setting-sources", "user", "--strict-mcp-config", "--disallowedTools=WebSearch,WebFetch"])
+             "--setting-sources", "user", "--strict-mcp-config"])
     if harness == "codex" and not sandbox:
         preference = "features.prefer_mxc=true"
         # Replay the archived launch arguments when resuming a compact run.
@@ -595,27 +595,32 @@ def workflow_command(value, base, label, *, container=False):
     return normalized
 
 
-def explicit_command_model(argv, requested):
-    """Record an explicit model request rather than treating it as a CLI default."""
-    models = []
+def profile_model_command(argv, harness, model):
+    """Apply the selected Profile's model to a custom native command."""
     args = iter(argv[1:])
     for arg in args:
         if arg == "--":
             break
-        if arg == "--model":
-            model = next(args, "")
-        elif arg.startswith("--model="):
-            model = arg.partition("=")[2]
-        else:
-            continue
-        if model.startswith("-") or not re.fullmatch(r"[\w./:+-]{1,160}", model):
-            raise EvalError("An explicit Agent command needs a valid model ID after --model.")
-        models.append(model)
-    if len(models) > 1:
-        raise EvalError("An explicit Agent command may specify --model only once.")
-    if requested != "auto" and models != [requested]:
-        raise EvalError("An explicit Agent command must request the configured model with --model.")
-    return models[0] if models else None
+        if arg in ("--model", "--fallback-model") or arg.startswith(("--model=", "--fallback-model=", "-m")):
+            raise EvalError("Remove the model flag from the Agent command and set model in the selected Profile.")
+        if harness == "codex":
+            if arg == "--profile" or arg.startswith(("--profile=", "-p")):
+                raise EvalError("Remove the Codex profile flag from the Agent command and select a CapEval Profile instead.")
+            if arg in ("-c", "--config"):
+                setting = next(args, "")
+            elif arg.startswith("--config="):
+                setting = arg.split("=", 1)[1]
+            elif arg.startswith("-c"):
+                setting = arg[2:].removeprefix("=")
+            else:
+                continue
+            key = setting.partition("=")[0].strip().strip("'\"")
+            if key in ("model", "profile") or key.startswith("profiles."):
+                raise EvalError("Remove the model or profile override from the Agent command and use the selected Profile.")
+    options = ["-c", "sandbox_workspace_write.network_access=true"] if harness == "codex" else []
+    if model != "auto":
+        options += ["--model", model]
+    return [argv[0], *options, *argv[1:]]
 
 
 def native_command_harness(argv):
@@ -731,7 +736,9 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
             return {}
         common = usage_settings(config.get("_native_usage", config.get("usage", {})))
         settings = {**common, **usage_settings(entry.get("usage", {}))}
-        effective = {**config, "usage": settings, **{k: entry[k] for k in ("harness", "model") if k in entry}}
+        effective = {**config, "usage": settings}
+        if "harness" in entry:
+            effective["harness"] = entry["harness"]
         prior = existing
         if existing:
             saved = next((c for c in existing["candidates"] if c["id"] == identifier), None) if identifier else None
@@ -755,9 +762,6 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
         kind = entry["kind"]
         field = key
         try:
-            if "model" in entry and (not isinstance(entry["model"], str) or not re.fullmatch(r"[\w./:+-]{1,160}", entry["model"])):
-                field = f"{key}.model"
-                raise EvalError("Use a model ID or auto.")
             if "harness" in entry and (not isinstance(entry["harness"], str) or entry["harness"] not in ("auto", *HARNESSES)):
                 field = f"{key}.harness"
                 raise EvalError("Use auto, codex, or claude-code.")
@@ -808,10 +812,10 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
                              "kind": "native", "artifact_ref": harness}
             elif kind == "benchflow":
                 agent = nonempty(entry.get("agent"), f"{key}.agent")
-                field = f"{key}.model"
-                model = entry.get("model", config.get("model", "auto"))
+                field = f"{key}.agent"
+                model = config.get("model", "auto")
                 if agent not in ("oracle", "nop") and model in ("auto", "unknown-model"):
-                    raise EvalError("BenchFlow model-backed agents require an explicit model ID in the candidate or project; only oracle/nop can omit it.")
+                    raise EvalError("Set an explicit model in the selected Profile for a BenchFlow model-backed agent.")
                 candidate = {"id": nonempty(entry.get("id"), f"{key}.id"), "benchflow_agent": agent,
                              "artifact_ref": f"benchflow:{agent}"}
             else:
@@ -832,8 +836,6 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
                 candidate = {"id": identifier, "kind": "workflow", "artifact_ref": ref, "entry": argv}
                 if source == "command" or adaptation:
                     candidate["workflow_input"] = adaptation
-            if "model" in entry:
-                candidate["model"] = entry["model"]
             if "environment" in entry:
                 field = f"{key}.environment"
                 candidate["environment"] = metadata(entry["environment"], field)
@@ -852,10 +854,7 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
                 argv = workflow_command(entry["command"], base, field, container=bool(sandbox))
                 if native_command_harness(argv) != candidate["harness"]:
                     raise EvalError("An explicit Agent command must start with its selected Codex or Claude CLI; use kind: workflow for other executables.")
-                requested = entry.get("model", config.get("model", "auto"))
-                if model := explicit_command_model(argv, requested):
-                    candidate["model"] = model
-                candidate["entry"] = argv
+                candidate["entry"] = profile_model_command(argv, candidate["harness"], config.get("model", "auto"))
             if kind not in ("agent", "skill") and "usage" in entry:
                 field = f"{key}.usage"
                 candidate["usage"] = usage_settings(entry["usage"])
@@ -918,7 +917,7 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
     if sandbox and all_metered:
         for candidate in candidates:
             if candidate.get("kind") == "workflow" and not candidate["usage"].get("metering"):
-                check.issue("usage", f"{candidate['id']} is offline. Set usage.metering to share a model relay.",
+                check.issue("usage", f"{candidate['id']} does not use the model relay. Set usage.metering to collect relay usage.",
                             severity="warning")
     local_docker = not check.static_targets or any(target.get("host", "local") == "local" for target, _ in check.static_targets)
     if credentials and sandbox and active_metered and sys.platform != "linux" and not check.hosts and local_docker:
@@ -1003,6 +1002,13 @@ def inspect_standard_runtime(check):
 def probe_report_agent(check, connections):
     profile = check.plan.report_agent
     if profile is None:
+        return
+    if profile.get("runtime") == "windows":
+        from ..reporting.windows_agent import check_windows_report
+        try:
+            check_windows_report(profile)
+        except EvalError as error:
+            check.issue("report_agent", f"{error} 评测仍可生成标准报告。", severity="warning")
         return
     executable, meter = HARNESSES[profile["agent"]]
     if not relay_ready(meter, {}):
@@ -1191,6 +1197,8 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
                                                     "pinned_files", "verifier_inputs", "cache_policy", "metrics",
                                                     "report_columns", "report_agent", "environment", "pass_env",
                                                     "adapter", "adapter_overhead_seconds") if key in config}
+    if isinstance(config.get("report_agent"), dict) and config["report_agent"].get("runtime") != "windows":
+        expanded["report_agent"] = {**config["report_agent"], "model": model}
     defaults = config.get("defaults", {})
     expanded.update(schema_version=SCHEMA_VERSION, tasks=tasks, candidates=candidates,
                     model="unknown-model" if model == "auto" else model,

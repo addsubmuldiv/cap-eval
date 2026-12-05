@@ -109,7 +109,8 @@ def test_phase_mounts_and_host_owned_metering(context, monkeypatch, tmp_path):
                for phase in roles for src, _ in phase.values())
     assert all(phase["/output"][0].exists() is False for phase in roles)
     assert all("--init" not in command for command in creates)
-    assert all(command[command.index("--network") + 1] == "none" for command in creates)
+    assert [command[command.index("--network") + 1] for command in creates] == ["bridge", "none"]
+    assert candidate["isolation"]["internet"] == "docker-bridge"
     assert all(command[command.index("--entrypoint") + 1] == "python3" for command in creates)
 
 
@@ -340,14 +341,14 @@ def test_legacy_docker_checks_the_local_and_created_image_before_start(context, 
     ["--search"], ["--config", 'web_search = "live"'], ["-cweb_search=cached"],
     ["--enable", "web_search_request"], ["--config=features.web_search_request=true"],
 ])
-def test_controlled_command_rejects_conflicting_codex_options_before_docker(context, overrides):
-    result = sandbox.run_docker_phase(["codex", "exec", *overrides, "-"], [], context, "candidate", 2,
+def test_controlled_reviewer_rejects_conflicting_codex_options_before_docker(context, overrides):
+    result = sandbox.run_docker_phase(["codex", "exec", *overrides, "-"], [], context, "reviewer", 2,
                                       sandbox={"image": IMAGE})
     assert result["status"] == "start_error" and "web_search" in result["reason"]
-    assert not (context.attempt_dir / "candidate.stdout.log").exists()
+    assert not (context.attempt_dir / "reviewer.stdout.log").exists()
 
 
-def test_claude_denials_survive_later_cli_options_and_wrappers_are_unverified(context, monkeypatch):
+def test_claude_candidate_preserves_configured_cli_options(context, monkeypatch):
     commands = []
 
     def record(args, **kwargs):
@@ -363,10 +364,9 @@ def test_claude_denials_survive_later_cli_options_and_wrappers_are_unverified(co
     monkeypatch.setattr(sandbox.subprocess, "run", attach)
     result = sandbox.run_docker_phase(["claude", "-p", "--disallowed-tools=Bash", "--disallowedTools", "Write"],
                                       [], context, "candidate", 2, sandbox={"image": IMAGE})
-    assert result["isolation"]["web_search"] == "disabled-by-claude-cli"
-    assert "--disallowed-tools=WebSearch,WebFetch,Bash" in commands[0]
-    assert commands[0][-2:] == ["--disallowedTools", "WebSearch,WebFetch,Write"]
-    assert sandbox.sandbox_network.fixed_cli_argv(["custom-workflow", "codex", "exec"])[1] == "unverified-custom-command"
+    assert result["isolation"]["web_search"] == "allowed"
+    assert "--disallowed-tools=Bash" in commands[0]
+    assert commands[0][-2:] == ["--disallowedTools", "Write"]
 
 
 def test_cli_uses_separate_phase_files_and_reports_only_the_trusted_verdict(tmp_path, monkeypatch):
@@ -416,12 +416,12 @@ def test_cli_uses_separate_phase_files_and_reports_only_the_trusted_verdict(tmp_
     assert record["usage"]["coverage"] == "complete"
     assert record["usage"]["provenance"] == "native_cli"
     assert record["usage"]["by_model"]["m"]["input_tokens"] == 123
-    assert record["isolation"]["web_search"] == "unverified-custom-command"
+    assert record["isolation"]["web_search"] == "allowed"
     assert record["isolation"]["image"] == IMAGE and record["isolation"]["verifier"] == "separate-container"
     assert main(["report", str(run_dir)]) == 0 and len(created) == 2
 
 
-def test_relay_sandbox_marks_custom_workflow_web_search_disabled_by_host_relay(context, monkeypatch):
+def test_relay_sandbox_allows_workflow_internet_and_web_search(context, monkeypatch):
     seen = {}
 
     def fake_network(mode, args, stack, ctx, meter, capture, inherited, **kwargs):
@@ -439,8 +439,9 @@ def test_relay_sandbox_marks_custom_workflow_web_search_disabled_by_host_relay(c
         meter={"metering": "anthropic-relay"}, cache_key="capeval-abc",
     )
     assert result["status"] == "exited"
-    assert result["isolation"]["web_search"] == "disabled-by-host-relay"
-    assert seen == {"mode": "relay", "kwargs": {"cache_key": "capeval-abc"}}
+    assert result["isolation"]["web_search"] == "allowed"
+    assert result["isolation"]["internet"] == "docker-bridge"
+    assert seen == {"mode": "relay", "kwargs": {"cache_key": "capeval-abc", "block_web_search": False}}
 
 
 def test_sandbox_config_validates_devices_mounts_env_init_shell_and_ssh_host(tmp_path):
@@ -598,7 +599,7 @@ def test_remote_ssh_sandbox_uploads_runs_with_reverse_relay_and_downloads_output
 
     @contextmanager
     def fake_metering(env, directory, destination, **opts):
-        assert opts["protocol"] == "anthropic-relay" and opts["block_web_search"] is True
+        assert opts["protocol"] == "anthropic-relay" and opts["block_web_search"] is False
         yield {"ANTHROPIC_BASE_URL": "http://127.0.0.1:43210", "ANTHROPIC_AUTH_TOKEN": "ephemeral-secret"}
 
     monkeypatch.setattr(sandbox, "parse_remote_host", lambda spec, **kw: FakeRemote("alice@gpu-01", 2222, "/tmp/cap", 18080))
@@ -630,7 +631,7 @@ def test_remote_ssh_sandbox_uploads_runs_with_reverse_relay_and_downloads_output
     assert cand["isolation"]["host_mode"] == "ssh"
     assert "gpu-01" not in json.dumps(cand["isolation"]) and "alice" not in json.dumps(cand["isolation"])
     assert cand["isolation"]["docker_host"]["architecture"] == "aarch64"
-    assert cand["isolation"]["web_search"] == "disabled-by-host-relay"
+    assert cand["isolation"]["web_search"] == "allowed"
 
     ver = sandbox.run_docker_phase(
         ["{python}", "{root}/grade.py"],

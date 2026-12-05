@@ -1,6 +1,7 @@
 """Validate and freeze task metric declarations and display columns."""
 
 import re
+from urllib.parse import urlsplit
 
 from ..storage import EvalError
 
@@ -91,7 +92,58 @@ def task_metric_config(task, layers):
         task["report_columns"] = valid_columns
 
 
+def report_provider_origin(url):
+    try:
+        if (not isinstance(url, str) or len(url) > 480 or "\\" in url
+                or any(char.isspace() or ord(char) < 32 for char in url)):
+            raise ValueError
+        parsed = urlsplit(url)
+        if (not parsed.hostname or parsed.username is not None or parsed.password is not None
+                or parsed.query or parsed.fragment or parsed.scheme not in ("http", "https")
+                or (parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"))):
+            raise ValueError
+        return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as error:
+        raise EvalError("报告服务地址须使用 HTTPS。本机回环地址可以使用 HTTP。") from error
+
+
+def windows_report_profile(value):
+    if not isinstance(value, dict) or value.keys() - {
+        "runtime", "agent", "model", "credential_mode", "provider", "timeout_seconds",
+    } or value.get("runtime") != "windows":
+        raise EvalError("Profile 的报告 Agent 需要 Windows 运行环境。")
+    agent = value.get("agent", "codex")
+    mode = value.get("credential_mode", "subscription")
+    model = value.get("model", "auto")
+    timeout = value.get("timeout_seconds", 180)
+    if agent not in ("codex", "claude-code") or mode not in ("subscription", "api"):
+        raise EvalError("请选择报告 CLI 和凭证方式。")
+    if not isinstance(model, str) or not re.fullmatch(r"[\w./:+\[\]-]{1,160}", model, re.ASCII):
+        raise EvalError("请输入有效的报告模型 ID。")
+    if type(timeout) is not int or not 1 <= timeout <= 600:
+        raise EvalError("报告超时必须在 1 到 600 秒之间。")
+    result = {"runtime": "windows", "agent": agent, "model": model,
+              "credential_mode": mode, "timeout_seconds": timeout}
+    if mode == "subscription":
+        if agent != "codex" or "provider" in value:
+            raise EvalError("Windows 订阅登录使用 Codex 及其默认服务。")
+        return result
+    provider = value.get("provider")
+    if not isinstance(provider, dict) or set(provider) != {"id", "protocol", "base_url", "credential_ref"}:
+        raise EvalError("报告 API 模式需要配置服务、协议、地址和报告密钥。")
+    protocol = "openai_responses" if agent == "codex" else "anthropic_messages"
+    if provider["protocol"] != protocol or model == "auto":
+        raise EvalError("API 模式需要与报告 CLI 兼容的协议和明确的模型 ID。")
+    for key in ("id", "credential_ref"):
+        if not isinstance(provider[key], str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", provider[key]):
+            raise EvalError("报告服务和密钥名称只能包含字母、数字、点、短横线或下划线。")
+    report_provider_origin(provider["base_url"])
+    return {**result, "provider": dict(provider)}
+
+
 def report_agent_profile(value):
+    if isinstance(value, dict) and value.get("runtime") == "windows":
+        return windows_report_profile(value)
     if not isinstance(value, dict) or value.keys() - {"agent", "image", "model", "host", "timeout"}:
         raise EvalError("report_agent must specify agent, image, model and optional host or timeout")
     agent, image, model = value.get("agent", "codex"), value.get("image"), value.get("model")

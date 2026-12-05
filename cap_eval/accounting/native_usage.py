@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
 from .relay_protocols import AnthropicUsage
 from ..storage import EvalError
@@ -173,6 +174,53 @@ def codex(events: list[dict], settings: dict) -> Measurement:
     usage = result["usage"]
     row = codex_sample(model_id(result.get("model"), settings), usage, settings, scope="session", **event_metadata(result))
     return Measurement([row], result is terminal[-1])
+
+
+def codex_session_usage(stdout: Path, codex_home: Path, settings: dict) -> dict | None:
+    """Read measured requests before the isolated Codex home is removed."""
+    events, truncated = read_events(stdout)
+    thread_id = last_usage(events, "thread.started").get("thread_id")
+    if truncated or not isinstance(thread_id, str):
+        return None
+    try:
+        if str(UUID(thread_id)) != thread_id:
+            return None
+    except ValueError:
+        return None
+    session = codex(events, {"model": "unknown-model"})
+    if not session.complete or len(session.observations) != 1:
+        return None
+    summary = session.observations[0]
+    sessions = codex_home / "sessions"
+    paths = list(sessions.glob(f"*/*/*/rollout-*-{thread_id}.jsonl"))
+    if len(paths) != 1 or not paths[0].resolve().is_relative_to(codex_home.resolve()):
+        return None
+    rollout, truncated = read_events(paths[0])
+    metadata = mapping(last_usage(rollout, "session_meta").get("payload"))
+    if truncated or (metadata.get("id") or metadata.get("session_id")) != thread_id:
+        return None
+    provider = metadata.get("model_provider")
+    if "provider" not in settings and isinstance(provider, str) and provider.strip():
+        settings = {**settings, "provider": provider}
+    # Only attribute requests whose usage events name the model. A turn's requested
+    # configuration cannot establish which model actually answered every request.
+    requests = [mapping(event.get("payload")) for event in rollout if event.get("type") == "token_usage_record"]
+    if not requests or any(model_id(req.get("model"), {"model": ""}) in ("", "auto", "unknown-model") for req in requests):
+        return None
+    measurement = codex_rollout(rollout, {**settings, "model": "unknown-model"})
+    counters = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "reasoning_tokens")
+    for key in counters:
+        total = summary.get(key)
+        values = [sample.get(key) for sample in measurement.observations]
+        if total is not None and (None in values or sum(values) != total):
+            return None
+    if not measurement.complete:
+        return None
+    observations = [route_observation(
+        {key: value for key, value in sample.items() if key != "raw_usage"} | {"model_source": "codex_session"}, settings,
+    ) for sample in measurement.observations]
+    return {**usage_result("codex_rollouts", observations, complete=True),
+            "session_id": thread_id, "provenance": "native_cli"}
 
 
 def model_usage(result: dict, settings: dict) -> list[dict]:

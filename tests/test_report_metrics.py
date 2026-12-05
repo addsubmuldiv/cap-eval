@@ -7,6 +7,73 @@ from cap_eval.sandbox import command_sandbox
 from cap_eval.storage import read_json
 
 
+def test_report_keys_are_bound_to_provider_origin(tmp_path, monkeypatch):
+    from cap_eval.reporting.report_credentials import report_key, save_report_key
+    from cap_eval.storage import EvalError
+
+    monkeypatch.setenv("CAP_EVAL_SECRETS_DIR", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "evaluation-key")
+    provider = {"credential_ref": "demo", "base_url": "https://api.minimax.io/anthropic"}
+    save_report_key(provider, "report-only-key")
+    assert report_key(provider) == "report-only-key"
+    with pytest.raises(EvalError, match="报告 API Key"):
+        report_key({**provider, "base_url": "https://api.minimax.cn/anthropic"})
+
+
+def test_windows_agent_uses_archived_data_without_changing_standard_content(tmp_path, monkeypatch):
+    from cap_eval.reporting import author, windows_agent
+    from cap_eval.storage import EvalError
+
+    facts = {"rows": [{"task": "one", "candidate": "raw", "repeat": 1, "verdict": "pass", "metrics": {"custom": 42},
+                      "candidate_seconds": 1, "verifier_seconds": 1, "usage": {}, "record": "private-path"}]}
+    monkeypatch.setattr(author, "author_material", lambda report: ("", [], facts))
+    baseline = "# Summary\n\n| custom |\n| --- |\n| 42 |\n"
+
+    def agent(profile, prompt):
+        assert "private-path" not in prompt
+        assert '"custom": 42' in prompt
+        return {"findings": [{"text": "The candidate passed.", "evidence": ["T1"]}]}, {"usage": {"input_tokens": 200}}
+
+    monkeypatch.setattr(windows_agent, "generate_windows_report", agent)
+    profile = {"agent": "codex", "model": "auto"}
+    out = author.write_windows_agent_report({}, tmp_path, profile, baseline)
+    assert out.read_text(encoding="utf-8").endswith("| custom |\n| --- |\n| 42 |\n")
+    assert read_json(tmp_path / "report-agent-status.json")["state"] == "done"
+    monkeypatch.setattr(windows_agent, "generate_windows_report", lambda *_: (
+        {"findings": [{"text": "The candidate passed.", "evidence": ["unknown"]}]}, {},
+    ))
+    with pytest.raises(EvalError, match="不存在"):
+        author.write_windows_agent_report({}, tmp_path, {**profile, "model": "another-model"}, baseline)
+    assert read_json(tmp_path / "report-agent-status.json")["state"] == "fallback"
+
+
+def test_windows_report_profile_keeps_its_own_model_and_credentials(tmp_path, monkeypatch):
+    import yaml
+    from cap_eval.planning.profiles import resolve_project_config
+    from cap_eval.planning.quickstart import preflight
+
+    software = tmp_path / "profiles.yaml"
+    monkeypatch.setenv("CAP_EVAL_CONFIG", str(software))
+    software.write_text(yaml.safe_dump({
+        "default_profile": "demo", "profiles": {"demo": {
+            "runtime": "local", "harness": "codex", "model": "evaluation-model",
+            "report_agent": {"runtime": "windows", "agent": "claude-code", "model": "report-model",
+                             "credential_mode": "api", "provider": {
+                                 "id": "deepseek", "protocol": "anthropic_messages",
+                                 "base_url": "https://api.deepseek.com/anthropic", "credential_ref": "report-key",
+                             }},
+        }},
+    }), encoding="utf-8")
+    sample(tmp_path)
+    authored = yaml.safe_load((tmp_path / "eval.yaml").read_text(encoding="utf-8"))
+    config, name, collection = resolve_project_config(authored, tmp_path)
+    plan = preflight(config, tmp_path, profile_name=name, task_collection=collection,
+                     credentials=False).require_plan()
+    assert plan.manifest["model"] == "evaluation-model"
+    assert plan.report_agent["model"] == "report-model"
+    assert plan.report_agent["provider"]["credential_ref"] == "report-key"
+
+
 def sample(root):
     task = root / "tasks" / "one"
     task.mkdir(parents=True)
@@ -163,12 +230,16 @@ def test_analysis_reaches_same_row_without_rerunning_or_reading_internal_logs(tm
 
 def test_configured_agent_authors_markdown_from_template_and_report_data(tmp_path, monkeypatch, capsys):
     from cap_eval.planning import quickstart
+    from cap_eval.planning.profiles import config_path
     from cap_eval.reporting import report
 
     monkeypatch.setattr(quickstart, "probe_report_agent", lambda *args: None, raising=False)
     config = sample(tmp_path)
+    profiles = config_path()
+    profiles.parent.mkdir(parents=True, exist_ok=True)
+    profiles.write_text("default_profile: test\nprofiles:\n  test: {model: test}\n", encoding="utf-8")
     config.write_text(config.read_text(encoding="utf-8") + (
-        "report_agent:\n  agent: codex\n  image: sha256:" + "a" * 64 + "\n  model: test\n"
+        "report_agent:\n  agent: codex\n  image: sha256:" + "a" * 64 + "\n"
     ), encoding="utf-8")
     run = tmp_path / "run"
     assert main(["run", str(config), "-o", str(run), "--prepare-only"]) == 0
@@ -403,7 +474,7 @@ def test_preflight_reports_an_unavailable_report_agent_image(tmp_path, monkeypat
 
     config = sample(tmp_path)
     config.write_text(config.read_text(encoding="utf-8") + (
-        "report_agent:\n  image: sha256:" + "0" * 64 + "\n  model: test\n"
+        "report_agent:\n  image: sha256:" + "0" * 64 + "\n"
     ), encoding="utf-8")
 
     def missing(*args):

@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -20,21 +23,48 @@ from urllib.parse import parse_qs, unquote, urlparse
 from uuid import uuid4
 import webbrowser
 import yaml
+from markdown_it import MarkdownIt
 
 from ..execution.external import known_slot
-from ..execution.trials import read_attempts
-from ..planning.config import ConfigLoader, load_manifest, load_mapping
-from ..planning.profiles import config_path as software_config_path, load_software, resolve_project_config, use_profile
+from ..execution.trials import ATTEMPT_NAME, read_attempts
+from ..planning.config import ConfigLoader, bounded_int, load_manifest, load_mapping, nonempty
+from ..planning.profiles import (
+    BUILTIN, config_path as software_config_path, load_software, resolve_project_config,
+    save_software, software_lock, use_profile, validate_profile, validate_profile_name, validate_software,
+)
 from ..planning.quickstart import Check, preflight
 from ..storage import EvalError, read_json, write_text
+from ..planning.report_metrics import windows_report_profile
+from ..reporting.author import CONFIG as REPORT_AGENT_CONFIG, WINDOWS_AUTHOR_STATUS
+from ..reporting.report_credentials import save_report_key
+from ..reporting.windows_agent import check_windows_report
+from .config_assistant import suggest_config
+from .live_events import display_live_line, summarize_model_requests
+from .model_catalog import codex_models
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+REPORT_MARKDOWN = MarkdownIt("js-default").disable("image")
 ENV_KEY_NAMES = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+)
+OPENAI_KEY_NAME = "OPENAI_API_KEY"
+OPENAI_KEY_MAX_LENGTH = 512
+PROFILE_FORM_FIELDS = {
+    "harness", "model", "runtime", "credential_mode", "trusted_local_subscription", "image", "machines", "defaults", "report_agent",
+}
+TRIAL_LOG_STREAMS = (
+    ("candidate.stdout.log", "候选"),
+    ("candidate.stderr.log", "候选 stderr"),
+    ("model-requests.jsonl", "候选模型请求"),
+    ("verifier.stdout.log", "验收"),
+    ("verifier.stderr.log", "验收 stderr"),
+    ("review/reviewer.stdout.log", "验收 Agent"),
+    ("review/reviewer.stderr.log", "验收 Agent stderr"),
+    ("review/model-requests.jsonl", "验收模型请求"),
 )
 
 
@@ -50,11 +80,13 @@ class RunJob:
     logs: list[str] = field(default_factory=list)
     started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     finished_at: str | None = None
+    log_updated_at: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def append_log(self, line: str) -> None:
         with self.lock:
             self.logs.append(line.rstrip("\r\n"))
+            self.log_updated_at = datetime.now(timezone.utc).isoformat()
             if len(self.logs) > 400:
                 self.logs = self.logs[-400:]
 
@@ -67,15 +99,37 @@ class RunJob:
             }
             if include_logs:
                 result["logs"] = list(self.logs)
+                result["log_updated_at"] = self.log_updated_at
         return result
 
 
 def _subprocess_env() -> dict[str, str]:
     env = dict(os.environ)
+    env.update(PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
     pkg_root = str(Path(__file__).resolve().parents[2])
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing}" if existing else pkg_root
     return env
+
+
+def _openai_key_file() -> Path:
+    directory = os.environ.get("CAP_EVAL_SECRETS_DIR")
+    root = Path(directory).expanduser() if directory else Path.home() / ".cap-eval" / "secrets"
+    return root / "openai-api-key"
+
+
+def _save_openai_key(key: str) -> None:
+    path = _openai_key_file()
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".openai-", delete=False)
+    scratch = Path(stream.name)
+    try:
+        with stream:
+            stream.write(key.encode("ascii"))
+        scratch.replace(path)
+    finally:
+        scratch.unlink(missing_ok=True)
+    os.environ[OPENAI_KEY_NAME] = key
 
 
 class UIState:
@@ -88,6 +142,8 @@ class UIState:
         self.jobs: dict[str, RunJob] = {}
         self.jobs_lock = threading.Lock()
         self.config_lock = threading.Lock()
+        self.config_assistant_lock = threading.Lock()
+        self.credential_lock = threading.Lock()
 
     def discover_runs(self) -> list[dict]:
         """Find run directories under runs_root (or if workspace itself is a run dir)."""
@@ -152,6 +208,9 @@ class UIState:
         job_id = uuid4().hex[:10]
         job = RunJob(job_id=job_id, config_path=config_path, run_dir=output_dir)
         with self.jobs_lock:
+            for existing in self.jobs.values():
+                if existing.snapshot()["status"] == "running":
+                    return existing
             self.jobs[job_id] = job
 
         def _worker() -> None:
@@ -159,7 +218,7 @@ class UIState:
             try:
                 source = _draft_file(config_path, config_yaml) if config_yaml is not None else nullcontext(config_path)
                 with source as run_config:
-                    cmd = [sys.executable, "-m", "cap_eval", "run", str(run_config), "-o", str(output_dir)]
+                    cmd = [sys.executable, "-u", "-m", "cap_eval", "run", str(run_config), "-o", str(output_dir)]
                     if profile:
                         cmd.extend(["--profile", profile])
                     with subprocess.Popen(
@@ -182,7 +241,7 @@ class UIState:
         return job
 
 
-def _scan_trial_progress(run_dir: Path) -> dict:
+def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False) -> dict:
     """Inspect manifest.json and trials/ directory for live run progress."""
     manifest_file = run_dir / "manifest.json"
     if not manifest_file.is_file():
@@ -198,6 +257,7 @@ def _scan_trial_progress(run_dir: Path) -> dict:
     total = len(tasks) * len(candidates) * repeats
     trials_dir = run_dir / "trials"
     trials_state = []
+    log_sources = []
     completed = 0
     counts = {"pass": 0, "fail": 0, "pending": 0, "infra_error": 0, "verification_error": 0, "running": 0}
 
@@ -218,7 +278,6 @@ def _scan_trial_progress(run_dir: Path) -> dict:
                     if attempts:
                         latest = attempts[-1]
                         rec_file = latest / "record.json"
-                        ver_file = latest / "verdict.json"
                         if rec_file.is_file():
                             try:
                                 rec = read_json(rec_file)
@@ -227,20 +286,16 @@ def _scan_trial_progress(run_dir: Path) -> dict:
                                 status = verdict or "done"
                             except Exception:
                                 status = "done"
-                        elif ver_file.is_file():
-                            try:
-                                ver = read_json(ver_file)
-                                verdict = ver.get("verdict")
-                                reason = ver.get("reason")
-                                status = verdict or "verifying"
-                            except Exception:
-                                status = "verifying"
+                        elif (latest / "verifier.stdout.log").is_file() or (latest / "review").is_dir():
+                            status = "verifying"
                         else:
                             status = "running"
+                        if include_logs:
+                            log_sources.extend(_trial_log_sources(run_dir, latest, tid, cid, rep))
                 if status in ("pass", "fail", "pending", "infra_error", "verification_error"):
                     completed += 1
                     counts[status] += 1
-                elif status == "running":
+                elif status in ("running", "verifying"):
                     counts["running"] += 1
                 trials_state.append({
                     "task_id": tid,
@@ -259,7 +314,7 @@ def _scan_trial_progress(run_dir: Path) -> dict:
         except Exception:
             leases = None
 
-    return {
+    progress = {
         "total": total,
         "completed": completed,
         "counts": counts,
@@ -267,6 +322,60 @@ def _scan_trial_progress(run_dir: Path) -> dict:
         "leases": leases,
         "has_report": (run_dir / "report.json").is_file(),
     }
+    try:
+        progress["report_agent"] = read_json(run_dir / WINDOWS_AUTHOR_STATUS)
+    except (OSError, EvalError):
+        pass
+    if include_logs:
+        progress.update(_live_trial_logs(log_sources))
+    return progress
+
+
+def _trial_log_sources(run_dir: Path, attempt: Path, task: str, candidate: str, repeat: int) -> list:
+    root = attempt.resolve()
+    if not root.is_relative_to(run_dir.resolve()):
+        return []
+    traces = attempt / "mindspeed-codex-traces"
+    streams = [(attempt / name, label) for name, label in TRIAL_LOG_STREAMS]
+    streams += [(file, "Workflow Agent") for file in traces.glob("*.jsonl")]
+    streams += [(file, "Workflow Agent stderr") for file in traces.glob("*.stderr.log")]
+    for file in (attempt / "review" / "tools").glob("*/verifier.*.log"):
+        streams.append((file, f"验收检查 {file.parent.name}"))
+    sources = []
+    for path, label in streams:
+        try:
+            if not path.resolve().is_relative_to(root) or not path.is_file():
+                continue
+            info = path.stat()
+            if info.st_size:
+                sources.append((info.st_mtime_ns, path, f"{task} / {candidate} / #{repeat} · {label}"))
+        except OSError:
+            continue
+    return sources
+
+
+def _live_trial_logs(sources: list) -> dict:
+    blocks = []
+    updated = None
+    for stamp, path, label in sorted(sources, key=lambda source: (source[0], source[2], source[1]))[-12:]:
+        try:
+            with path.open("rb") as stream:
+                start = max(0, stream.seek(0, os.SEEK_END) - 24000)
+                stream.seek(start)
+                raw = stream.read(24000)
+        except OSError:
+            continue
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        if start:
+            lines = lines[1:]
+        if path.name == "model-requests.jsonl":
+            preview = summarize_model_requests(lines)
+        else:
+            preview = [display_live_line(line.strip()) for line in lines if line.strip()]
+        if visible := [line for line in preview if line]:
+            blocks.append({"label": label, "lines": visible[-20:]})
+            updated = datetime.fromtimestamp(stamp / 1_000_000_000, tz=timezone.utc).isoformat()
+    return {"trial_logs": blocks, "trial_logs_updated_at": updated}
 
 
 def _read_text_safe(path: Path, max_chars: int = 24000) -> str | None:
@@ -332,6 +441,44 @@ def _config_draft(body: dict) -> tuple[str, dict]:
     raise EvalError("Provide 'yaml' or 'config'")
 
 
+def _software_snapshot(path: Path) -> tuple[dict, bool, str]:
+    exists, text, revision = _config_snapshot(path)
+    return (validate_software(_parse_config(text)) if exists else deepcopy(BUILTIN)), exists, revision
+
+
+def _profiles_payload(path: Path, software: dict, exists: bool, revision: str) -> dict:
+    extras = {}
+    for name, profile in software["profiles"].items():
+        options = {key: value for key, value in profile.items() if key not in PROFILE_FORM_FIELDS}
+        extras[name] = yaml.safe_dump(options, sort_keys=False, allow_unicode=True) if options else ""
+    return {
+        **software, "path": str(path), "exists": exists, "revision": revision, "profile_extras": extras,
+        "env_keys": {key: bool(os.environ.get(key)) for key in ENV_KEY_NAMES},
+    }
+
+
+def _profile_draft(body: dict, name: str) -> dict:
+    common = body.get("fields")
+    extra_yaml = body.get("extras_yaml")
+    if not isinstance(common, dict) or common.keys() - PROFILE_FORM_FIELDS or not isinstance(extra_yaml, str):
+        raise EvalError("Profile 表单格式无效。")
+    extras = _parse_config(extra_yaml) if extra_yaml.strip() else {}
+    if overlap := extras.keys() & PROFILE_FORM_FIELDS:
+        raise EvalError(f"请在表单中修改这些字段：{', '.join(sorted(overlap))}")
+    profile = validate_profile({**common, **extras}, name)
+    if "model" in profile:
+        nonempty(profile["model"], f"{name}.model")
+    if "machines" in profile:
+        machines = profile["machines"]
+        if not isinstance(machines, list) or not machines:
+            raise EvalError(f"{name}.machines must be a nonempty list")
+        for machine in machines:
+            nonempty(machine, f"{name}.machines")
+    for key, value in profile.get("defaults", {}).items():
+        bounded_int(value, f"{name}.defaults.{key}", minimum=0 if key == "cards" else 1)
+    return profile
+
+
 @contextmanager
 def _draft_file(path: Path, text: str):
     with tempfile.NamedTemporaryFile(
@@ -366,6 +513,44 @@ def make_handler(state: UIState):
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b"{}"
             return json.loads(raw.decode("utf-8"))
+
+        def _local_origin(self) -> bool:
+            port = self.server.server_port
+            local_hosts = {f"{host}:{port}" for host in ("127.0.0.1", "localhost")}
+            if port == 80:
+                local_hosts.update(("127.0.0.1", "localhost"))
+            host = self.headers.get("Host")
+            return (ip_address(self.client_address[0]).is_loopback and host in local_hosts
+                    and self.headers.get("Origin") == f"http://{host}")
+
+        def _save_local_credential(self) -> None:
+            if not self._local_origin():
+                self._send_json({"error": "请从本机 CapEval 页面配置 API Key。"}, HTTPStatus.FORBIDDEN)
+                return
+
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_content_type() != "application/json" or not 0 < size <= 4096:
+                    raise ValueError
+                body = self._read_json_body()
+                key = body.get("key") if isinstance(body, dict) else None
+                if not isinstance(key, str):
+                    raise ValueError
+                key = key.strip()
+                if not 0 < len(key) <= OPENAI_KEY_MAX_LENGTH or any(not "!" <= char <= "~" for char in key):
+                    raise ValueError
+            except ValueError:
+                self._send_json({"error": "请输入有效格式的 OpenAI API Key。"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            try:
+                with state.credential_lock:
+                    _save_openai_key(key)
+            except OSError:
+                self._send_json({"error": "保存 API Key 失败，请检查服务的凭证目录是否可写。"},
+                                HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self._send_json({"configured": True})
 
         def _serve_static(self, rel_path: str) -> None:
             clean = rel_path.lstrip("/") or "index.html"
@@ -435,17 +620,18 @@ def make_handler(state: UIState):
                     })
                     return
 
+                if path == "/api/model-catalog/codex":
+                    try:
+                        models = codex_models(state.workspace)
+                    except EvalError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
+                    self._send_json({"models": models})
+                    return
+
                 if path == "/api/profiles":
                     cfg_path = software_config_path()
-                    software, exists = load_software(cfg_path)
-                    env_status = {key: bool(os.environ.get(key)) for key in ENV_KEY_NAMES}
-                    self._send_json({
-                        "path": str(cfg_path),
-                        "exists": exists,
-                        "default_profile": software.get("default_profile", "local-auto"),
-                        "profiles": software.get("profiles", {}),
-                        "env_keys": env_status,
-                    })
+                    self._send_json(_profiles_payload(cfg_path, *_software_snapshot(cfg_path)))
                     return
 
                 if path.startswith("/api/run/"):
@@ -456,24 +642,59 @@ def make_handler(state: UIState):
                         self._send_json({"error": "Job not found"}, HTTPStatus.NOT_FOUND)
                         return
                     snapshot = job.snapshot(include_logs=True)
-                    progress = _scan_trial_progress(job.run_dir)
+                    progress = _scan_trial_progress(job.run_dir, include_logs=True)
                     self._send_json({**snapshot, "progress": progress})
                     return
 
                 if path.startswith("/api/runs/"):
                     rest = path[len("/api/runs/"):]
+                    if rest.endswith("/ai-report"):
+                        run_dir = state.resolve_run_dir(unquote(rest[:-len("/ai-report")]))
+                        status_file = _archived_file(run_dir, WINDOWS_AUTHOR_STATUS)
+                        status = read_json(status_file) if status_file else {}
+                        name = status.get("markdown")
+                        report_file = None
+                        if status.get("state") == "done" and isinstance(name, str):
+                            if re.fullmatch(r"report(?:-[1-9][0-9]*)?\.md", name):
+                                report_file = _archived_file(run_dir, name)
+                        if report_file is None:
+                            raise FileNotFoundError("AI 报告尚未生成。")
+                        html = REPORT_MARKDOWN.render(report_file.read_text(encoding="utf-8"))
+                        self._send_json({"html": html})
+                        return
+                    if rest.endswith("/markdown"):
+                        run_dir = state.resolve_run_dir(unquote(rest[:-len("/markdown")]))
+                        report_file = _archived_file(run_dir, "report-latest.md")
+                        if report_file is None:
+                            raise FileNotFoundError("Markdown 报告尚未生成。")
+                        data = report_file.read_bytes()
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "text/plain; charset=utf-8")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
                     if rest.endswith("/trial"):
                         run_id = unquote(rest[:-len("/trial")])
                         run_dir = state.resolve_run_dir(run_id)
                         task_id = query.get("task", [""])[0]
                         cand_id = query.get("candidate", [""])[0]
                         repeat = query.get("repeat", ["1"])[0]
+                        attempt_name = query.get("attempt", [None])[0]
                         slot_dir = (run_dir / "trials" / task_id / cand_id / str(repeat)).resolve()
                         if not slot_dir.is_relative_to(run_dir):
                             self._send_json({"error": "Invalid path"}, HTTPStatus.BAD_REQUEST)
                             return
                         attempt_dir = None
-                        if slot_dir.is_dir():
+                        if attempt_name is not None:
+                            selected_attempt = slot_dir / attempt_name
+                            if (not ATTEMPT_NAME.fullmatch(attempt_name) or not selected_attempt.is_dir()
+                                    or not selected_attempt.resolve().is_relative_to(slot_dir)):
+                                raise FileNotFoundError("试次归档不存在。")
+                            attempt_dir = selected_attempt
+                        elif slot_dir.is_dir():
                             attempts = sorted(
                                 [d for d in slot_dir.iterdir() if d.is_dir() and d.name.startswith("attempt-")],
                                 key=lambda p: p.name,
@@ -510,7 +731,8 @@ def make_handler(state: UIState):
                         judgment = None
                         if manifest is not None and record and (attempt_dir / "judgment.json").is_file():
                             slot = known_slot(manifest, task_id, cand_id, int(repeat))
-                            attempt = read_attempts(run_dir, manifest, slot)[-1]
+                            attempt = next(item for item in read_attempts(run_dir, manifest, slot)
+                                           if item.path.name == attempt_dir.name)
                             judgment = attempt.record.get("judgment")
                             if judgment:
                                 record = {**attempt.record, "verdict": attempt.verdict, "reason": judgment.get("reason")}
@@ -529,6 +751,8 @@ def make_handler(state: UIState):
                             "candidate_stderr": _read_text_safe(attempt_dir / "candidate.stderr.log") if attempt_dir else None,
                             "verifier_stdout": _read_text_safe(attempt_dir / "verifier.stdout.log") if attempt_dir else None,
                             "verifier_stderr": _read_text_safe(attempt_dir / "verifier.stderr.log") if attempt_dir else None,
+                            "reviewer_stderr": _read_text_safe(attempt_dir / "review/reviewer.stderr.log") if attempt_dir else None,
+                            "runner_error": _read_text_safe(attempt_dir / "runner-error.log") if attempt_dir else None,
                             "delivery_files": delivery_files,
                         })
                         return
@@ -587,6 +811,36 @@ def make_handler(state: UIState):
                     self._send_json({"saved": True, "default_profile": name})
                     return
 
+                if path.startswith("/api/profiles/"):
+                    name = unquote(path.removeprefix("/api/profiles/"))
+                    validate_profile_name(name)
+                    create = body.get("create")
+                    if type(create) is not bool:
+                        raise EvalError("请选择新建或编辑 Profile。")
+                    profile = _profile_draft(body, name)
+                    if "report_key" in body and not self._local_origin():
+                        self._send_json({"error": "请从本机 CapEval 页面配置报告密钥。"}, HTTPStatus.FORBIDDEN)
+                        return
+                    if "report_key" in body and profile.get("report_agent", {}).get("credential_mode") != "api":
+                        raise EvalError("请先选择报告服务 API 凭证方式。")
+                    cfg_path = software_config_path()
+                    with software_lock(cfg_path):
+                        software, exists, revision = _software_snapshot(cfg_path)
+                        if body.get("revision") != revision:
+                            self._send_json({"error": "Profile 配置已更新，请关闭管理窗口，重新打开后再编辑。"}, HTTPStatus.CONFLICT)
+                            return
+                        if create == (name in software["profiles"]):
+                            error = f"Profile {name} 已存在。" if create else f"Profile {name} 已不存在。"
+                            self._send_json({"error": error}, HTTPStatus.CONFLICT)
+                            return
+                        if "report_key" in body:
+                            with state.credential_lock:
+                                save_report_key(profile["report_agent"]["provider"], body["report_key"])
+                        software["profiles"][name] = profile
+                        save_software(cfg_path, software, exists=exists)
+                        self._send_json(_profiles_payload(cfg_path, *_software_snapshot(cfg_path)))
+                    return
+
                 self.send_error(HTTPStatus.NOT_FOUND)
             except (EvalError, yaml.YAMLError, ValueError) as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -595,8 +849,33 @@ def make_handler(state: UIState):
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
+            if path == "/api/credentials/openai":
+                self._save_local_credential()
+                return
             try:
                 body = self._read_json_body()
+                if path == "/api/project-config/assist":
+                    if not self._local_origin():
+                        self._send_json({"error": "请从本机 CapEval 页面使用配置助手。"}, HTTPStatus.FORBIDDEN)
+                        return
+                    if not state.config_assistant_lock.acquire(blocking=False):
+                        self._send_json({"error": "配置助手正在生成另一份草稿。"}, HTTPStatus.CONFLICT)
+                        return
+                    try:
+                        if isinstance(body.get("yaml"), str) and not body["yaml"].strip():
+                            body = {**body, "yaml": "{}"}
+                        _, base = _config_draft(body)
+                        config, changes, questions = suggest_config(state.config_path.parent, base, body.get("request", ""))
+                        text, _ = _config_draft({"config": config})
+                        with _draft_file(state.config_path, text) as scratch:
+                            check = _run_preflight(scratch)
+                        self._send_json({
+                            "yaml": text, "config": config, "changes": changes,
+                            "questions": questions, "check": check,
+                        })
+                    finally:
+                        state.config_assistant_lock.release()
+                    return
                 if path == "/api/project-config/draft":
                     text, config = _config_draft(body)
                     self._send_json({"yaml": text, "config": config})
@@ -604,6 +883,34 @@ def make_handler(state: UIState):
                 if path == "/api/project-config/check":
                     result = _run_preflight(state.config_path, body.get("profile"))
                     self._send_json(result)
+                    return
+
+                if path == "/api/report-agent/check":
+                    if not self._local_origin():
+                        self._send_json({"error": "请从本机 CapEval 页面检查报告 Agent。"}, HTTPStatus.FORBIDDEN)
+                        return
+                    profile = windows_report_profile(body.get("profile"))
+                    self._send_json(check_windows_report(profile))
+                    return
+
+                if path.startswith("/api/runs/") and path.endswith("/retry-report"):
+                    if not self._local_origin():
+                        self._send_json({"error": "请从本机 CapEval 页面重新生成报告。"}, HTTPStatus.FORBIDDEN)
+                        return
+                    run_id = unquote(path[len("/api/runs/"):-len("/retry-report")])
+                    run_dir = state.resolve_run_dir(run_id)
+                    if not (run_dir / "report.json").is_file():
+                        raise EvalError("评测结果尚未生成。")
+                    latest = state.latest_job()
+                    if latest and latest["status"] == "running":
+                        raise EvalError("请等待当前评测结束再重新生成报告。")
+                    profile = windows_report_profile(read_json(run_dir / REPORT_AGENT_CONFIG))
+                    timeout = profile["timeout_seconds"] + 35
+                    proc = subprocess.run([sys.executable, "-m", "cap_eval", "report", str(run_dir)],
+                                          env=_subprocess_env(), capture_output=True, timeout=timeout)
+                    if proc.returncode:
+                        raise EvalError("重新生成报告失败，请稍后重试。")
+                    self._send_json(read_json(run_dir / WINDOWS_AUTHOR_STATUS))
                     return
 
                 if path == "/api/run":
@@ -620,6 +927,8 @@ def make_handler(state: UIState):
                     return
 
                 self.send_error(HTTPStatus.NOT_FOUND)
+            except subprocess.TimeoutExpired:
+                self._send_json({"error": "重新生成报告超时。"}, HTTPStatus.GATEWAY_TIMEOUT)
             except (EvalError, KeyError, ValueError, yaml.YAMLError) as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
@@ -643,6 +952,13 @@ def serve_ui(
     runs = (runs_root or (ws / "runs")).resolve()
     state = UIState(ws, cfg, runs)
     server = ThreadingHTTPServer((host, port), make_handler(state))
+    try:
+        if key := _openai_key_file().read_text(encoding="utf-8").strip():
+            os.environ[OPENAI_KEY_NAME] = key
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        print("Could not read the saved OpenAI API key.")
     url = f"http://{host}:{server.server_port}/"
     print(f"CapEval Web UI running at {url}")
     print(f"Workspace: {ws}")

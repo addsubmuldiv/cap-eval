@@ -14,7 +14,7 @@ import re
 import sys
 
 from .conditions import assess, task_conditions, usage_models
-from ..accounting.pricing import cost_change, summarize_pricing
+from ..accounting.pricing import configured_model_estimate, cost_change, summarize_pricing
 from ..storage import EvalError, json_digest, read_json, write_json, write_text
 from .task_stats import (delivery, exploratory_merge_evidence, merge_evidence, metric_changes, pareto_outcome,
                          task_difference, task_sample)
@@ -469,6 +469,11 @@ def build_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, e
     trials = {slot: read_attempts(run_dir, manifest, slot) for slot in slots(manifest)}
     tasks = {task["id"]: task for task in manifest["tasks"]}
     matrix = matrix_rows(run_dir, trials, prices, tasks)
+    requested_models = {candidate["id"]: candidate.get("model") or manifest["model"] for candidate in manifest["candidates"]}
+    for row in matrix:
+        for candidate_id, trial in row["results"].items():
+            if quote := configured_model_estimate(trial.get("usage", {}), prices, requested_models[candidate_id]):
+                trial["reference_pricing"] = quote
     candidates = [candidate_summary(candidate, trials, prices) for candidate in manifest["candidates"]]
     for summary in candidates:
         summary["requested_model"] = summary["requested_model"] or manifest["model"]
@@ -1190,7 +1195,7 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
 def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, destination: Path | None = None,
                  exploratory=False, author=None, offline=False) -> Path:
     from ..planning.report_metrics import report_agent_profile
-    from .author import CONFIG, write_agent_report
+    from .author import CONFIG, WINDOWS_AUTHOR_STATUS, write_agent_report, write_windows_agent_report
     from .report_files import next_report_paths
 
     report = build_report(run_dir, manifest, prices=prices, exploratory=exploratory)
@@ -1213,6 +1218,19 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
     latest = destination / "report-latest.md"
     if author is None and (run_dir / CONFIG).is_file():
         author = read_json(run_dir / CONFIG)
+    if isinstance(author, dict) and author.get("runtime") == "windows":
+        standard = markdown(report, run_dir)
+        standard_path, _ = next_report_paths(destination)
+        write_text(standard_path, standard)
+        write_text(latest, standard)
+        try:
+            authored = write_windows_agent_report(report, destination, report_agent_profile(author), standard)
+            write_text(latest, authored.read_text(encoding="utf-8"))
+            return authored
+        except (EvalError, OSError, ValueError) as error:
+            print(f"cap-eval: report Agent failed; using standard Markdown: {error}", file=sys.stderr)
+            return standard_path
+    (destination / WINDOWS_AUTHOR_STATUS).unlink(missing_ok=True)
     if author is not None:
         conclusion = "\n".join(decision_markdown(report["single_run_decision"]))
         try:

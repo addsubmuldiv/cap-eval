@@ -33,6 +33,35 @@ def write(root, config):
     return path
 
 
+def use_model_profile(config, model, *, reviewer=None):
+    profile = config_path()
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    settings = {"runtime": "local", "model": model}
+    if reviewer is not None:
+        settings["reviewer"] = reviewer
+        settings["trusted_local_subscription"] = True
+    profile.write_text(yaml.safe_dump({"default_profile": "selected", "profiles": {"selected": settings}}), encoding="utf-8")
+    config["profile"] = "selected"
+
+
+@pytest.mark.parametrize("field", ["project", "candidate", "verifier", "task_verifier", "report_agent"])
+def test_authored_model_settings_belong_in_profile(tmp_path, field):
+    config = fixture(tmp_path)
+    use_model_profile(config, "chosen-model")
+    if field == "project":
+        config["model"] = "auto"
+    elif field == "candidate":
+        config["candidates"][0]["model"] = "auto"
+    elif field == "verifier":
+        config["verifier"]["model"] = "auto"
+    elif field == "task_verifier":
+        (tmp_path / "tasks/one/task.yaml").write_text("verifier: {model: auto}\n", encoding="utf-8")
+    else:
+        config["report_agent"] = {"model": "auto"}
+    check = quickstart.preflight(config, tmp_path)
+    assert check.plan is None and any("selected Profile" in issue["message"] for issue in check.issues)
+
+
 def test_minimal_unified_run_and_resume(tmp_path, capsys):
     config = fixture(tmp_path)
     path = write(tmp_path, config)
@@ -64,7 +93,7 @@ def test_same_unified_shape_supports_task_overrides(tmp_path):
     assert m["timeout_seconds"] == 40 and m["verifier_timeout_seconds"] == 22 and m["repeats"] == 2
 
 
-def test_agent_and_skill_per_candidate_overrides_and_task_verifier_profile(tmp_path, monkeypatch):
+def test_agent_and_skill_share_profile_model_with_task_verifier_profile(tmp_path, monkeypatch):
     config = fixture(tmp_path)
     skill = tmp_path / "skill"
     skill.mkdir()
@@ -76,7 +105,7 @@ def test_agent_and_skill_per_candidate_overrides_and_task_verifier_profile(tmp_p
         "harness": "codex", "model": "base-model", "credential_mode": "subscription",
         "reviewer": {"agent": "claude-code", "model": "judge-model"}}}}), encoding="utf-8")
     config.pop("profile")
-    config["candidates"] = [{"id": "skill-a", "kind": "skill", "path": str(skill), "model": "specific-model"},
+    config["candidates"] = [{"id": "skill-a", "kind": "skill", "path": str(skill)},
                             {"id": "raw-agent", "kind": "agent", "harness": "claude-code"}]
     config["reference"] = "raw-agent"
     config["tasks"]["entries"] = {"one": {"verifier": {"kind": "agent", "rubric": "./rubric.md"}}}
@@ -86,8 +115,8 @@ def test_agent_and_skill_per_candidate_overrides_and_task_verifier_profile(tmp_p
     check = quickstart.preflight(config, tmp_path)
     manifest = check.require_plan().manifest
     a, b = manifest["candidates"]
-    assert (a["model"], a["harness"], b["harness"]) == ("specific-model", "codex", "claude-code")
-    assert a["entry"][a["entry"].index("--model") + 1] == "specific-model"
+    assert (manifest["model"], a["harness"], b["harness"]) == ("base-model", "codex", "claude-code")
+    assert a["entry"][a["entry"].index("--model") + 1] == "base-model"
     assert b["entry"][b["entry"].index("--model") + 1] == "base-model"
     assert a["usage"]["billing"] == b["usage"]["billing"] == "subscription"
     reviewer = manifest["tasks"][0]["reviewer"]
@@ -137,9 +166,10 @@ def test_task_verifier_inherits_project_infrastructure_and_own_rubric(tmp_path, 
     config = fixture(tmp_path)
     (tmp_path / "rubric.md").write_text("Shared criteria", encoding="utf-8")
     (tmp_path / "specific.md").write_text("Different criteria", encoding="utf-8")
-    config.update(profile="default", verifier={"kind": "agent", "agent": "claude-code", "model": "judge-a", "rubric": "rubric.md"})
+    use_model_profile(config, "candidate-model", reviewer={"agent": "claude-code", "model": "judge-b", "credential_mode": "subscription"})
+    config["verifier"] = {"kind": "agent", "agent": "claude-code", "rubric": "rubric.md"}
     (tmp_path / "tasks/one/task.yaml").write_text("verifier:\n  rubric: specific.md\n", encoding="utf-8")
-    config["tasks"]["entries"] = {"one": {"verifier": {**inline_kind, "model": "judge-b"}}}
+    config["tasks"]["entries"] = {"one": {"verifier": inline_kind}}
     monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
     monkeypatch.setattr(quickstart, "relay_ready", lambda *args: False)
     monkeypatch.setattr(quickstart, "subscription_file", lambda *args: tmp_path / "fake-auth")
@@ -231,17 +261,17 @@ def test_shipped_examples_use_one_schema_and_plan_without_live_models():
         assert len(m["tasks"]) == 1
 
 
-def test_explicit_native_command_and_model_are_consistent(tmp_path, monkeypatch):
+def test_explicit_native_command_inherits_profile_model(tmp_path, monkeypatch):
     config = fixture(tmp_path)
-    config["candidates"] = [{"id": "agent", "kind": "agent", "harness": "codex", "model": "test-model",
-                             "command": ["codex", "exec", "--json", "--model", "test-model", "-"]}]
+    use_model_profile(config, "test-model")
+    config["candidates"] = [{"id": "agent", "kind": "agent", "harness": "codex",
+                             "command": ["codex", "exec", "--json", "-"]}]
     monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
     monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
     m = quickstart.preflight(config, tmp_path).require_plan().manifest
-    assert m["candidates"][0]["entry"] == config["candidates"][0]["command"]
-    config["candidates"][0]["model"] = "other-model"
-    invalid = quickstart.preflight(config, tmp_path)
-    assert not invalid.plan and any("configured model" in i["message"] for i in invalid.issues)
+    assert m["candidates"][0]["entry"] == [
+        "codex", "-c", "sandbox_workspace_write.network_access=true", "--model", "test-model", "exec", "--json", "-",
+    ]
 
 
 def test_profile_subscription_does_not_stamp_offline_workflow_billing(tmp_path, monkeypatch):
@@ -387,27 +417,14 @@ def test_legacy_auto_mixed_run_resumes_only_on_exact_manifest(tmp_path, monkeypa
     assert load_manifest(out) == old.manifest
 
 
-@pytest.mark.parametrize("args", [["--model", "command-model"], ["--model=command-model"]])
-def test_model_in_explicit_agent_command_is_recorded(tmp_path, monkeypatch, args):
-    config = fixture(tmp_path)
-    config["candidates"] = [{"id": "raw", "kind": "agent", "harness": "codex",
-                             "command": ["codex", "exec", *args, "-"]}]
-    monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
-    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
-    m = quickstart.preflight(config, tmp_path).require_plan().manifest
-    assert m["candidates"][0]["model"] == "command-model"
-    config["candidates"][0]["model"] = "auto"
-    assert quickstart.preflight(config, tmp_path).require_plan().manifest["candidates"][0]["model"] == "command-model"
-
-
-@pytest.mark.parametrize("args", [["--model"], ["--model="], ["--model", "-"], ["--model=a", "--model=b"]])
-def test_invalid_model_flag_in_explicit_agent_command_is_rejected(tmp_path, monkeypatch, args):
+@pytest.mark.parametrize("args", [["--model", "other"], ["--model=other"], ["-mother"], ["-c", "model='other'"], ["--profile=other"]])
+def test_model_override_in_explicit_agent_command_is_rejected(tmp_path, monkeypatch, args):
     config = fixture(tmp_path)
     config["candidates"] = [{"id": "raw", "kind": "agent", "harness": "codex", "command": ["codex", "exec", *args]}]
     monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
     monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
     check = quickstart.preflight(config, tmp_path)
-    assert not check.plan and any(i["field"] == "candidates[0].command" and "model" in i["message"] for i in check.issues)
+    assert not check.plan and any(i["field"] == "candidates[0].command" and "Profile" in i["message"] for i in check.issues)
 
 
 @pytest.mark.parametrize("field,value", [("environment", {"date": date(2026, 12, 5)}), ("artifact_ref", date(2026, 12, 5))])
@@ -426,7 +443,7 @@ def test_benchflow_requires_model_and_uses_native_verifier_timeout(tmp_path, cap
     config["tasks"]["entries"] = {"one": {"backend": "benchflow", "benchflow_target": "tasks/one"}}
     missing = quickstart.preflight(config, tmp_path)
     assert not missing.plan and any("model" in i["message"] for i in missing.issues)
-    config["candidates"][0]["model"] = "example-model"
+    use_model_profile(config, "example-model")
     assert main(["check", str(write(tmp_path, config)), "--json"]) == 0
     task = json.loads(capsys.readouterr().out)["tasks"][0]
     assert task["verifier_kind"] == "benchflow" and task["verifier_timeout_seconds"] is None
@@ -439,7 +456,7 @@ def test_benchflow_requires_model_and_uses_native_verifier_timeout(tmp_path, cap
 
 def test_check_displays_workflow_model_and_static_resources(tmp_path, capsys):
     config = fixture(tmp_path)
-    config["candidates"][0]["model"] = "example-model"
+    use_model_profile(config, "example-model")
     config["tasks"]["entries"] = {"one": {"resources": ["gpu0", "gpu1"]}}
     path = write(tmp_path, config)
     assert main(["check", str(path), "--json"]) == 0
@@ -558,10 +575,11 @@ def test_auto_credential_selection_prefers_api_across_available_harnesses(tmp_pa
 @pytest.mark.parametrize("kind", ["agent", "skill"])
 def test_explicit_native_command_infers_auto_harness_and_rejects_conflict(tmp_path, monkeypatch, kind):
     config = fixture(tmp_path)
+    use_model_profile(config, "mock-model")
     skill = tmp_path / "skill"
     skill.mkdir()
     (skill / "SKILL.md").write_text("---\nname: sample-skill\n---\nUse this.\n", encoding="utf-8")
-    row = {"kind": kind, "command": ["claude", "-p", "--model", "mock-model"]}
+    row = {"kind": kind, "command": ["claude", "-p"]}
     if kind == "skill":
         row["path"] = "skill"
     config["candidates"] = [row]
@@ -569,7 +587,8 @@ def test_explicit_native_command_infers_auto_harness_and_rejects_conflict(tmp_pa
     monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
     m = quickstart.preflight(config, tmp_path).require_plan().manifest
     assert m["candidates"][0]["harness"] == "claude-code"
-    assert m["candidates"][0]["model"] == "mock-model"
+    assert m["model"] == "mock-model"
+    assert m["candidates"][0]["entry"] == ["claude", "--model", "mock-model", "-p"]
     row["harness"] = "codex"
     assert not quickstart.preflight(config, tmp_path).plan
     del row["harness"]
@@ -613,7 +632,8 @@ def test_explicit_third_party_subscription_gateway_uses_api_route(tmp_path, monk
 @pytest.mark.parametrize("inherited", [False, True])
 def test_benchflow_rejects_unsupported_relay_metering(tmp_path, monkeypatch, inherited):
     config = fixture(tmp_path)
-    config["candidates"] = [{"id": "native", "kind": "benchflow", "agent": "codex", "model": "mock-model"}]
+    use_model_profile(config, "mock-model")
+    config["candidates"] = [{"id": "native", "kind": "benchflow", "agent": "codex"}]
     config["tasks"]["entries"] = {"one": {"backend": "benchflow", "benchflow_target": "tasks/one"}}
     config["verifier"] = {"kind": "benchflow"}
     target = config if inherited else config["candidates"][0]

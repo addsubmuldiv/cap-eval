@@ -116,13 +116,14 @@ tasks:
 verifier:
   kind: agent
   agent: codex                 # 支持 codex 或 claude-code
-  model: auto                  # 可选，默认 auto；显式指定模型会随计划锁定
   rubric: ./acceptance.md      # 必填：题库共用验收标准
   skills:                      # 可选：给验收 Agent 安装审查 Skill
     - ./review-skills/code-review
   tools:                       # 可选：先在断网容器运行的必过检查脚本
     tests: ./verify.py
 ```
+
+验收模型在所选 Profile 的 `reviewer.model` 中设置。
 
 - **单题补充标准**：在某道题的 `prompt.md` 同级目录下放置 `acceptance.md`，会自动追加到该题的验收标准中，且对候选不可见。
 - **环境要求**：`image` 中需预装所选 CLI（`codex` 或 `claude`）以及 `tools` 脚本所需的 Python 运行环境。

@@ -237,6 +237,7 @@ def display_check(result, *, json_output=False, only=()):
             meter = usage.get("metering") or usage.get("format") or "none"
             entry = " ".join(row.get("entry") or [])
             modeled = bool(row.get("harness") or row.get("model") or usage
+                           or (row.get("kind") == "workflow" and result.requested_model not in (None, "auto", "unknown-model"))
                            or row.get("benchflow_agent") not in (None, "oracle", "nop"))
             model = (row.get("model") or result.requested_model or "auto") if modeled else "-"
             billing = row.get("credential_mode") or usage.get("billing") or ("api" if usage.get("metering") else "unknown" if modeled else "-")

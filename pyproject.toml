@@ -7,7 +7,7 @@ name = "cap-eval"
 version = "0.1.0"
 description = "Paired task evaluation for agent capabilities"
 requires-python = ">=3.11"
-dependencies = ["PyYAML>=6,<7"]
+dependencies = ["PyYAML>=6,<7", "markdown-it-py>=4,<5"]
 
 [project.optional-dependencies]
 ssh = ["paramiko>=3.5,<5"]
@@ -23,3 +23,7 @@ include = ["cap_eval*"]
 "cap_eval.ui" = ["static/*.html", "static/*.js", "static/*.css"]
 
 "cap_eval" = ["templates/*/Dockerfile", "templates/*/*.yaml", "templates/*/*.py", "templates/*/*.md", "templates/*/tasks/*/*.md", "templates/*/tasks/*/workspace/*", "templates/*/skills/*/*.md"]
+
+[tool.setuptools.data-files]
+"share/cap-eval/skills/cap-eval-config" = ["skills/cap-eval-config/SKILL.md"]
+"share/cap-eval/skills/cap-eval-config/references" = ["skills/cap-eval-config/references/recipes.md"]

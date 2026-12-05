@@ -1,5 +1,4 @@
 profile: none
-model: benchflow-control
 defaults:
   timeout_seconds: 120
 repeats: 1

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import threading
@@ -14,14 +15,19 @@ import pytest
 
 from cap_eval.cli import create_parser
 from cap_eval.execution.trials import Slot, record_identity
+from cap_eval.planning.profiles import load_software
 from cap_eval.planning.templates import init_project
 from cap_eval.storage import read_json, write_json
+from cap_eval.ui import config_assistant
 from cap_eval.ui.server import UIState, make_handler
 
 
-def _req(url: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict | str]:
+def _req(url: str, method: str = "GET", payload: dict | None = None,
+         *, origin: str | None = None) -> tuple[int, dict | str]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
+    if origin is not None:
+        headers["Origin"] = origin
     req = Request(url, data=data, headers=headers, method=method)
     with urlopen(req, timeout=10) as resp:
         raw = resp.read().decode("utf-8")
@@ -93,6 +99,94 @@ def test_ui_end_to_end_flow(tmp_path: Path) -> None:
         _, trial = _req(f"{base}/api/runs/{started['run_id']}/trial?task={first_task}&candidate={first_cand}&repeat=1")
         assert trial["record"] is not None and trial["record"]["verdict"] in ("pass", "fail")
 
+def test_ui_renders_completed_ai_markdown_from_the_selected_archive(tmp_path: Path) -> None:
+    run = tmp_path / "runs" / "example"
+    run.mkdir(parents=True)
+    status = run / "report-agent-status.json"
+    standard = "# 标准报告\n"
+    (run / "report-latest.md").write_bytes(standard.encode("utf-8"))
+    (run / "report-2.md").write_text(
+        "## AI 报告摘要\n\n- 候选通过验收。\n\n| 候选 | 结果 |\n| --- | --- |\n| Agent | PASS |\n\n"
+        "```text\nexample\n```\n\n<script>test()</script>\n\n"
+        "[不安全的链接](javascript:alert%281%29) ![外链图片](https://example.com/image.png)\n",
+        encoding="utf-8",
+    )
+    with _ui_server(tmp_path) as base:
+        url = f"{base}/api/runs/example"
+        for state in ("running", "fallback"):
+            write_json(status, {"state": state, "markdown": "report-2.md"})
+            with pytest.raises(HTTPError) as error:
+                _req(f"{url}/ai-report")
+            assert error.value.code == 404
+
+        write_json(status, {"state": "done", "markdown": "report-2.md"})
+        _, preview = _req(f"{url}/ai-report")
+        html = preview["html"]
+        assert "<h2>AI 报告摘要</h2>" in html
+        assert "<li>候选通过验收。</li>" in html
+        assert "<table>" in html and "<td>PASS</td>" in html
+        assert '<pre><code class="language-text">' in html
+        assert "&lt;script&gt;" in html and "<script>" not in html
+        assert "<img" not in html and 'href="javascript:' not in html
+        assert _req(f"{url}/markdown")[1] == standard
+
+        write_json(status, {"state": "done", "markdown": "../../report-2.md"})
+        with pytest.raises(HTTPError) as error:
+            _req(f"{url}/ai-report")
+        assert error.value.code == 404
+
+
+def test_config_assistant_reviews_unsaved_draft_and_preflights_without_saving(tmp_path: Path, monkeypatch) -> None:
+    project = tmp_path / "demo"
+    init_project(project, template="script")
+    monkeypatch.setenv("CAP_EVAL_CONFIG", str(tmp_path / "profiles.yaml"))
+    source = project / "eval.yaml"
+    original = source.read_bytes()
+    calls = []
+
+    def generate(prompt, schema):
+        calls.append(prompt)
+        assert "cap-eval-config Skill" in prompt and "任务" in prompt
+        assert "未保存的候选" in prompt and "workflow.py" in prompt
+        assert "private-fixture-key" not in prompt
+        assert "edits" in schema["properties"]
+        return {"edits": [{"path": "/repeats", "operation": "set", "value_json": "2"}], "questions": []}
+
+    monkeypatch.setattr(config_assistant, "generate_windows_config", generate)
+    with _ui_server(project) as base:
+        _, saved = _req(f"{base}/api/project-config")
+        config = saved["config"]
+        config["candidates"][0]["artifact_ref"] = "未保存的候选"
+        payload = {"config": config, "request": "这个任务运行两轮"}
+        url = f"{base}/api/project-config/assist"
+        with pytest.raises(HTTPError) as remote:
+            _req(url, "POST", payload, origin="https://example.com")
+        assert remote.value.code == 403
+        assert not calls
+
+        _, draft = _req(url, "POST", payload, origin=base)
+        assert draft["check"]["ok"]
+        assert draft["config"] == {**config, "repeats": 2}
+        previous_repeats = str(config["repeats"]) if "repeats" in config else None
+        assert draft["changes"] == [{"field": "repeats", "before": previous_repeats, "after": "2"}]
+        assert "repeats: 2" in draft["yaml"]
+
+        payload["config"]["candidates"][0]["environment"] = {"OPENAI_API_KEY": "private-fixture-key"}
+        def propose_profile(prompt, schema):
+            assert "private-fixture-key" not in prompt
+            return {"edits": [{"path": "/profile", "operation": "set", "value_json": '"other"'}], "questions": []}
+
+        monkeypatch.setattr(config_assistant, "generate_windows_config", propose_profile)
+        with pytest.raises(HTTPError) as blocked:
+            _req(url, "POST", payload, origin=base)
+        assert blocked.value.code == 400
+
+        _, workspace = _req(f"{base}/api/workspace")
+        assert workspace["latest_job"] is None
+    assert source.read_bytes() == original
+    assert not list(project.glob(".cap-eval-draft-*.yaml"))
+
+
 def test_ui_checks_draft_before_writing_and_detects_external_changes(tmp_path: Path) -> None:
     project = tmp_path / "demo"
     init_project(project, template="script")
@@ -132,6 +226,65 @@ def _finished_job(base, job_id):
             return job
         time.sleep(0.1)
     pytest.fail("UI run did not finish")
+
+
+def test_ui_streams_trial_output_and_prevents_duplicate_runs(tmp_path: Path) -> None:
+    project = tmp_path / "demo"
+    init_project(project, template="script")
+    release = tmp_path / "release"
+    workflow = project / "workflow.py"
+    workflow.write_text(
+        workflow.read_text(encoding="utf-8")
+        + "\nimport time\n"
+        + "print('candidate live output')\n"
+        + "print('{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"hidden command\"}}')\n"
+        + "print('{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"python -m pytest tests/test_report.py\"}}')\n"
+        + "print('{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"command\":\"python -m pytest tests/test_report.py\",\"exit_code\":0}}')\n"
+        + "print('{\"type\":\"item.completed\",\"item\":{\"type\":\"file_change\",\"changes\":[{\"path\":\"/workspace/cap_eval/report.py\",\"kind\":\"update\"}]}}')\n"
+        + f"for _ in range(150):\n    if Path({str(release)!r}).exists():\n        break\n    time.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+    with _ui_server(project) as base:
+        _, started = _req(f"{base}/api/run", "POST", {})
+        job_url = f"{base}/api/run/{started['job_id']}"
+        try:
+            _, repeated = _req(f"{base}/api/run", "POST", {})
+            assert repeated["job_id"] == started["job_id"]
+            for _ in range(80):
+                _, job = _req(job_url)
+                progress = job["progress"]
+                lines = [line for log in progress.get("trial_logs", []) for line in log["lines"]]
+                if "candidate live output" in lines and "已更新文件 · cap_eval/report.py" in lines:
+                    break
+                time.sleep(0.1)
+            else:
+                pytest.fail("candidate output did not reach the API while running")
+            assert "hidden command" not in "\n".join(lines)
+            assert "正在运行测试 · tests/test_report.py" in lines
+            assert "测试命令通过 · tests/test_report.py" in lines
+            assert progress["trial_logs_updated_at"]
+            trial = next(t for t in progress["trials"] if t["candidate_id"] == "workflow" and t["status"] == "running")
+            attempt = Path(job["run_dir"]) / "trials" / trial["task_id"] / "workflow" / str(trial["repeat"]) / "attempt-0001"
+            ledger = attempt / "model-requests.jsonl"
+            ledger.write_text(
+                '{"request":1,"model":"fixture-model","http_status":200,"complete":true,"duration_seconds":1.25,'
+                '"provider_request_id":"private-id"}\n'
+                '{"request":2,"model":"fixture-model","http_status":200,"complete":true,"duration_seconds":2}\n'
+                '{"request":3,"http_status":429,"duration_seconds":3}\n'
+                '{"request":4,"model":"unfinished',
+                encoding="utf-8",
+            )
+            _, updated = _req(job_url)
+            assert updated["status"] == "running"
+            assert updated["progress"]["trial_logs_updated_at"] >= progress["trial_logs_updated_at"]
+            model_log = next(log for log in updated["progress"]["trial_logs"] if log["label"].endswith("候选模型请求"))
+            assert model_log["lines"] == [
+                "模型连接正常 · fixture-model · 最近成功响应 #2",
+                "模型请求 #3 · 服务限流（HTTP 429）",
+            ]
+        finally:
+            release.touch()
+        assert _finished_job(base, started["job_id"])["status"] == "done"
 
 
 def test_ui_restores_job_and_distinguishes_missing_valid_judgments(tmp_path: Path) -> None:
@@ -189,6 +342,114 @@ def test_ui_reads_historical_judgments_and_archived_evidence(tmp_path: Path, mon
         _, decided = _req(trial)
         assert decided["record"]["verdict"] == "pass"
         assert decided["judgment"]["reason"] == "An archived manual result"
+
+        later_attempt = attempt.with_name("attempt-0002")
+        later_attempt.mkdir()
+        write_json(later_attempt / "record.json", {**record, **record_identity(manifest, Slot("count-words", "workflow", 1), 2),
+                                                   "verdict": "fail"})
+        _, latest = _req(trial)
+        assert latest["record"]["verdict"] == "fail"
+        _, cited = _req(f"{trial}&attempt={attempt.name}")
+        assert cited["record"]["verdict"] == "pass"
+        assert cited["judgment"]["reason"] == "An archived manual result"
+
+
+def test_ui_creates_and_edits_profiles_without_changing_default(tmp_path, monkeypatch) -> None:
+    profile_path = tmp_path / "profiles.yaml"
+    monkeypatch.setenv("CAP_EVAL_CONFIG", str(profile_path))
+    with _ui_server(tmp_path) as base:
+        _, initial = _req(f"{base}/api/profiles")
+        endpoint = f"{base}/api/profiles/team-docker"
+        draft = {
+            "create": True, "revision": initial["revision"],
+            "fields": {"runtime": "docker", "image": "cap-eval:dev", "machines": ["local", "ssh://eval-host"],
+                       "harness": "codex", "credential_mode": "api", "defaults": {"cards": 1}},
+            "extras_yaml": "reviewer: {model: review-model}\ncache_policy: trial_prefix\n",
+        }
+        with pytest.raises(HTTPError) as invalid:
+            _req(endpoint, "PUT", {**draft, "fields": {**draft["fields"], "image": ""}})
+        assert invalid.value.code == 400 and not profile_path.exists()
+
+        _, created = _req(endpoint, "PUT", draft)
+        assert created["default_profile"] == initial["default_profile"]
+        assert created["profiles"]["local-codex"] == initial["profiles"]["local-codex"]
+        assert created["profiles"]["team-docker"]["reviewer"] == {"model": "review-model"}
+        assert created["profiles"]["team-docker"]["machines"] == ["local", "ssh://eval-host"]
+
+        update = {**draft, "create": False, "revision": created["revision"],
+                  "fields": {**draft["fields"], "model": "project-model", "defaults": {"cards": 2}},
+                  "extras_yaml": created["profile_extras"]["team-docker"]}
+        _, updated = _req(endpoint, "PUT", update)
+        config, exists = load_software()
+        assert exists and config["profiles"] == updated["profiles"]
+        assert config["profiles"]["team-docker"] == {
+            **update["fields"], "reviewer": {"model": "review-model"}, "cache_policy": "trial_prefix",
+        }
+        original = profile_path.read_bytes()
+        with pytest.raises(HTTPError) as stale:
+            _req(endpoint, "PUT", update)
+        assert stale.value.code == 409
+        with pytest.raises(HTTPError) as duplicate:
+            _req(endpoint, "PUT", {**update, "revision": updated["revision"], "create": True})
+        assert duplicate.value.code == 409 and profile_path.read_bytes() == original
+
+
+def test_ui_saves_openai_key_for_checks_without_returning_it(tmp_path, monkeypatch) -> None:
+    from cap_eval.ui import server
+
+    profile_path = tmp_path / "profiles.yaml"
+    secret_dir = tmp_path / "credentials"
+    key_file = secret_dir / "openai-api-key"
+    key = "fixture-openai-credential"
+    monkeypatch.setenv("CAP_EVAL_CONFIG", str(profile_path))
+    monkeypatch.setenv("CAP_EVAL_SECRETS_DIR", str(secret_dir))
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setattr(server, "_run_preflight", lambda *_: {"ok": bool(os.environ.get("OPENAI_API_KEY"))})
+    with _ui_server(tmp_path) as base:
+        endpoint = f"{base}/api/credentials/openai"
+        for origin in (None, "https://other.example"):
+            with pytest.raises(HTTPError) as denied:
+                _req(endpoint, "POST", {"key": key}, origin=origin)
+            assert denied.value.code == 403
+        assert _req(f"{base}/api/project-config/check", "POST", {}) == (200, {"ok": False})
+        assert not key_file.exists()
+
+        assert _req(endpoint, "POST", {"key": key}, origin=base) == (200, {"configured": True})
+        assert key_file.read_text(encoding="ascii") == key
+        if os.name == "posix":
+            assert key_file.stat().st_mode & 0o077 == 0
+        _, profiles = _req(f"{base}/api/profiles")
+        assert profiles["env_keys"]["OPENAI_API_KEY"] is True
+        assert key not in json.dumps(profiles)
+        assert not profile_path.exists()
+        assert _req(f"{base}/api/project-config/check", "POST", {}) == (200, {"ok": True})
+
+        invalid_key = "fixture-invalid\ncredential"
+        with pytest.raises(HTTPError) as invalid:
+            _req(endpoint, "POST", {"key": invalid_key}, origin=base)
+        assert invalid.value.code == 400
+        assert "fixture-invalid" not in invalid.value.read().decode("utf-8")
+        assert key_file.read_text(encoding="ascii") == key
+
+
+def test_ui_lists_local_codex_models_and_exposes_retryable_errors(tmp_path, monkeypatch) -> None:
+    from cap_eval.storage import EvalError
+    from cap_eval.ui import server
+
+    models = [{"id": "codex-test", "name": "Codex Test"}]
+    monkeypatch.setattr(server, "codex_models", lambda workspace: models if workspace == tmp_path else [])
+    with _ui_server(tmp_path) as base:
+        endpoint = f"{base}/api/model-catalog/codex"
+        assert _req(endpoint) == (200, {"models": models})
+
+        def unavailable(workspace):
+            raise EvalError("Codex model catalog timed out")
+
+        monkeypatch.setattr(server, "codex_models", unavailable)
+        with pytest.raises(HTTPError) as unavailable_response:
+            _req(endpoint)
+        assert unavailable_response.value.code == 503
+        assert json.load(unavailable_response.value)["error"] == "Codex model catalog timed out"
 
 
 def test_cli_ui_subcommand_parses() -> None:

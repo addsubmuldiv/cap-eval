@@ -9,12 +9,12 @@ import re
 import yaml
 
 from ..accounting.usage import subscription_gateway, usage_settings
-from ..storage import EvalError, write_text
+from ..storage import EvalError, run_lock, write_text
 from .config import SAFE_ID, load_mapping
 
 PROFILE_FIELDS = {"harness", "model", "runtime", "credential_mode", "trusted_local_subscription", "machines", "image",
                   "mounts", "env", "init_shell", "shm_size", "pids_limit", "tmpfs_exec", "usage", "pricing", "defaults",
-                  "resource_wait_seconds", "cache_policy", "reviewer"}
+                  "resource_wait_seconds", "cache_policy", "reviewer", "report_agent"}
 REVIEWER_FIELDS = {"agent", "model", "runtime", "usage", "credential_mode"}
 BUILTIN = {
     "default_profile": "local-auto",
@@ -79,6 +79,9 @@ def validate_profile(profile, name):
     for key in ("harness",):
         if key in p and p[key] not in ("auto", "codex", "claude-code"):
             raise EvalError(f"{name}.{key} must be auto, codex, or claude-code")
+    model = p.get("model", "auto")
+    if not isinstance(model, str) or not re.fullmatch(r"[\w./:+-]{1,160}", model) or model == "unknown-model":
+        raise EvalError(f"{name}.model must be a model ID or auto")
     usage_settings(p.get("usage", {}))
     if "env" in p:
         for key, val in mapping(p["env"], f"{name}.env").items():
@@ -99,26 +102,36 @@ def validate_profile(profile, name):
         if runtime == "docker" and reviewer_mode == "subscription":
             raise EvalError(f"{name}: reviewer subscription requires trusted local mode")
     usage_settings(reviewer.get("usage", {}))
+    if "report_agent" in p:
+        from .report_metrics import windows_report_profile
+        windows_report_profile(p["report_agent"])
     return p
+
+
+def validate_profile_name(name):
+    if not isinstance(name, str) or not SAFE_ID.fullmatch(name) or name in ("none", "default"):
+        raise EvalError(f"Invalid/reserved profile name: {name}")
+
+
+def validate_software(data):
+    reject_fields(data, {"default_profile", "profiles"}, "software config")
+    profiles = mapping(data.get("profiles"), "profiles")
+    if not profiles:
+        raise EvalError("Software config needs at least one profile")
+    for name, profile in profiles.items():
+        validate_profile_name(name)
+        validate_profile(profile, name)
+    default = data.get("default_profile")
+    if not isinstance(default, str) or default not in profiles:
+        raise EvalError("default_profile must name a configured profile")
+    return data
 
 
 def load_software(path=None):
     path = path or config_path()
     if not path.exists():
         return deepcopy(BUILTIN), False
-    data = load_mapping(path)
-    reject_fields(data, {"default_profile", "profiles"}, "software config")
-    profiles = mapping(data.get("profiles"), "profiles")
-    if not profiles:
-        raise EvalError("Software config needs at least one profile")
-    for name, profile in profiles.items():
-        if not SAFE_ID.fullmatch(name) or name in ("none", "default"):
-            raise EvalError(f"Invalid/reserved profile name: {name}")
-        validate_profile(profile, name)
-    default = data.get("default_profile")
-    if not isinstance(default, str) or default not in profiles:
-        raise EvalError("default_profile must name a configured profile")
-    return data, True
+    return validate_software(load_mapping(path)), True
 
 
 def selected_profile(data, selected):
@@ -152,12 +165,21 @@ def resolve_project_config(project, base, override=None, *, path=None, existing=
 
 def merge_config(project, override=None, *, path=None, task_collection=None, base=None, existing=None):
     """Resolve infrastructure before planning; old explicit plans remain readable."""
-    from .project_config import INTERNAL_PROFILE_FIELDS, has_native_candidates, is_authored_project, is_unified, read_task_collection
+    from .project_config import (
+        INTERNAL_PROFILE_FIELDS, has_native_candidates, is_authored_project, is_unified, read_task_collection,
+        require_profile_model,
+    )
     if project.keys() & INTERNAL_PROFILE_FIELDS:
         raise EvalError("Internal profile fields cannot be supplied in eval.yaml")
     requested = override if override is not None else project.get("profile")
     business = {k: deepcopy(v) for k, v in project.items() if k != "profile"}
     unified = is_unified(business)
+    if is_authored_project(business):
+        require_profile_model(business, "eval.yaml model")
+        require_profile_model(business.get("verifier"), "eval.yaml verifier.model", "reviewer.model")
+        require_profile_model(business.get("report_agent"), "eval.yaml report_agent.model")
+        if isinstance(business.get("report_agent"), dict) and business["report_agent"].get("runtime") == "windows":
+            raise EvalError("Windows 报告 Agent 请在 Profile 里配置。")
     if requested == "none":
         return business, None
     if not is_authored_project(business):
@@ -176,6 +198,8 @@ def merge_config(project, override=None, *, path=None, task_collection=None, bas
     data, _ = load_software(path)
     name, profile = selected_profile(data, requested)
     validate_profile(profile, name)
+    if "report_agent" in profile and "report_agent" in business:
+        raise EvalError("报告 Agent 已在 Profile 配置，请移除项目里的 report_agent。")
     runtime = profile.pop("runtime", "docker" if profile.get("image") else "local")
     mode = profile.pop("credential_mode", "auto")
     reviewer = profile.pop("reviewer", {})
@@ -252,18 +276,29 @@ def create_software_config(path, config):
     return path
 
 
-def init_software(path=None):
-    return create_software_config(path or config_path(), deepcopy(BUILTIN))
+def software_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return run_lock(path.parent, lock_name=f".{path.name}.lock")
 
 
-def use_profile(name, path=None):
-    path = path or config_path()
-    config, exists = load_software(path)
-    # Validate first; an invalid name must not create a configuration file.
-    selected, _ = selected_profile(config, name)
-    config["default_profile"] = selected
+def save_software(path, config, *, exists):
     if exists:
         write_text(path, yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
     else:
         create_software_config(path, config)
+
+
+def init_software(path=None):
+    path = path or config_path()
+    with software_lock(path):
+        return create_software_config(path, deepcopy(BUILTIN))
+
+
+def use_profile(name, path=None):
+    path = path or config_path()
+    with software_lock(path):
+        config, exists = load_software(path)
+        selected, _ = selected_profile(config, name)
+        config["default_profile"] = selected
+        save_software(path, config, exists=exists)
     return selected

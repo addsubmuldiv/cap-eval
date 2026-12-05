@@ -27,11 +27,18 @@ def fixed_codex_relay(argv, endpoint):
     return [argv[0], "-c", "model_provider='capeval'", "-c", f"model_providers.capeval={provider}", *argv[1:]]
 
 
+def native_stdin_cli(argv):
+    executable = Path(argv[0]).name if argv else ""
+    if executable == "claude" or (executable == "codex" and any(word in ("exec", "e") for word in argv[1:])):
+        return executable
+    return None
+
+
 def fixed_cli_argv(argv):
-    """Apply the fixed native CLI options. A wrapper or an upstream service is outside this observation."""
+    """Apply the offline-search rules for the separate review phase."""
     args = list(argv)
-    executable = Path(args[0]).name if args else ""
-    if executable == "codex" and any(word in ("exec", "e") for word in args[1:]):
+    executable = native_stdin_cli(args)
+    if executable == "codex":
         for index, arg in enumerate(args[1:], 1):
             if arg == "--":
                 break

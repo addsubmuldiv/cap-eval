@@ -6,20 +6,31 @@
     formValues: {},
     editMode: "form",
     configBusy: false,
+    configAssistantBusy: false,
+    configAssistantDraft: null,
+    startingJob: false,
+    profileCatalog: null,
     runs: [],
     selectedRunId: null,
     runDetail: null,
+    aiReportRequest: null,
     activeJobId: null,
     liveRunId: null,
+    liveJob: null,
+    liveClock: null,
     pollTimer: null,
     pollVersion: 0,
     runDetailRequest: 0,
     drawerRequest: 0,
     drawerTrigger: null,
     filters: { task: "", candidate: "", verdict: "" },
+    detailSort: { key: null, direction: "ascending" },
   };
 
   const MOCK_RUN_ID = "__mock_demo__";
+  const VERDICT_ORDER = new Map([
+    ["pass", 0], ["fail", 1], ["pending", 2], ["infra_error", 3], ["verification_error", 4],
+  ]);
   const MOCK_DETAIL = {
     id: MOCK_RUN_ID,
     isMock: true,
@@ -150,6 +161,7 @@
       btn.setAttribute("aria-selected", String(active));
     });
     $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+    renderRunActions();
   }
 
   function verdictPill(verdict) {
@@ -181,21 +193,356 @@
     const realOpts = state.runs
       .map((r) => `<option value="${esc(r.id)}">${esc(r.id)} (${r.task_count ?? "?"} 题)</option>`)
       .join("");
-    sel.innerHTML = `<option value="${MOCK_RUN_ID}">演示数据: skill-vs-workflow (Mock 6题)</option>` + realOpts;
+    const liveOption = state.liveRunId && state.activeJobId && !state.runs.some(r => r.id === state.liveRunId)
+      ? `<option value="${esc(state.liveRunId)}">${esc(state.liveRunId)}（运行中）</option>` : "";
+    sel.innerHTML = `<option value="${MOCK_RUN_ID}">演示数据: skill-vs-workflow (Mock 6题)</option>` + liveOption + realOpts;
     if (state.selectedRunId) sel.value = state.selectedRunId;
   }
 
   async function loadProfiles() {
-    const data = await api("/api/profiles");
+    renderProfiles(await api("/api/profiles"));
+  }
+
+  function profileOptions(profiles) {
+    return Object.keys(profiles).map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join("");
+  }
+
+  function renderProfiles(data) {
+    state.profileCatalog = data;
     const sel = $("#profile-selector");
-    const names = Object.keys(data.profiles || {});
-    sel.innerHTML = names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+    sel.innerHTML = profileOptions(data.profiles);
     sel.value = data.default_profile || "local-auto";
     sel.dataset.saved = sel.value;
 
     $("#env-keys-strip").innerHTML = Object.entries(data.env_keys || {})
       .map(([k, ok]) => `<span class="env-pill ${ok ? "ready" : ""}">${esc(k)}: ${ok ? "已就绪" : "未设置"}</span>`)
       .join("");
+  }
+
+  const profileBudgetControls = {
+    timeout_seconds: "#profile-timeout",
+    verifier_timeout_seconds: "#profile-verifier-timeout",
+    cards: "#profile-cards",
+  };
+  const profileCommonKeys = [
+    "runtime", "credential_mode", "trusted_local_subscription", "harness", "model", "image", "machines", "defaults", "report_agent",
+  ];
+  const reportProviders = {
+    codex: [
+      ["openai", "OpenAI", "https://api.openai.com/v1"],
+    ],
+    "claude-code": [
+      ["anthropic", "Anthropic", "https://api.anthropic.com"],
+      ["glm", "GLM · 智谱开放平台", "https://open.bigmodel.cn/api/anthropic"],
+      ["zai", "GLM · Z.AI", "https://api.z.ai/api/anthropic"],
+      ["deepseek", "DeepSeek", "https://api.deepseek.com/anthropic"],
+      ["minimax-cn", "MiniMax · 国内", "https://api.minimax.cn/anthropic"],
+      ["minimax", "MiniMax · 国际", "https://api.minimax.io/anthropic"],
+    ],
+  };
+  let reportCredentialRef = "";
+  let originalProfileFields;
+  let profileModelCatalog;
+  let profileModelsLoading = false;
+
+  function renderProfileModelPicker() {
+    const visible = $("#profile-harness").value === "codex" && $("#profile-runtime").value === "local";
+    $("#profile-model-catalog").classList.toggle("hidden", !visible);
+    if (!visible) return;
+    const choice = $("#profile-model-choice");
+    const models = profileModelCatalog?.models || [];
+    const entered = $("#profile-model").value.trim() || "auto";
+    choice.innerHTML = '<option value="" disabled>使用手填模型</option><option value="auto">自动（Codex 默认）</option>'
+      + models.map(model => `<option value="${esc(model.id)}">${esc(
+        model.name && model.name !== model.id ? `${model.name} · ${model.id}` : model.id,
+      )}</option>`).join("");
+    choice.value = entered === "auto" || models.some(model => model.id === entered) ? entered : "";
+    $("#profile-model-catalog-status").textContent = profileModelsLoading ? "正在读取本机 Codex 模型列表…"
+      : profileModelCatalog?.error || (models.length ? "来自本机 Codex，可直接选择或在下方手填。"
+        : "本机 Codex 未列出模型，可以手动填写。");
+    const reload = $("#btn-reload-profile-models");
+    reload.classList.toggle("hidden", profileModelsLoading || models.length > 0);
+  }
+
+  async function loadProfileModels() {
+    if (profileModelsLoading) return;
+    profileModelsLoading = true;
+    renderProfileModelPicker();
+    try {
+      profileModelCatalog = await api("/api/model-catalog/codex");
+    } catch (error) {
+      profileModelCatalog = { error: error.message };
+    } finally {
+      profileModelsLoading = false;
+      renderProfileModelPicker();
+    }
+  }
+
+  function syncProfileModelPicker() {
+    renderProfileModelPicker();
+    if (!$("#profile-model-catalog").classList.contains("hidden") && !profileModelCatalog) {
+      loadProfileModels();
+    }
+  }
+
+  function showProfileMessage(message, error = false) {
+    const status = $("#profile-edit-status");
+    status.textContent = message;
+    status.dataset.error = String(error);
+  }
+
+  function syncProfileRuntime() {
+    const docker = $("#profile-runtime").value === "docker";
+    const credentials = $("#profile-credentials");
+    credentials.querySelector('option[value="subscription"]').disabled = docker;
+    if (docker && credentials.value === "subscription") credentials.value = "api";
+    $("#profile-docker-options").classList.toggle("hidden", !docker);
+    $("#profile-local-options").classList.toggle("hidden", docker || credentials.value !== "auto");
+    $("#profile-image").required = docker;
+  }
+
+  function syncReportEditor() {
+    const active = $("#profile-report-mode").value === "windows";
+    const auth = $("#profile-report-auth");
+    const codex = $("#profile-report-cli").value === "codex";
+    auth.querySelector('[value="subscription"]').disabled = !codex;
+    if (!codex) auth.value = "api";
+    $("#profile-report-options").classList.toggle("hidden", !active);
+    const apiMode = active && auth.value === "api";
+    $("#profile-report-provider-options").classList.toggle("hidden", !apiMode);
+    $("#profile-report-url").disabled = !apiMode;
+    $("#profile-report-key").disabled = !apiMode;
+    $("#profile-report-timeout").disabled = !active;
+    $("#profile-report-check-status").textContent = "";
+  }
+
+  function reportProviderOptions(provider) {
+    const select = $("#profile-report-provider");
+    const choices = [...reportProviders[$("#profile-report-cli").value], ["custom", "自定义服务", ""]];
+    if (provider && !choices.some(([id]) => id === provider.id)) choices.push([provider.id, provider.id, provider.base_url]);
+    select.replaceChildren(...choices.map(([id, label]) => new Option(label, id)));
+    select.value = provider?.id || choices[0][0];
+    $("#profile-report-url").value = provider?.base_url || choices[0][2];
+  }
+
+  function fillReportEditor(report) {
+    $("#profile-report-mode").value = report ? "windows" : "standard";
+    $("#profile-report-cli").value = report?.agent || "codex";
+    $("#profile-report-auth").value = report?.credential_mode || "subscription";
+    $("#profile-report-model").value = report?.model || "";
+    $("#profile-report-timeout").value = report?.timeout_seconds ?? "";
+    $("#profile-report-key").value = "";
+    reportCredentialRef = report?.provider?.credential_ref || "";
+    reportProviderOptions(report?.provider);
+    syncReportEditor();
+  }
+
+  function readReportFields() {
+    if ($("#profile-report-mode").value !== "windows") return undefined;
+    const agent = $("#profile-report-cli").value;
+    const mode = $("#profile-report-auth").value;
+    const model = $("#profile-report-model").value.trim();
+    const result = {
+      runtime: "windows", agent, credential_mode: mode,
+      model: model || (mode === "subscription" ? "auto" : ""),
+      timeout_seconds: Number($("#profile-report-timeout").value || 180),
+    };
+    if (mode === "api") {
+      result.provider = {
+        id: $("#profile-report-provider").value,
+        protocol: agent === "codex" ? "openai_responses" : "anthropic_messages",
+        base_url: $("#profile-report-url").value.trim(),
+        credential_ref: reportCredentialRef || $("#profile-name").value.trim(),
+      };
+    }
+    return result;
+  }
+
+  async function checkReportEditor() {
+    const button = $("#btn-check-report-agent");
+    const status = $("#profile-report-check-status");
+    if ($("#profile-report-key").value) {
+      status.textContent = "请先保存 Profile，再检查已保存的报告密钥。";
+      return;
+    }
+    const profile = readReportFields();
+    if (!profile) return;
+    const section = $("#profile-report-editor");
+    section.inert = true;
+    button.disabled = true;
+    status.textContent = "正在检查 Windows CLI 和报告凭证…";
+    try {
+      const result = await api("/api/report-agent/check", { method: "POST", body: JSON.stringify({ profile }) });
+      status.textContent = result.credential_mode === "subscription"
+        ? "Windows Codex 的 ChatGPT 已登录。" : "已找到 Windows CLI 和这项服务的报告密钥。";
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+      section.inert = false;
+    }
+  }
+
+  function fillProfileEditor(name) {
+    const data = state.profileCatalog;
+    const profile = name ? data.profiles[name] : {};
+    $("#profile-name").value = name;
+    $("#profile-name").readOnly = Boolean(name);
+    $("#profile-runtime").value = profile.runtime || (profile.image ? "docker" : "local");
+    $("#profile-credentials").value = profile.credential_mode || "auto";
+    $("#profile-trust-subscription").checked = profile.trusted_local_subscription === true;
+    $("#profile-image").value = profile.image || "";
+    $("#profile-machines").value = (Array.isArray(profile.machines) ? profile.machines : []).join("\n");
+    $("#profile-harness").value = profile.harness || "auto";
+    $("#profile-model").value = profile.model || "";
+    for (const [key, selector] of Object.entries(profileBudgetControls)) {
+      $(selector).value = profile.defaults?.[key] ?? "";
+    }
+    $("#profile-extras").value = name ? data.profile_extras[name] : "";
+    $("#profile-advanced").open = false;
+    syncProfileRuntime();
+    syncProfileModelPicker();
+    fillReportEditor(profile.report_agent);
+    originalProfileFields = readProfileFields();
+    showProfileMessage("");
+  }
+
+  function selectProfileForEditing(name) {
+    const target = $("#profile-edit-target");
+    target.innerHTML = profileOptions(state.profileCatalog.profiles) + '<option value="">新建 Profile</option>';
+    target.value = name;
+    fillProfileEditor(name);
+  }
+
+  function readProfileFields() {
+    const model = $("#profile-model").value.trim();
+    const fields = {
+      runtime: $("#profile-runtime").value,
+      credential_mode: $("#profile-credentials").value,
+      harness: $("#profile-harness").value,
+      ...(model ? { model } : {}),
+    };
+    if (fields.runtime === "docker") {
+      fields.image = $("#profile-image").value.trim();
+      const machines = $("#profile-machines").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      if (machines.length) fields.machines = machines;
+    } else if (fields.credential_mode === "auto") {
+      fields.trusted_local_subscription = $("#profile-trust-subscription").checked;
+    }
+    const defaults = {};
+    for (const [key, selector] of Object.entries(profileBudgetControls)) {
+      const value = $(selector).value;
+      if (value !== "") defaults[key] = Number(value);
+    }
+    if (Object.keys(defaults).length) fields.defaults = defaults;
+    const report = readReportFields();
+    if (report) fields.report_agent = report;
+    return fields;
+  }
+
+  function editedProfileFields(name) {
+    const current = readProfileFields();
+    if (!name) return current;
+    const original = state.profileCatalog.profiles[name];
+    const fields = {};
+    for (const key of profileCommonKeys) {
+      const unchanged = JSON.stringify(current[key]) === JSON.stringify(originalProfileFields[key]);
+      if (unchanged && Object.hasOwn(original, key)) fields[key] = original[key];
+      else if (!unchanged && Object.hasOwn(current, key)) fields[key] = current[key];
+    }
+    if (current.runtime !== originalProfileFields.runtime && current.runtime === "local") {
+      delete fields.image;
+      delete fields.machines;
+    }
+    const switchedToDocker = current.runtime === "docker" && originalProfileFields.runtime !== "docker";
+    const switchedCredentials = current.credential_mode !== originalProfileFields.credential_mode;
+    if (switchedToDocker || (switchedCredentials && current.credential_mode !== "auto")) {
+      delete fields.trusted_local_subscription;
+    }
+    return fields;
+  }
+
+  async function openProfileEditor() {
+    const opener = $("#btn-manage-profiles");
+    opener.disabled = true;
+    try {
+      await loadProfiles();
+      if (!state.profileCatalog.profile_extras) throw new Error("请重启 CapEval Web 服务后再编辑 Profile。");
+      profileModelCatalog = undefined;
+      const projectProfile = state.configData?.config?.profile;
+      selectProfileForEditing(typeof projectProfile === "string" && Object.hasOwn(state.profileCatalog.profiles, projectProfile)
+        ? projectProfile : state.profileCatalog.default_profile);
+      showProfileKeyStatus(state.profileCatalog.env_keys?.OPENAI_API_KEY ? "已配置。填写新密钥可替换。" : "未配置");
+      opener.disabled = false;
+      $("#profile-dialog").showModal();
+    } catch (error) {
+      toast(error.message, "err");
+    } finally {
+      opener.disabled = false;
+    }
+  }
+
+  async function saveProfileEditor(event) {
+    event.preventDefault();
+    const button = $("#btn-save-profile");
+    if (button.disabled) return;
+    const name = $("#profile-name").value.trim();
+    const target = $("#profile-edit-target").value;
+    const fields = editedProfileFields(target);
+    const editors = [$("#profile-form > .profile-fields"), $("#profile-advanced"), $("#profile-report-editor")];
+    button.disabled = $("#btn-close-profiles").disabled = true;
+    editors.forEach(editor => { editor.inert = true; });
+    showProfileMessage("正在保存…");
+    try {
+      const data = await api(`/api/profiles/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify({
+        create: !target,
+        revision: state.profileCatalog.revision,
+        fields,
+        extras_yaml: $("#profile-extras").value,
+        ...(fields.report_agent?.credential_mode === "api" && $("#profile-report-key").value
+          ? { report_key: $("#profile-report-key").value } : {}),
+      }) });
+      renderProfiles(data);
+      selectProfileForEditing(name);
+      showProfileMessage(`已保存 ${name}。使用该 Profile 的项目将在下次预检或运行时读取新配置。`);
+    } catch (error) {
+      showProfileMessage(error.message, true);
+    } finally {
+      editors.forEach(editor => { editor.inert = false; });
+      button.disabled = $("#btn-close-profiles").disabled = false;
+    }
+  }
+
+  function showProfileKeyStatus(message, error = false) {
+    const status = $("#profile-api-key-status");
+    status.textContent = message;
+    status.dataset.error = String(error);
+  }
+
+  async function saveProfileKey(event) {
+    event.preventDefault();
+    const input = $("#profile-openai-key");
+    const button = $("#btn-save-profile-api-key");
+    const saveProfile = $("#btn-save-profile");
+    const close = $("#btn-close-profiles");
+    if (button.disabled || saveProfile.disabled) return;
+    input.readOnly = button.disabled = saveProfile.disabled = close.disabled = true;
+    showProfileKeyStatus("正在保存密钥…");
+    let saved = false;
+    try {
+      await api("/api/credentials/openai", { method: "POST", body: JSON.stringify({ key: input.value }) });
+      saved = true;
+      input.value = "";
+      const data = state.profileCatalog;
+      renderProfiles({ ...data, env_keys: { ...data.env_keys, OPENAI_API_KEY: true } });
+      showProfileKeyStatus("密钥已保存，正在重新预检…");
+      const check = await runPreflight();
+      showProfileKeyStatus(check.ok ? "密钥已保存，预检通过。" : "密钥已保存。请查看预检结果。");
+    } catch (error) {
+      showProfileKeyStatus(saved ? `密钥已保存，重新预检失败：${error.message}` : error.message, true);
+    } finally {
+      input.readOnly = button.disabled = saveProfile.disabled = close.disabled = false;
+    }
   }
 
   // ---------- Config Editor ----------
@@ -296,7 +643,7 @@
   }
 
   function candidateValues(row) {
-    return Object.fromEntries(["id", "kind", "target", "model"].map(key => [key, row.querySelector(".cand-" + key).value]));
+    return Object.fromEntries(["id", "kind", "target"].map(key => [key, row.querySelector(".cand-" + key).value]));
   }
 
   function renderCandidates(cands) {
@@ -331,10 +678,6 @@
               <label>${kind === "workflow" ? "路径或启动命令" : "Skill 路径 (agent 可留空)"}</label>
               <input type="text" class="text-input mono cand-target" value="${esc(target)}" placeholder="${kind === "agent" ? "(裸 Agent 无需路径)" : "../path/to/skill_or_script"}" title="复杂启动命令可输入 JSON 字符串数组" />
             </div>
-            <div class="field">
-              <label>模型 (可选)</label>
-              <input type="text" class="text-input mono cand-model" value="${esc(c.model || "")}" placeholder="auto" />
-            </div>
             <button type="button" class="btn btn-sm btn-danger cand-del" title="删除此候选">删除</button>
           </div>
         </div>`;
@@ -357,7 +700,7 @@
       const { original, values } = candidateSources.get(row);
       const current = candidateValues(row);
       const updated = copyConfig(original);
-      for (const key of ["id", "kind", "model"]) {
+      for (const key of ["id", "kind"]) {
         if (current[key] !== values[key]) patchValue(updated, key, current[key].trim());
       }
       if (current.target !== values.target) {
@@ -467,8 +810,7 @@
     return res;
   }
 
-  function renderPreflight(res) {
-    const pill = $("#preflight-status-pill");
+  function renderPreflight(res, pill = $("#preflight-status-pill"), body = $("#preflight-body")) {
     pill.className = `status-pill ${res.ok ? "pass" : "fail"}`;
     pill.textContent = res.ok ? "预检通过" : "存在问题";
 
@@ -486,7 +828,7 @@
         <span class="muted-text mono">${esc(c.kind || "command")} · ${esc(c.model || res.requested_model || "-")}</span>
       </div>`).join("");
 
-    $("#preflight-body").innerHTML = `
+    body.innerHTML = `
       ${issuesHtml}
       <div class="field"><label>Profile</label><div class="mono">${esc(res.profile ?? (res.ok ? "none" : "—"))}</div></div>
       <div class="field"><label>候选 (${cands.length})</label><div>${candsHtml || '<span class="muted-text">无</span>'}</div></div>
@@ -494,23 +836,134 @@
     `;
   }
 
+  function openConfigAssistant() {
+    if (!state.configData || state.configBusy) return;
+    const dialog = $("#config-assistant-dialog");
+    if (!state.configAssistantBusy) {
+      state.configAssistantDraft = null;
+      $("#config-assistant-status").textContent = "";
+      $("#config-assistant-status").removeAttribute("data-error");
+      $("#config-assistant-preview").classList.add("hidden");
+      $("#btn-apply-config-draft").disabled = true;
+    }
+    dialog.showModal();
+  }
+
+  async function generateConfigDraft(event) {
+    event.preventDefault();
+    if (state.configAssistantBusy || !state.configData) return;
+    const status = $("#config-assistant-status");
+    const request = $("#config-assistant-request");
+    const preview = $("#config-assistant-preview");
+    const generate = $("#btn-generate-config-draft");
+    const apply = $("#btn-apply-config-draft");
+    state.configAssistantBusy = true;
+    state.configAssistantDraft = null;
+    generate.disabled = apply.disabled = request.readOnly = true;
+    preview.classList.add("hidden");
+    status.removeAttribute("data-error");
+    status.textContent = "正在调用 Codex 并预检草稿…";
+    try {
+      const base = draftPayload();
+      const original = JSON.stringify(base);
+      const draft = await api("/api/project-config/assist", {
+        method: "POST",
+        body: JSON.stringify({ ...base, request: request.value }),
+      });
+      const questions = draft.questions.length ? `
+        <section class="stack-xs">
+          <h3>需要补充的信息</h3>
+          <ul>${draft.questions.map(question => `<li>${esc(question)}</li>`).join("")}</ul>
+        </section>` : "";
+      const changes = draft.changes.length ? `
+        <div class="table-wrap config-assistant-diff">
+          <table class="matrix-table">
+            <thead><tr><th>字段</th><th>修改前</th><th>修改后</th></tr></thead>
+            <tbody>${draft.changes.map(change => `<tr>
+              <td><code>${esc(change.field)}</code></td>
+              <td><pre class="code-block">${esc(change.before ?? "—")}</pre></td>
+              <td><pre class="code-block">${esc(change.after ?? "—")}</pre></td>
+            </tr>`).join("")}</tbody>
+          </table>
+        </div>` : `<p class="muted-text">没有建议修改的字段。</p>`;
+      preview.innerHTML = `
+        <section class="stack-xs"><h3>字段变更</h3>${changes}</section>
+        ${questions}
+        <section class="stack-xs">
+          <div class="toolbar-actions"><h3>草稿预检</h3><span id="config-assistant-check-pill"></span></div>
+          <div id="config-assistant-check-body" class="stack-xs"></div>
+        </section>`;
+      renderPreflight(draft.check, $("#config-assistant-check-pill"), $("#config-assistant-check-body"));
+      state.configAssistantDraft = { ...draft, original };
+      preview.classList.remove("hidden");
+      apply.disabled = !draft.changes.length;
+      status.textContent = "";
+    } catch (error) {
+      status.dataset.error = "true";
+      status.textContent = error.message;
+    } finally {
+      state.configAssistantBusy = false;
+      generate.disabled = request.readOnly = false;
+    }
+  }
+
+  function applyConfigDraft() {
+    const draft = state.configAssistantDraft;
+    const status = $("#config-assistant-status");
+    if (!draft?.changes.length) return;
+    try {
+      if (draft.original !== JSON.stringify(draftPayload())) throw new Error("编辑器已变化，请重新生成草稿。");
+      $("#yaml-editor").value = draft.yaml;
+      populateFormFromConfig(draft.config);
+      showEditMode("form");
+      renderPreflight(draft.check);
+      $("#config-assistant-dialog").close();
+      toast("已填入表单，草稿尚未保存");
+    } catch (error) {
+      status.dataset.error = "true";
+      status.textContent = error.message;
+    }
+  }
+
   // ---------- Live Run & Polling ----------
+  function renderRunActions() {
+    const running = Boolean(state.activeJobId);
+    const live = $("#tab-live").classList.contains("active");
+    const button = $("#btn-global-run");
+    const text = state.startingJob ? "正在启动…" : running ? (live ? "评测运行中" : "查看运行进展") : "开始评测";
+    $("#global-run-label").textContent = text;
+    button.title = running || state.startingJob ? text : "使用当前配置启动一次新评测";
+    button.disabled = state.startingJob || (running && live);
+    const formButton = $("#btn-save-run");
+    formButton.textContent = state.startingJob ? "正在启动…" : running ? "查看运行进展" : "保存并开跑";
+    formButton.disabled = state.startingJob;
+  }
+
   async function startEvaluationRun() {
     if (state.activeJobId) {
       switchTab("live");
       return;
     }
-    const check = await saveConfig();
-    if (!check.ok) {
-      toast("预检未通过，请先修复右侧标红问题", "err");
-      return;
+    state.startingJob = true;
+    renderRunActions();
+    try {
+      const check = await saveConfig();
+      if (!check.ok) {
+        toast("预检未通过，请先修复右侧标红问题", "err");
+        return;
+      }
+      const started = await api("/api/run", { method: "POST", body: JSON.stringify({ revision: state.configData.revision }) });
+      followJob(started, true);
+    } finally {
+      state.startingJob = false;
+      renderRunActions();
     }
-    const started = await api("/api/run", { method: "POST", body: JSON.stringify({ revision: state.configData.revision }) });
-    followJob(started, true);
   }
 
   function followJob(job, showLive = false) {
     if (state.pollTimer) clearTimeout(state.pollTimer);
+    clearInterval(state.liveClock);
+    state.liveClock = null;
     const version = ++state.pollVersion;
     state.activeJobId = job.status === "running" ? job.job_id : null;
     state.liveRunId = job.run_id;
@@ -518,21 +971,43 @@
     $("#live-badge").classList.toggle("hidden", job.status !== "running");
     $("#btn-goto-results").classList.add("hidden");
     renderLiveJob(job);
+    if (state.activeJobId) {
+      state.liveClock = setInterval(renderLiveElapsed, 1000);
+      if (state.selectedRunId !== job.run_id) {
+        state.selectedRunId = job.run_id;
+        state.runDetailRequest++;
+        state.runDetail = null;
+        populateFilterOptions(null, false);
+        renderResults({ report: null });
+        renderRunSelector();
+      }
+    }
     if (showLive) switchTab("live");
+    else renderRunActions();
     let disconnected = false;
     const tick = async () => {
-      let delay = 1200;
+      let delay = 1500;
       try {
-        const updated = await api(`/api/run/${encodeURIComponent(job.job_id)}`);
+        const updated = await api(`/api/run/${encodeURIComponent(job.job_id)}`, { cache: "no-store" });
         if (version !== state.pollVersion) return;
         renderLiveJob(updated);
         disconnected = false;
+        if (state.selectedRunId === job.run_id && state.runDetail?.id === job.run_id && updated.progress?.report_agent) {
+          state.runDetail.progress = { ...state.runDetail.progress, report_agent: updated.progress.report_agent };
+          renderAiReport(job.run_id, state.runDetail.progress.report_agent);
+        }
         if (updated.status !== "running") {
           state.activeJobId = null;
           state.pollTimer = null;
+          clearInterval(state.liveClock);
+          state.liveClock = null;
           $("#live-badge").classList.add("hidden");
-          $("#btn-goto-results").classList.toggle("hidden", !updated.progress?.has_report);
-          loadWorkspace(true).catch(error => toast(error.message, "err"));
+          renderRunActions();
+          const hasReport = Boolean(updated.progress?.has_report);
+          $("#btn-goto-results").classList.toggle("hidden", !hasReport);
+          const autoOpen = job.status === "running" && hasReport && $("#tab-live").classList.contains("active");
+          const refresh = autoOpen ? openFinishedRun(updated.run_id) : loadWorkspace(true);
+          refresh.catch(error => toast(error.message, "err"));
           if (job.status === "running") {
             const message = updated.status === "done" ? "评测运行完成"
               : updated.exit_code === 2 ? "运行结束，未取得有效验收。请查看异常原因。" : "评测运行出错，请检查日志。";
@@ -552,7 +1027,30 @@
     tick();
   }
 
+  function elapsedLabel(milliseconds) {
+    const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+    const minutes = Math.floor(seconds / 60);
+    return `${minutes ? `${minutes} 分 ` : ""}${seconds % 60} 秒`;
+  }
+
+  function renderLiveElapsed() {
+    const job = state.liveJob;
+    const started = Date.parse(job?.started_at);
+    const ended = job?.finished_at ? Date.parse(job.finished_at) : Date.now();
+    if (!Number.isFinite(started) || !Number.isFinite(ended)) return;
+    const running = job.status === "running";
+    $("#live-elapsed").textContent = `${running ? "已运行" : "总耗时"} ${elapsedLabel(ended - started)}`;
+    const lastLogUpdate = Math.max(Date.parse(job.log_updated_at) || 0, Date.parse(job.progress?.trial_logs_updated_at) || 0);
+    const quiet = running && lastLogUpdate && ended - lastLogUpdate >= 15000;
+    $("#live-log-update").textContent = quiet
+      ? `${elapsedLabel(ended - lastLogUpdate)}前有新输出`
+      : lastLogUpdate ? `日志更新于 ${new Date(lastLogUpdate).toLocaleTimeString("zh-CN", { hour12: false })}`
+        : running ? "等待首条输出" : "";
+  }
+
   function renderLiveJob(job) {
+    state.liveJob = job;
+    renderLiveElapsed();
     const p = job.progress || {};
     const total = p.total || 0;
     const completed = p.completed || 0;
@@ -566,11 +1064,29 @@
     $("#live-kpi-other").textContent = (counts.pending ?? 0) + (counts.infra_error ?? 0) + (counts.verification_error ?? 0);
 
     const statusEl = $("#live-job-status");
-    statusEl.className = `status-pill ${job.status === "running" ? "info" : job.status === "done" ? "pass" : "fail"}`;
-    statusEl.textContent = job.exit_code === 2 ? "无有效验收" : job.status.toUpperCase();
-
+    const running = job.status === "running";
+    statusEl.className = `status-pill ${running ? "info live-activity" : job.status === "done" ? "pass" : "fail"}`;
+    statusEl.textContent = running ? (p.report_agent?.state === "running" ? "正在生成 AI 报告" : "运行中")
+      : job.status === "done" ? "已完成" : job.exit_code === 2 ? "无有效验收" : "运行出错";
+    if (p.has_report) $("#btn-goto-results").classList.remove("hidden");
     const con = $("#live-console");
-    const logs = job.logs?.length ? job.logs.join("\n") : "正在初始化运行环境...";
+    const checks = (p.trials || []).flatMap(trial => {
+      const outcome = trial.verdict ? {
+        pass: "独立验收通过", fail: "独立验收未通过", infra_error: "评测环境故障",
+        verification_error: "验收出错", pending: "待判定",
+      }[trial.verdict] : (trial.status === "verifying" ? "正在独立验收" : "");
+      if (!outcome) return [];
+      const reason = trial.reason?.split(/\r?\n/, 1)[0]?.slice(0, 260);
+      return [`[${trial.task_id} / ${trial.candidate_id} / #${trial.repeat}] ${outcome}${reason ? ` · ${reason}` : ""}`];
+    });
+    const logs = [
+      ...(job.logs || []),
+      ...(p.trial_logs || []).flatMap(({ label, lines }) => {
+        const visible = lines.filter(line => line.trim() !== "Authorized users only. All activities may be monitored and reported.");
+        return visible.length ? [`\n[${label}]\n${visible.join("\n")}`] : [];
+      }),
+      ...(checks.length ? [`\n${checks.slice(-10).join("\n")}`] : []),
+    ].join("\n") || "正在初始化运行环境…";
     if (con.textContent !== logs) {
       const scrollTop = con.scrollTop;
       const following = con.scrollHeight - con.scrollTop - con.clientHeight < 12;
@@ -582,10 +1098,11 @@
     if (trials.length) {
       $("#live-trials-grid").innerHTML = trials
         .map((t) => `
-          <div class="trial-tile ${t.status === "running" ? "running" : ""}">
+          <div class="trial-tile ${["running", "verifying"].includes(t.status) ? "running" : ""}">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <span class="mono" style="font-size:12px;font-weight:600;">${esc(t.task_id)}</span>
-              ${verdictPill(t.status)}
+              ${t.status === "running" ? '<span class="status-pill info live-activity">执行中</span>'
+                : t.status === "verifying" ? '<span class="status-pill info live-activity">验收中</span>' : verdictPill(t.status)}
             </div>
             <div class="muted-text mono" style="font-size:11px;">${esc(t.candidate_id)} · round ${t.repeat}</div>
           </div>`)
@@ -596,8 +1113,19 @@
   }
 
   // ---------- Results Dashboard ----------
+  async function openFinishedRun(runId) {
+    if (!runId) return;
+    state.selectedRunId = runId;
+    await loadWorkspace(true);
+    if (state.liveRunId === runId && state.runDetail?.id === runId && state.runDetail.report
+        && $("#tab-live").classList.contains("active")) {
+      switchTab("results");
+    }
+  }
+
   async function loadRunDetail(runId, keepFilters = false) {
     if (!runId) return;
+    if (state.aiReportRequest?.runId !== runId) renderAiReport(null, null);
     const request = ++state.runDetailRequest;
     const detail = runId === MOCK_RUN_ID ? MOCK_DETAIL : await api(`/api/runs/${encodeURIComponent(runId)}`);
     if (request !== state.runDetailRequest) return;
@@ -633,6 +1161,7 @@
 
   function renderResults(detail) {
     const report = detail.report;
+    renderAiReport(report ? detail.id : null, detail.progress?.report_agent);
     if (!report) {
       $("#results-kpi").innerHTML = "";
       $("#results-matrix-wrap").innerHTML = `<p class="muted-text">该运行尚未生成 report.json。</p>`;
@@ -724,6 +1253,82 @@
     renderDetailTable(detail.id, matrix, candIds, fVerdict);
   }
 
+  async function renderAiReport(runId, reportAgent) {
+    const panel = $("#results-report");
+    const actions = $("#results-report-actions");
+    const status = $("#results-report-status");
+    const original = $("#result-markdown");
+    const article = $("#results-ai-report");
+    const hasReport = runId && runId !== MOCK_RUN_ID && runId === state.selectedRunId;
+    const reportState = hasReport ? reportAgent?.state : null;
+    const markdown = reportState === "done" ? reportAgent.markdown : null;
+    if (markdown && state.aiReportRequest?.runId === runId && state.aiReportRequest.markdown === markdown) return;
+
+    const request = markdown ? { runId, markdown } : null;
+    state.aiReportRequest = request;
+    article.replaceChildren();
+    article.hidden = true;
+    panel.hidden = !hasReport || Boolean(request);
+    actions.classList.toggle("hidden", !hasReport || Boolean(request));
+    const message = reportState === "fallback" ? reportAgent.reason || "AI 报告生成失败。"
+      : reportState === "running" ? "正在生成 AI 报告" : "";
+    if (status.textContent !== message) status.textContent = message;
+    original.classList.toggle("hidden", reportState === "running");
+    original.textContent = reportState === "done" ? "查看 Markdown 原文" : "查看标准报告";
+    if (hasReport) original.href = `/api/runs/${encodeURIComponent(runId)}/markdown`;
+    else original.removeAttribute("href");
+    $("#btn-retry-report").classList.toggle("hidden", reportState !== "fallback");
+    if (!request) return;
+
+    try {
+      const { html } = await api(`/api/runs/${encodeURIComponent(runId)}/ai-report`, { cache: "no-store" });
+      if (state.aiReportRequest !== request || state.selectedRunId !== runId) return;
+      article.innerHTML = html;
+      for (const table of article.querySelectorAll("table")) {
+        const wrapper = document.createElement("div");
+        wrapper.className = "table-wrap";
+        table.replaceWith(wrapper);
+        wrapper.append(table);
+      }
+      for (const link of article.querySelectorAll('a[href^="trials/"]')) {
+        const parts = link.getAttribute("href").match(/^trials\/([\w.-]+)\/([\w.-]+)\/(\d+)\/(attempt-\d{4,})\//);
+        if (!parts) continue;
+        const [, task, candidate, repeat, attempt] = parts;
+        link.href = `/api/runs/${encodeURIComponent(runId)}/trial?${new URLSearchParams({ task, candidate, repeat, attempt })}`;
+        link.addEventListener("click", (event) => {
+          if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          openTrialDrawer(runId, task, candidate, repeat, link, attempt);
+        });
+      }
+      article.hidden = false;
+    } catch {
+      if (state.aiReportRequest !== request || state.selectedRunId !== runId) return;
+      status.textContent = "AI 报告加载失败。";
+      actions.classList.remove("hidden");
+      state.aiReportRequest = null;
+    }
+    panel.hidden = false;
+  }
+
+  async function retryReport() {
+    const runId = state.runDetail?.id;
+    const button = $("#btn-retry-report");
+    if (!runId || button.disabled) return;
+    button.disabled = true;
+    const reportAgent = { state: "running" };
+    state.runDetail.progress = { ...state.runDetail.progress, report_agent: reportAgent };
+    renderAiReport(runId, reportAgent);
+    try {
+      await api(`/api/runs/${encodeURIComponent(runId)}/retry-report`, { method: "POST" });
+    } catch (error) {
+      toast(error.message, "err");
+    } finally {
+      button.disabled = false;
+      if (state.selectedRunId === runId) await loadRunDetail(runId, true);
+    }
+  }
+
   function candidateTokens(candidate) {
     const usage = candidate.all_attempts?.usage || candidate.usage;
     if (!usage || usage.observed_total_tokens == null) return null;
@@ -743,36 +1348,36 @@
 
   function extractTokens(usage) {
     if (!usage) return { input: null, output: null };
-    if (usage.input_tokens != null || usage.output_tokens != null) {
-      return { input: usage.input_tokens ?? null, output: usage.output_tokens ?? null };
-    }
-    const byModel = usage.by_model;
-    if (!byModel || typeof byModel !== "object" || !Object.keys(byModel).length) {
-      return { input: null, output: null };
-    }
-    let inp = 0;
-    let out = 0;
-    let hasIn = false;
-    let hasOut = false;
-    Object.values(byModel).forEach((m) => {
-      if (!m || typeof m !== "object") return;
-      const iVal = (m.uncached_input_tokens ?? 0) + (m.cache_read_input_tokens ?? 0) + (m.cache_write_input_tokens ?? 0);
-      if (m.uncached_input_tokens != null || m.cache_read_input_tokens != null || m.cache_write_input_tokens != null) {
-        inp += iVal;
-        hasIn = true;
-      }
-      if (m.output_tokens != null) {
-        out += m.output_tokens;
-        hasOut = true;
-      }
+    const models = Object.values(usage.by_model || {}).filter(Boolean);
+    const inputs = models.map(model => {
+      // The reported input total already includes cached tokens.
+      if (model.input_tokens != null) return model.input_tokens;
+      const parts = [model.uncached_input_tokens, model.cache_read_input_tokens, model.cache_write_input_tokens]
+        .filter(Number.isFinite);
+      return parts.length ? parts.reduce((sum, value) => sum + value, 0) : null;
     });
-    return { input: hasIn ? inp : null, output: hasOut ? out : null };
+    const sumObserved = values => {
+      const observed = values.filter(Number.isFinite);
+      return observed.length ? observed.reduce((sum, value) => sum + value, 0) : null;
+    };
+    return {
+      input: usage.input_tokens ?? sumObserved(inputs),
+      output: usage.output_tokens ?? sumObserved(models.map(model => model.output_tokens)),
+    };
   }
 
   function extractCost(trial) {
     const pricing = trial.pricing?.estimated;
     if (pricing?.total) return { amounts: pricing.total, partial: false };
     if (pricing?.observed && Object.keys(pricing.observed).length) return { amounts: pricing.observed, partial: true };
+    const reference = trial.reference_pricing;
+    if (reference) return {
+      amounts: reference.total || reference.observed,
+      partial: !reference.total,
+      model: reference.model,
+      basis: reference.basis,
+      priceDate: reference.price_as_of,
+    };
     const usage = trial.usage;
     const usd = usage?.cost_usd ?? usage?.total_cost;
     return { amounts: usd != null ? { USD: usd } : usage?.by_currency || {}, partial: false };
@@ -792,7 +1397,7 @@
     let inTokSum = 0, inTokCnt = 0;
     let outTokSum = 0, outTokCnt = 0;
     const costs = Object.create(null);
-    let costCount = 0, partialCosts = false;
+    let costCount = 0, partialCosts = false, referenceCosts = false;
 
     matrix.forEach((item) => {
       candIds.forEach((cid) => {
@@ -812,6 +1417,13 @@
           verSecCnt += 1;
         }
         const tok = extractTokens(r.usage);
+        const cache = Object.values(r.usage?.by_model || {}).map(model => model.cache).filter(Boolean);
+        const cacheInputs = cache.reduce((sum, model) => sum + (model.measured_input_tokens ?? 0), 0);
+        const cacheHits = cache.reduce((sum, model) => sum + (model.read_input_tokens ?? 0), 0);
+        const cachePartial = cacheInputs < (tok.input ?? cacheInputs) || r.usage?.coverage === "partial";
+        const cacheRate = cacheInputs > 0 ? 100 * cacheHits / cacheInputs : null;
+        const cacheLabel = cacheRate == null ? "—" : `${cacheRate.toFixed(2)}%${cachePartial ? "（部分）" : ""}`;
+        const cacheHint = cacheInputs > 0 ? `${cacheHits.toLocaleString()} / ${cacheInputs.toLocaleString()} 个有缓存记录的输入 Token` : "归档中没有可用的缓存读入记录";
         if (tok.input != null) {
           inTokSum += tok.input;
           inTokCnt += 1;
@@ -820,20 +1432,41 @@
           outTokSum += tok.output;
           outTokCnt += 1;
         }
-        const { amounts, partial } = extractCost(r);
+        const { amounts, partial, model, basis, priceDate } = extractCost(r);
         const entries = Object.entries(amounts).filter(([, value]) => value != null && Number.isFinite(Number(value)));
         if (entries.length) costCount += 1;
         partialCosts ||= partial;
+        referenceCosts ||= Boolean(model) && entries.length > 0;
         for (const [currency, amount] of entries) costs[currency] = (costs[currency] || 0) + Number(amount);
 
         const candSec = r.timing?.candidate_seconds != null ? `${Number(r.timing.candidate_seconds).toFixed(2)}s` : "—";
         const verSec = r.timing?.verifier_seconds != null ? `${Number(r.timing.verifier_seconds).toFixed(2)}s` : "—";
         const inStr = tok.input != null ? tok.input.toLocaleString() : "—";
         const outStr = tok.output != null ? tok.output.toLocaleString() : "—";
-        const costStr = formatCosts(amounts) + (partial ? "（部分）" : "");
+        const gaps = r.pricing?.estimated?.gaps;
+        const subscription = r.pricing?.billing_modes?.includes("subscription");
+        const referenceLabel = basis === "current_profile" ? "按当前 Profile 试算" : "按配置模型估算";
+        const costStr = entries.length ? formatCosts(amounts) + (model ? (partial ? "（部分估算）" : `（${referenceLabel}）`) : partial ? "（部分）" : "")
+          : gaps?.unconfirmed_model ? "模型未确认"
+          : gaps?.missing_breakdown ? "缺用量明细" : "—";
+        const costHint = model ? `${referenceLabel}。${model} 的 API 价目表${priceDate ? `（${priceDate}）` : ""}。实际模型未经确认。`
+          + (partial ? "部分用量缺少计价所需的明细。" : "") : subscription
+          ? "订阅运行。此列按已确认的模型及其 API 单价估算，实际订阅费用不按试次分摊。"
+          : entries.length ? "基于归档用量和价格快照的估算" : "归档中没有可显示的费用估算";
         const retries = Math.max((r.attempts || 1) - 1, 0);
         const reason = r.verdict === "pass" ? "—" : (r.reason || "—");
-        rows.push(`
+        rows.push({
+          values: {
+            verdict: VERDICT_ORDER.get(r.verdict),
+            candidateSeconds: r.timing?.candidate_seconds,
+            verifierSeconds: r.timing?.verifier_seconds,
+            inputTokens: tok.input,
+            outputTokens: tok.output,
+            cacheRate,
+            cost: entries.length === 1 ? entries[0][1] : null,
+          },
+          currency: entries.length === 1 ? entries[0][0] : null,
+          html: `
           <tr class="detail-row" data-task="${esc(item.task_id)}" data-cand="${esc(cid)}" data-rep="${esc(item.repeat)}" tabindex="0" style="cursor:pointer;">
             <td class="mono" style="font-weight:600;">${esc(item.task_id)}</td>
             <td class="mono">${esc(item.repeat)}</td>
@@ -841,23 +1474,50 @@
             <td>${verdictPill(r.verdict)}</td>
             <td class="mono">${candSec}</td>
             <td class="mono">${verSec}</td>
-            <td class="mono">${inStr}</td>
-            <td class="mono">${outStr}</td>
-            <td class="mono">${esc(costStr)}</td>
+            <td class="mono"${tok.input == null ? ' title="归档中没有输入 Token 记录"' : ""}>${inStr}</td>
+            <td class="mono"${tok.output == null ? ' title="归档中没有输出 Token 记录"' : ""}>${outStr}</td>
+            <td class="mono" title="${esc(cacheHint)}">${cacheLabel}</td>
+            <td class="mono" title="${esc(costHint)}">${esc(costStr)}</td>
             <td class="mono">${retries}</td>
             <td class="muted-text" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(r.reason || "")}">${esc(reason)}</td>
-          </tr>`);
+          </tr>`,
+        });
       });
     });
+
+    const { key, direction } = state.detailSort;
+    if (key) {
+      rows.sort((left, right) => {
+        const a = left.values[key];
+        const b = right.values[key];
+        const aKnown = a != null && Number.isFinite(Number(a));
+        const bKnown = b != null && Number.isFinite(Number(b));
+        if (!aKnown || !bKnown) return Number(bKnown) - Number(aKnown);
+        if (key === "cost" && left.currency !== right.currency) return left.currency.localeCompare(right.currency);
+        return direction === "ascending" ? Number(a) - Number(b) : Number(b) - Number(a);
+      });
+    }
+
+    const sortHeading = (column, label) => {
+      const active = key === column;
+      const indicator = !active ? "↕" : direction === "ascending" ? "↑" : "↓";
+      return `<th scope="col"${active ? ` aria-sort="${direction}"` : ""}>
+        <button type="button" class="detail-sort" data-sort="${column}">
+          ${label} <span aria-hidden="true">${indicator}</span>
+        </button>
+      </th>`;
+    };
 
     const total = rows.length;
     const valid = passCnt + failCnt;
     const passRate = valid > 0 ? `${Math.round((passCnt / valid) * 100)}%` : "—";
     const avgCandSec = candSecCnt > 0 ? `${(candSecSum / candSecCnt).toFixed(2)}s` : "—";
     const avgVerSec = verSecCnt > 0 ? `${(verSecSum / verSecCnt).toFixed(2)}s` : "—";
-    const avgInTok = inTokCnt > 0 ? Math.round(inTokSum / inTokCnt).toLocaleString() : "—";
-    const avgOutTok = outTokCnt > 0 ? Math.round(outTokSum / outTokCnt).toLocaleString() : "—";
-    const totalCost = formatCosts(costs) + (costCount && (partialCosts || costCount < total) ? "（已记录）" : "");
+    const averageTokens = (sum, count) => count
+      ? Math.round(sum / count).toLocaleString() + (count < total ? `（${count}/${total} 条有记录）` : "")
+      : "—";
+    const totalCost = formatCosts(costs) + (costCount && (partialCosts || costCount < total) ? "（已记录）" : "")
+      + (referenceCosts ? "（含参考估算）" : "");
 
     $("#detail-table-summary").innerHTML = total ? `
       <span class="summary-chip">共 <strong>${total}</strong> 条</span>
@@ -866,8 +1526,8 @@
       ${otherCnt ? `<span class="summary-chip warn">其他/故障 <strong>${otherCnt}</strong></span>` : ""}
       <span class="summary-chip">平均候选耗时 <strong>${avgCandSec}</strong></span>
       <span class="summary-chip">平均验收耗时 <strong>${avgVerSec}</strong></span>
-      <span class="summary-chip">平均输入 Token <strong>${avgInTok}</strong></span>
-      <span class="summary-chip">平均输出 Token <strong>${avgOutTok}</strong></span>
+      <span class="summary-chip">平均输入 Token <strong>${averageTokens(inTokSum, inTokCnt)}</strong></span>
+      <span class="summary-chip">平均输出 Token <strong>${averageTokens(outTokSum, outTokCnt)}</strong></span>
       <span class="summary-chip">合计费用 <strong>${esc(totalCost)}</strong></span>
     ` : `<span class="muted-text">当前筛选条件下无记录</span>`;
 
@@ -878,18 +1538,28 @@
             <th>任务</th>
             <th>轮次</th>
             <th>候选</th>
-            <th>判定</th>
-            <th>候选耗时</th>
-            <th>验收耗时</th>
-            <th>输入 Token</th>
-            <th>输出 Token</th>
-            <th>费用</th>
+            ${sortHeading("verdict", "判定")}
+            ${sortHeading("candidateSeconds", "候选耗时")}
+            ${sortHeading("verifierSeconds", "验收耗时")}
+            ${sortHeading("inputTokens", "输入 Token")}
+            ${sortHeading("outputTokens", "输出 Token")}
+            ${sortHeading("cacheRate", "缓存命中率")}
+            ${sortHeading("cost", "费用")}
             <th>重试</th>
             <th>失败原因</th>
           </tr>
         </thead>
-        <tbody>${rows.join("")}</tbody>
+        <tbody>${rows.map(row => row.html).join("")}</tbody>
       </table>` : `<p class="muted-text">暂无明细记录。</p>`;
+
+    $$("#results-detail-table-wrap .detail-sort").forEach(button => {
+      button.addEventListener("click", () => {
+        const column = button.dataset.sort;
+        state.detailSort = { key: column, direction: key === column && direction === "ascending" ? "descending" : "ascending" };
+        renderDetailTable(runId, matrix, candIds, fVerdict);
+        $(`#results-detail-table-wrap [data-sort="${column}"]`).focus({ preventScroll: true });
+      });
+    });
 
     $$(".detail-row").forEach((tr) => {
       const open = () => openTrialDrawer(runId, tr.dataset.task, tr.dataset.cand, tr.dataset.rep, tr);
@@ -933,9 +1603,11 @@
   }
 
   // ---------- Trial Detail Drawer ----------
-  async function openTrialDrawer(runId, taskId, candId, repeat, trigger = document.activeElement) {
+  async function openTrialDrawer(runId, taskId, candId, repeat, trigger = document.activeElement, attempt = null) {
     const request = ++state.drawerRequest;
-    const trialUrl = `/api/runs/${encodeURIComponent(runId)}/trial?${new URLSearchParams({task: taskId, candidate: candId, repeat})}`;
+    const params = new URLSearchParams({ task: taskId, candidate: candId, repeat });
+    if (attempt) params.set("attempt", attempt);
+    const trialUrl = `/api/runs/${encodeURIComponent(runId)}/trial?${params}`;
     state.drawerTrigger = trigger;
     $("#drawer-title").textContent = `${taskId} / ${candId} (round ${repeat})`;
     $("#drawer-subtitle").textContent = "";
@@ -972,6 +1644,8 @@
       data.candidate_stdout ? `<div class="field"><label>候选 stdout</label><pre class="code-block">${esc(data.candidate_stdout)}</pre></div>` : "",
       data.candidate_stderr ? `<div class="field"><label>候选 stderr</label><pre class="code-block">${esc(data.candidate_stderr)}</pre></div>` : "",
       data.verifier_stderr ? `<div class="field"><label>验收 stderr</label><pre class="code-block">${esc(data.verifier_stderr)}</pre></div>` : "",
+      data.reviewer_stderr ? `<div class="field"><label>验收 Agent stderr</label><pre class="code-block">${esc(data.reviewer_stderr)}</pre></div>` : "",
+      data.runner_error ? `<div class="field"><label>运行错误日志</label><pre class="code-block">${esc(data.runner_error)}</pre></div>` : "",
       data.verdict ? `<div class="field"><label>${data.judgment ? "judgment.json" : "verdict.json"}</label><pre class="code-block">${esc(JSON.stringify(data.verdict, null, 2))}</pre></div>` : "",
       data.usage ? `<div class="field"><label>usage.json</label><pre class="code-block">${esc(JSON.stringify(data.usage, null, 2))}</pre></div>` : "",
     ].filter(Boolean).join("");
@@ -1048,19 +1722,13 @@
 
     $("#btn-save-check").addEventListener("click", () => configAction(saveConfig));
     $("#btn-save-run").addEventListener("click", () => configAction(startEvaluationRun));
+    $("#btn-config-assistant").addEventListener("click", openConfigAssistant);
+    $("#btn-close-config-assistant").addEventListener("click", () => $("#config-assistant-dialog").close());
+    $("#config-assistant-form").addEventListener("submit", generateConfigDraft);
+    $("#btn-apply-config-draft").addEventListener("click", applyConfigDraft);
     $("#btn-global-run").addEventListener("click", () => configAction(startEvaluationRun));
-    $("#btn-goto-results").addEventListener("click", async () => {
-      const runId = state.liveRunId;
-      if (!runId) return;
-      try {
-        await loadWorkspace();
-        state.selectedRunId = runId;
-        $("#run-selector").value = runId;
-        await loadRunDetail(runId);
-        switchTab("results");
-      } catch (error) {
-        toast(error.message, "err");
-      }
+    $("#btn-goto-results").addEventListener("click", () => {
+      openFinishedRun(state.liveRunId).catch(error => toast(error.message, "err"));
     });
 
     $("#run-selector").addEventListener("change", (e) => {
@@ -1110,6 +1778,49 @@
         selector.disabled = false;
       }
     });
+
+    $("#btn-manage-profiles").addEventListener("click", openProfileEditor);
+    $("#btn-close-profiles").addEventListener("click", () => $("#profile-dialog").close());
+    $("#profile-api-key-form").addEventListener("submit", saveProfileKey);
+    $("#profile-dialog").addEventListener("close", () => {
+      $("#profile-openai-key").value = "";
+      $("#profile-report-key").value = "";
+    });
+    $("#profile-dialog").addEventListener("cancel", event => {
+      if ($("#btn-save-profile").disabled) event.preventDefault();
+    });
+    $("#profile-edit-target").addEventListener("change", event => fillProfileEditor(event.target.value));
+    $("#profile-runtime").addEventListener("change", () => {
+      syncProfileRuntime();
+      syncProfileModelPicker();
+    });
+    $("#profile-credentials").addEventListener("change", syncProfileRuntime);
+    $("#profile-harness").addEventListener("change", syncProfileModelPicker);
+    $("#profile-model").addEventListener("input", renderProfileModelPicker);
+    $("#profile-model-choice").addEventListener("change", event => {
+      $("#profile-model").value = event.target.value;
+    });
+    $("#btn-reload-profile-models").addEventListener("click", loadProfileModels);
+    $("#profile-form").addEventListener("submit", saveProfileEditor);
+    $("#profile-report-mode").addEventListener("change", syncReportEditor);
+    $("#profile-report-auth").addEventListener("change", syncReportEditor);
+    $("#profile-report-cli").addEventListener("change", () => {
+      reportProviderOptions();
+      $("#profile-report-key").value = "";
+      syncReportEditor();
+    });
+    $("#profile-report-provider").addEventListener("change", event => {
+      const preset = reportProviders[$("#profile-report-cli").value].find(([id]) => id === event.target.value);
+      $("#profile-report-url").value = preset?.[2] || "";
+      $("#profile-report-key").value = "";
+      syncReportEditor();
+    });
+    $("#btn-check-report-agent").addEventListener("click", checkReportEditor);
+    $("#profile-report-url").addEventListener("input", () => {
+      $("#profile-report-key").value = "";
+      syncReportEditor();
+    });
+    $("#btn-retry-report").addEventListener("click", () => retryReport().catch(error => toast(error.message, "err")));
 
     $("#btn-close-drawer").addEventListener("click", closeDrawer);
     $("#drawer-backdrop").addEventListener("click", closeDrawer);

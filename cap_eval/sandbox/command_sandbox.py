@@ -180,7 +180,7 @@ def phase_env(context, phase, timeout, artifact):
 
 
 def network_args(mode, args, stack, context, meter, capture, inherited, *, cache_key=None,
-                 remote: RemoteHost | None = None, remote_dir: str | None = None):
+                 remote: RemoteHost | None = None, remote_dir: str | None = None, block_web_search=True):
     if mode == "none":
         if meter.get("metering"):
             raise EvalError("Model relay metering requires sandbox.network=relay")
@@ -193,7 +193,7 @@ def network_args(mode, args, stack, context, meter, capture, inherited, *, cache
             raise EvalError("Unsupported sandbox model relay")
         kwargs = {"protocol": protocol, "provider": meter.get("provider"),
                   "model_aliases": meter.get("model_aliases"), "capture": capture,
-                  "block_web_search": True, "cache_key": cache_key}
+                  "block_web_search": block_web_search, "cache_key": cache_key}
         upstream = {key: os.environ[key] for key in UPSTREAM_ENV[protocol] if key in os.environ}
         child = stack.enter_context(local_metering(upstream, context.attempt_dir,
                                                    context.attempt_dir / "usage.json", **kwargs))
@@ -364,6 +364,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
         if phase not in ("candidate", "verifier", "reviewer") or not isinstance(image, str) or not IMAGE.fullmatch(image):
             raise EvalError("Docker phases require a supported phase and an immutable sha256 image ID")
         model_phase = phase in ("candidate", "reviewer")
+        internet = phase == "candidate"
         mode = sandbox.get("network", "none") if model_phase else "none"
         host_spec = sandbox.get("host", "local")
         remote = sandbox.get("_host")
@@ -388,8 +389,8 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             entries = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="capeval-entry-")))
             files = phase_files(files, context.config_dir, entries)
             args = command_args(argv, context, phase, files, artifact)
-            if model_phase:
-                args, web_search = sandbox_network.fixed_cli_argv(args)
+            if phase == "reviewer":
+                args, _ = sandbox_network.fixed_cli_argv(args)
             outcome["argv"] = args
             env = {**phase_env(context, phase, timeout, artifact), **{
                 key: value for key, value in static_env.items() if key.upper() != "CAP_EVAL_DIAGNOSTICS_FILE"
@@ -401,7 +402,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                             for key, value in adaptation.get("env", {}).items()})
                 input_stdin = adaptation.get("stdin") == "prompt"
             else:
-                input_stdin = web_search != "unverified-custom-command" if model_phase else False
+                input_stdin = model_phase and sandbox_network.native_stdin_cli(args) is not None
             # Only explicit non-credential values reach the candidate. Relay keys are replaced below.
             reserved = {key.upper() for key in env}
             inherited = {key: os.environ[key] for key in pass_env if phase == "candidate" and key in os.environ
@@ -419,15 +420,15 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             device_gids = resolve_device_gids(devices, device_groups, remote)
             launch_args = apply_init_shell(args, init_shell)
             network_kwargs = {}
+            if internet and mode == "relay":
+                network_kwargs["block_web_search"] = False
             if cache_key is not None:
                 network_kwargs["cache_key"] = cache_key
             if remote is not None:
                 network_kwargs.update(remote=remote, remote_dir=remote_dir)
             mounts, launch_args = network_args(mode, launch_args, stack, context, settings, capture, inherited,
                                                **network_kwargs)
-            if phase == "candidate" and mode == "relay" and web_search == "unverified-custom-command":
-                web_search = "disabled-by-host-relay"
-            create = ["create", "--pull=never", "--name", name, "--network", "none", "--read-only",
+            create = ["create", "--pull=never", "--name", name, "--network", "bridge" if internet else "none", "--read-only",
                       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", f"{uid}:{gid}",
                       *container_limit_flags(sandbox),
                       "--tmpfs", f"{HOME}:rw,nosuid,nodev,mode=0700,uid={uid},gid={gid}",
@@ -566,7 +567,8 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             if host:
                 outcome["isolation"]["docker_host"] = host
             if phase == "candidate":
-                outcome["isolation"]["web_search"] = web_search
+                outcome["isolation"]["internet"] = "docker-bridge"
+                outcome["isolation"]["web_search"] = "allowed"
                 outcome["isolation"]["forwarded_env"] = forwarded
                 if install is not None:
                     outcome["skill_installation"] = {"harness": context.candidate["harness"], "name": install.name,

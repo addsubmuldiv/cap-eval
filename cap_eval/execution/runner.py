@@ -19,7 +19,7 @@ from ..planning.config import Plan, expand_root
 from ..native_harness import AUTH_FILES, skill_installation, subscription_file
 from .harness import skill_activation
 from ..accounting.metering import local_metering
-from ..accounting.native_usage import read_events
+from ..accounting.native_usage import codex_session_usage, read_events
 from ..metrics import checked_verdict_metrics
 from ..storage import EvalError, copy_pinned, file_digest, now, read_json, write_json, write_text
 from .trials import (
@@ -104,6 +104,7 @@ def child_env(
     *, candidate_only_env=(), candidate_home_defaults=None, host_system_env=None, home=None,
 ) -> dict:
     system = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE", "LANG", "LC_ALL",
+              "PYTHONUNBUFFERED", "PYTHONIOENCODING",
               "LD_LIBRARY_PATH", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
     allowed = {key.upper() for key in (*system, *pass_env)} - {"CAP_EVAL_DIAGNOSTICS_FILE"}
     inherited = {key: value for key, value in os.environ.items() if key.upper() in allowed}
@@ -253,6 +254,15 @@ def run_command(
                 stop_tree(process, job)
                 process.wait()
             outcome["returncode"] = process.returncode
+            if (phase == "candidate" and candidate.get("prompt_stdin") and candidate.get("harness") == "codex"
+                    and not protocol and outcome["status"] == "exited" and process.returncode == 0):
+                try:
+                    measured = codex_session_usage(Path(stdout.name), Path(env["CODEX_HOME"]), meter or {})
+                    if measured is not None:
+                        outcome["codex_session_usage"] = validate_usage(measured)
+                except (EvalError, OSError, ValueError, TypeError, RecursionError):
+                    # A missing or unusable session log leaves stdout as the source of usage.
+                    pass
     except (OSError, EvalError, subprocess.SubprocessError, ValueError) as exc:
         outcome.update(status="start_error", reason=str(exc))
     outcome["duration_seconds"] = round(time.monotonic() - started, 3)
@@ -317,6 +327,7 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
 
     execution = execute(candidate["entry"], candidate["entry_files"], "candidate",
                         task.get("timeout_seconds", manifest["timeout_seconds"]))
+    session_usage = execution.pop("codex_session_usage", None)
     from ..diagnostics import candidate_diagnostics
     candidate_diagnostics(context.attempt_dir / "candidate-diagnostics.json", execution)
     if task.get("adapter"):
@@ -335,6 +346,8 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         if partial:
             usage = incomplete_usage(usage)
         write_json(context.attempt_dir / "usage.json", usage)
+    elif session_usage is not None:
+        usage = session_usage
     else:
         usage = candidate_usage(context.attempt_dir, context.model, settings, partial=partial,
                                 trusted_file=bool(task.get("adapter")), docker=bool(sandbox))
@@ -380,7 +393,7 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     if sandbox and execution.get("isolation") and verifier_execution.get("isolation"):
         isolation = {"engine": "docker", "image": sandbox["image"], "network": execution["isolation"]["network"],
                      "verifier": "separate-container", "home": "per-phase"}
-        for key in ("web_search", "host_mode", "remote_host_sha256", "devices", "mounts", "init_shell"):
+        for key in ("internet", "web_search", "host_mode", "remote_host_sha256", "devices", "mounts", "init_shell"):
             if (value := execution["isolation"].get(key)) is not None:
                 isolation[key] = value
         isolation["forwarded_env"] = execution["isolation"].get("forwarded_env", [])

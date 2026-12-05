@@ -65,6 +65,14 @@ def test_bundled_luna_catalog_distinguishes_partial_billing_and_service_tier(tmp
     price = read_json(output)["pricing"]
     assert price["estimated"]["total"] is None
     assert price["estimated"]["gaps"] == {"unconfirmed_model": 1}
+    from cap_eval.accounting.pricing import configured_model_estimate, load_prices
+    snapshot = load_prices("litellm")
+    requested_usage = read_json(output)
+    quote = configured_model_estimate(requested_usage, snapshot, "gpt-6-luna")
+    assert quote["model"] == "gpt-6-luna" and quote["coverage"] == "partial"
+    assert quote["observed"]["USD"]
+    assert configured_model_estimate(requested_usage, snapshot, "auto") is None
+    assert requested_usage["observations"][0]["model_source"] == "request"
     assert read_json(output)["observations"][0]["model_source"] == "request"
     assert read_json(output)["observations"][0]["cache_write_input_tokens"] is None
     assert price["billing_modes"] == ["subscription"] and price["reported"] == []

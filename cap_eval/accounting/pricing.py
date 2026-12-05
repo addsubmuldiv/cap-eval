@@ -320,3 +320,20 @@ def summarize_pricing(usages: list[dict], book: dict | None, *, expected: int | 
             for (kind, unit, source), amount in sorted(totals.items())
         ],
     }
+
+
+def configured_model_estimate(usage: dict, book: dict | None, model: str | None) -> dict | None:
+    """Quote measured usage under a model assumption without changing attribution."""
+    if not book or model in (None, "", "auto", "unknown-model"):
+        return None
+    observations = usage.get("observations", [])
+    if not observations or any(
+        sample["model"] not in (model, "unknown-model") or sample.get("model_source") not in ("request", "unreported")
+        for sample in observations
+    ):
+        return None
+    quoted = [{**sample, "model": model, "model_source": "estimate_assumption"} for sample in observations]
+    reference = estimate(book, [{**usage, "observations": quoted}], 1)
+    if reference["observed"]:
+        return {**reference, "model": model, "price_as_of": book["as_of"]}
+    return None

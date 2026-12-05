@@ -65,7 +65,7 @@ def test_generic_third_party_adapter_plugs_in_without_core_changes(tmp_path):
     }
     plan = load_plan(write(suite / "eval.yaml", config))
     assert plan.manifest["tasks"][0]["adapter"] == "custom-domain"
-    unified = {"profile": "none", "adapter": "custom-domain", "model": "test-model",
+    unified = {"profile": "none", "adapter": "custom-domain",
                "defaults": {"timeout_seconds": 30}, "pass_env": config["pass_env"],
                "pinned_files": config["pinned_files"],
                "candidates": [{"id": "arm", "kind": "workflow", "command": ["{python}", "{root}/controller.py", "candidate"]}],
@@ -129,6 +129,8 @@ def test_public_workspace_cannot_include_grader_and_benchflow_uses_native_prompt
 def test_wheel_runs_repository_example_and_serves_ui_from_standalone_install(tmp_path):
     source = tmp_path / "source"
     shutil.copytree(ROOT / "cap_eval", source / "cap_eval", ignore=shutil.ignore_patterns("__pycache__"))
+    skill = Path("skills") / "cap-eval-config"
+    shutil.copytree(ROOT / skill, source / skill)
     shutil.copyfile(ROOT / "pyproject.toml", source / "pyproject.toml")
     wheels, installed = tmp_path / "wheels", tmp_path / "installed"
     pip = [sys.executable, "-m", "pip", "--disable-pip-version-check"]
@@ -138,8 +140,21 @@ def test_wheel_runs_repository_example_and_serves_ui_from_standalone_install(tmp
         assert built.returncode == 0, built.stderr
     wheel_path, = wheels.glob("cap_eval-*.whl")
     with zipfile.ZipFile(wheel_path) as archive:
-        assert all(path.startswith("cap_eval/") or ".dist-info/" in path for path in archive.namelist())
-        assert {f"cap_eval/ui/static/{asset}" for asset in ("index.html", "app.js", "styles.css")} <= set(archive.namelist())
+        paths = set(archive.namelist())
+        data_files = {path for path in paths if ".data/data/" in path}
+        assert {path.split(".data/data/", 1)[1] for path in data_files} == {
+            "share/cap-eval/skills/cap-eval-config/SKILL.md",
+            "share/cap-eval/skills/cap-eval-config/references/recipes.md",
+        }
+        assert all(path.startswith("cap_eval/") or ".dist-info/" in path for path in paths - data_files)
+        assert {f"cap_eval/ui/static/{asset}" for asset in ("index.html", "app.js", "styles.css")} <= paths
+
+    inspect_skill = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                     "from cap_eval.ui.config_assistant import _skill_text; "
+                     "assert 'cap-eval-config' in _skill_text()")
+    bundled_skill = subprocess.run([sys.executable, "-I", "-c", inspect_skill, str(installed)], cwd=tmp_path,
+                                   capture_output=True, text=True, timeout=10)
+    assert bundled_skill.returncode == 0, bundled_skill.stderr
 
     standalone = tmp_path / "standalone"
     shutil.copytree(ROOT / "examples" / "workflow", standalone)

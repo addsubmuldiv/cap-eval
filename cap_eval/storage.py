@@ -107,8 +107,9 @@ def copy_pinned(source: Path, destination: Path, digest: str) -> None:
 
 
 @contextmanager
-def run_lock(run_dir: Path) -> Iterator[None]:
-    path = run_dir / ".lock"
+def run_lock(run_dir: Path, *, lock_name: str = ".lock") -> Iterator[None]:
+    path = run_dir / lock_name
+    locked_message = f"Run is locked: {run_dir}" if lock_name == ".lock" else f"Configuration is locked: {path}"
     try:
         with path.open("a+b") as handle:
             if os.name == "nt":
@@ -122,14 +123,14 @@ def run_lock(run_dir: Path) -> Iterator[None]:
                 try:
                     msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                 except OSError as exc:
-                    raise EvalError(f"Run is locked: {run_dir}") from exc
+                    raise EvalError(locked_message) from exc
             else:
                 import fcntl
 
                 try:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError as exc:
-                    raise EvalError(f"Run is locked: {run_dir}") from exc
+                    raise EvalError(locked_message) from exc
             yield
     except FileNotFoundError as exc:
         if not run_dir.is_dir():

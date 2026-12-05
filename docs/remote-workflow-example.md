@@ -15,7 +15,7 @@
 把每道题的提示词放在 `tasks/<id>/prompt.md`，准备一个独立验收脚本 `verify.py`。下面是通用 Docker 题库的 `eval.yaml` 示例，裸 Codex 和 Workflow 写在同一个 `candidates` 列表里：
 
 ```yaml
-profile: none
+profile: docker-linux
 candidates:
   - id: onboarding
     kind: workflow
@@ -25,7 +25,6 @@ candidates:
     kind: agent
 reference: raw-agent
 harness: codex
-model: your-model-id
 tasks:
   directory: ./tasks
 verifier:
@@ -36,7 +35,7 @@ repeats: 1
 infra_retries: 0
 ```
 
-使用前注意把 `model` 和 `image` 换成你自己的值。镜像需要提前在执行机上准备好，里面预装 Python、Codex CLI 和任务依赖。本例走 OpenAI API 代理，需要在启动 CapEval 的宿主机环境变量里配好 `OPENAI_API_KEY`；如果 Workflow 自己也要调用模型，直接沿用原有环境变量即可，不需要为框架重写 Workflow。更多细节见 [配置指南](configuration.md) 和 [运行环境、多机与动态分卡](runtime-and-scheduling.md)。
+使用前在 `docker-linux` Profile 中设定模型，并把示例中的 `image` 换成实际镜像。镜像需要提前在执行机上准备好，里面预装 Python、Codex CLI 和任务依赖。本例走 OpenAI API 代理，需要在启动 CapEval 的宿主机环境变量里配好 `OPENAI_API_KEY`。Workflow 可以读取框架传入的 `CAP_EVAL_MODEL`。更多细节见 [配置指南](configuration.md) 和 [运行环境、多机与动态分卡](runtime-and-scheduling.md)。
 
 ---
 

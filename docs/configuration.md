@@ -4,7 +4,7 @@
 
 只想跑第一次评测？先看 [README 的快速上手](../README.md)。需要修改自己的业务题库、候选或验收规则时，再读本篇。
 
-CapEval 对新项目统一使用一种 `eval.yaml` 语法。**候选（`candidates`）、题目（`tasks`）、验收（`verifier`）** 是最核心的三个部分，其余字段按需再加。模型、账号、机器和容器等环境参数可以集中写在 [全局环境配置（Profile）](software-profiles.md)，不用在每个项目里重复填。
+CapEval 对新项目统一使用一种 `eval.yaml` 语法。**候选（`candidates`）、题目（`tasks`）、验收（`verifier`）** 是最核心的三个部分。模型统一在 [全局环境配置（Profile）](software-profiles.md) 中设置，账号、机器和容器等环境参数也可以由 Profile 提供。
 
 如需让 Agent 根据已有业务文件代写或迁移配置，可使用 [cap-eval-config Skill](../skills/cap-eval-config/SKILL.md)。它会核对候选、题目和验收，并在预检后停止，不会擅自开跑。
 
@@ -109,31 +109,19 @@ repeats: 3
 
 | `kind` | 最少需要的字段 | 常用可选字段 |
 | --- | --- | --- |
-| `skill` | `path`（目录或 `SKILL.md`） | `id`、`model`、`harness`、`trigger_mode` |
+| `skill` | `path`（目录或 `SKILL.md`） | `id`、`harness`、`trigger_mode` |
 | `workflow` | `id`，以及 `command` 或 `path`（单文件 Python） | `stdin`、`prompt_file`、`env`、`usage` |
-| `agent` | 无其他必填字段，自动使用选定的原生 CLI | `id`、`model`、`harness` |
-| `benchflow` | `id`、`agent`；除 `oracle`/`nop` 外需指定 `model` | `artifact_ref`、`usage` |
+| `agent` | 无其他必填字段，自动使用选定的原生 CLI | `id`、`harness` |
+| `benchflow` | `id`、`agent`。使用模型的 Agent 需要在 Profile 中指定模型 | `artifact_ref`、`usage` |
 
 #### ID 与 CLI / 模型设置
 
 - **默认 ID**：`skill` 省略 `id` 时取 `SKILL.md` 中的 `name`；`agent` 省略 `id` 时默认叫 `raw-agent`。如果要同时对比多个裸 Agent 或同一个 Skill 的不同版本，请分别写明不同的 `id`。
-- **CLI 与模型覆盖**：`harness` 支持 `auto`、`codex`、`claude-code`；`model: auto` 沿用 CLI 默认模型。可以在单个候选中单独覆盖模型或 CLI，例如固定两个 Skill 版本使用同一个模型：
-
-```yaml
-candidates:
-  - id: skill-v1
-    kind: skill
-    path: ../skills/review-v1
-    model: model-a
-  - id: skill-v2
-    kind: skill
-    path: ../skills/review-v2
-    model: model-a
-```
+- 候选的 `harness` 支持 `auto`、`codex`、`claude-code`。所有候选由同一个 Profile 提供模型。`model: auto` 在 Profile 中表示沿用 CLI 默认模型。自定义 Workflow 可以读取框架传入的 `CAP_EVAL_MODEL`。
 
 #### 进阶选项说明
 
-- **显式 `command`**：普通用户不需要手写底层 CLI 启动命令。高级用户如果需要为 `skill`/`agent` 指定完整启动命令（需接受 stdin），`harness: auto` 会自动识别 CLI；若命令里带了 `--model`，清单会记录实际请求的模型，重复或冲突的参数会在 `check` 时报错。
+- 为 `skill` 或 `agent` 手写启动命令时，命令需接受 stdin。CapEval 会把 Profile 的模型传给 CLI。命令里的模型覆盖参数会在预检时报错。
 - **Skill 触发方式**：默认 `trigger_mode: explicit`（显式提示触发）；设为 `implicit` 时不附加触发提示，用来测试 Agent 能否自然触发该 Skill（预检会确保题目里没有泄露触发词）。
 - **版本快照与元数据**：可用 `artifact` 冻结 Workflow/裸 Agent 依赖的额外文件或目录，用 `artifact_ref` 标注展示版本号，用 `environment` 记录附加说明。
 - **用量与凭证约束**：当设置了 `usage.format` 或 `usage.metering` 时，`harness: auto` 会优先匹配兼容的 CLI。明确指定 API 代理后必须提供对应的 API Key，不会在缺 Key 时悄悄退回本机订阅；除明确声明第三方 `provider` 的订阅网关（见 [用量与计价](usage-and-pricing.md)）外，不允许同时写 `billing: subscription` 和 API 代理。
@@ -193,7 +181,7 @@ tasks:
 | `agent` | `rubric: ./acceptance.md`；可选 `tools` 和 `skills` | 用独立 Agent 审查代码；配了 `tools` 即“先脚本后 Agent”混合验收 |
 | `benchflow` | 只写 `kind` | 使用 BenchFlow 题包自带验收 |
 
-Agent 验收的 CLI、模型和计费默认继承 Profile，也可在 `verifier` 里直接写 `agent`、`model`、`runtime` 和 `usage`。详细规则见 [验收机制指南](verification.md)。
+Agent 验收使用 Profile 的模型。需要独立的验收模型时，在 Profile 中设置 `reviewer.model`。`verifier` 仍可声明 `agent`、`runtime` 和 `usage`。详细规则见 [验收机制指南](verification.md)。
 
 ### 可选运行环境
 
@@ -201,7 +189,7 @@ Agent 验收的 CLI、模型和计费默认继承 Profile，也可在 `verifier`
 
 如果某个项目或单题需要固定到特定机器、镜像或硬件设备，可以把以下字段直接写在项目顶层或单题 `task.yaml` / `tasks.entries.<id>` 中：
 - **静态 Docker 参数**：`image`、`host`、`devices`、`device_groups`、`remote_root`、`relay_port`、`mounts`、`env`、`init_shell`、`shm_size`、`pids_limit`、`tmpfs_exec`。注意：静态固定模式不能与自动调度的 `machines` 或 `cards > 0` 混用。
-- **网络策略**：根据是否需要采集模型用量自动决定离线（`none`）或本地代理（`relay`），通常不用手写。
+- **网络与模型计量**：候选可以联网。CapEval 根据用量设置自动接入模型代理，普通网页访问无需通过模型代理。
 - **外部适配器与 BenchFlow**：使用受信任宿主适配器时可配 `adapter`、`adapter_overhead_seconds`、`pass_env`。使用 BenchFlow 时（见 [BenchFlow 示例](../examples/benchflow/eval.yaml)），在候选写 `kind: benchflow`、题目写 `backend: benchflow` 与 `benchflow_target`、验收写 `verifier.kind: benchflow`；BenchFlow 自己管理验收超时和用量，因此不支持单题覆盖 `verifier_timeout_seconds` 或 CapEval API 代理。
 
 完整字段表见 [参数参考](parameters.md)。
@@ -235,13 +223,12 @@ report_columns:
 
 ### 让 Agent 自动生成报表
 
-如果想让 AI 把 `report.json` 整理成定制化的 Markdown 报表，可以在 `eval.yaml` 顶层配置 `report_agent`：
+如果想让 AI 把 `report.json` 整理成定制化的 Markdown 报表，可以在 `eval.yaml` 顶层配置 `report_agent`。报表 Agent 使用所选 Profile 的默认模型。
 
 ```yaml
 report_agent:
   agent: codex
   image: "sha256:<完整 Docker 镜像 ID>"
-  model: "<模型 ID>"
   # host: ssh://docker-worker
 ```
 

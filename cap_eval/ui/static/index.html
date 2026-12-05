@@ -48,7 +48,7 @@
         </div>
         <button id="btn-global-run" class="btn btn-primary" title="使用当前配置启动一次新评测">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-          <span>开始评测</span>
+          <span id="global-run-label">开始评测</span>
         </button>
       </div>
     </header>
@@ -64,8 +64,9 @@
         <code id="ctx-config" class="mono">eval.yaml</code>
       </div>
       <div class="context-item">
-        <span class="context-label">全局 Profile</span>
+        <label class="context-label" for="profile-selector">全局 Profile</label>
         <select id="profile-selector" class="select-compact"></select>
+        <button id="btn-manage-profiles" class="btn btn-sm btn-secondary" type="button">管理 Profile</button>
       </div>
       <div class="context-item env-keys" id="env-keys-strip"></div>
     </div>
@@ -77,13 +78,14 @@
         <div class="panel-toolbar">
           <div>
             <h1 class="panel-title">评测配置与预检</h1>
-            <p class="panel-subtitle">修改候选、题库、验收方式和预算。<code class="mono">cap-eval check</code> 预检通过后写入配置（不消耗模型费用）。</p>
+            <p class="panel-subtitle">修改候选、题库、验收方式和预算。模型在「管理 Profile」中设置。预检通过后写入配置（不消耗模型费用）。</p>
           </div>
           <div class="toolbar-actions">
             <div class="segmented" role="group" aria-label="编辑模式">
               <button id="mode-form-btn" class="seg-btn active">表单模式</button>
               <button id="mode-yaml-btn" class="seg-btn">YAML 源码</button>
             </div>
+            <button id="btn-config-assistant" class="btn btn-secondary" type="button">AI 辅助填写</button>
             <button id="btn-save-check" class="btn btn-secondary">保存并预检</button>
             <button id="btn-save-run" class="btn btn-primary">保存并开跑</button>
           </div>
@@ -222,6 +224,7 @@
             <div class="kpi-label">总进度</div>
             <div id="live-kpi-progress" class="kpi-value mono">0 / 0</div>
             <div class="progress-track"><div id="live-progress-bar" class="progress-fill" style="width:0%"></div></div>
+            <div id="live-elapsed" class="kpi-sub"></div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">通过 (PASS)</div>
@@ -251,7 +254,10 @@
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">实时终端输出</h2>
-              <span id="live-job-status" class="status-pill muted">IDLE</span>
+              <div class="toolbar-actions">
+                <span id="live-log-update" class="muted-text mono"></span>
+                <span id="live-job-status" class="status-pill muted">等待启动</span>
+              </div>
             </div>
             <pre id="live-console" class="console-box mono">等待启动评测...</pre>
           </div>
@@ -261,10 +267,7 @@
       <!-- TAB 3: RESULTS DASHBOARD -->
       <section id="tab-results" class="tab-panel">
         <div class="panel-toolbar">
-          <div>
-            <h1 class="panel-title">评测结果看板</h1>
-            <p class="panel-subtitle">同题对照通过矩阵、资源消耗对比与逐轮日志下钻。</p>
-          </div>
+          <h1 class="panel-title">评测结果看板</h1>
           <div class="toolbar-actions">
             <select id="filter-task" class="select-compact" aria-label="按题目筛选">
               <option value="">全部题目</option>
@@ -315,15 +318,200 @@
           <div class="card-header">
             <div>
               <h2 class="card-title">逐题详细明细表</h2>
-              <p class="card-desc">按任务与候选展示候选耗时、独立验收耗时、输入/输出 Token、估算费用、重试次数与失败原因（点击行可看日志）</p>
+              <p class="card-desc">按任务与候选展示候选耗时、独立验收耗时、输入/输出 Token、缓存命中率、估算费用、重试次数与失败原因（点击行可看日志）</p>
             </div>
           </div>
           <div id="detail-table-summary" class="detail-summary"></div>
           <div id="results-detail-table-wrap" class="table-wrap"></div>
         </div>
+
+        <section id="results-report" class="card results-report" aria-label="评测报告" hidden>
+          <div id="results-report-actions" class="toolbar-actions hidden">
+            <span id="results-report-status" class="muted-text" role="status"></span>
+            <a id="result-markdown" target="_blank" rel="noopener noreferrer">查看标准报告</a>
+            <button id="btn-retry-report" class="btn btn-sm btn-secondary hidden" type="button">重试报告生成</button>
+          </div>
+          <article id="results-ai-report" class="report-markdown" aria-label="AI 评测报告" hidden></article>
+        </section>
       </section>
     </main>
   </div>
+
+  <dialog id="config-assistant-dialog" class="profile-dialog config-assistant-dialog" aria-labelledby="config-assistant-title">
+    <div class="drawer-header">
+      <h2 id="config-assistant-title" class="drawer-title">AI 辅助填写</h2>
+      <button id="btn-close-config-assistant" class="btn btn-sm btn-secondary" type="button">关闭</button>
+    </div>
+    <form id="config-assistant-form" class="stack-md">
+      <div class="field">
+        <label for="config-assistant-request">想怎么评测？</label>
+        <textarea id="config-assistant-request" class="text-area" rows="3" maxlength="4000"
+          placeholder="例如：用现有 Workflow 和裸 Codex 比较，沿用当前题库与验收，每题跑两轮。"></textarea>
+        <p class="muted-text">使用 Windows 上已登录的 Codex 和 cap-eval-config Skill。留空时，助手会检查当前草稿需要补充哪些配置。</p>
+      </div>
+      <div id="config-assistant-preview" class="stack-md hidden"></div>
+      <div class="config-assistant-footer">
+        <span id="config-assistant-status" class="muted-text" role="status" aria-atomic="true"></span>
+        <div class="toolbar-actions">
+          <button id="btn-generate-config-draft" class="btn btn-secondary" type="submit">生成草稿</button>
+          <button id="btn-apply-config-draft" class="btn btn-primary" type="button" disabled>应用到表单</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="profile-dialog" class="profile-dialog" aria-labelledby="profile-dialog-title">
+    <div class="drawer-header">
+      <h2 id="profile-dialog-title" class="drawer-title">管理 Profile</h2>
+      <button id="btn-close-profiles" class="btn btn-sm btn-secondary" type="button">关闭</button>
+    </div>
+    <form id="profile-api-key-form" class="field" autocomplete="off">
+      <label for="profile-openai-key">OpenAI API Key</label>
+      <div class="profile-footer">
+        <input id="profile-openai-key" class="text-input mono" type="password" required maxlength="512"
+          autocomplete="off" spellcheck="false" aria-describedby="profile-api-key-help profile-api-key-status">
+        <button id="btn-save-profile-api-key" class="btn btn-sm btn-secondary" type="submit">保存密钥并预检</button>
+      </div>
+      <span id="profile-api-key-help" class="muted-text">同一 CapEval 服务上的 OpenAI API Profile 共用此密钥。</span>
+      <span id="profile-api-key-status" class="muted-text" role="status"></span>
+    </form>
+    <form id="profile-form" class="stack-md">
+      <div class="profile-fields">
+        <div class="field">
+          <label for="profile-edit-target">选择要编辑的 Profile</label>
+          <select id="profile-edit-target" class="select-input" autofocus></select>
+        </div>
+        <div class="field">
+          <label for="profile-name">Profile 名称</label>
+          <input id="profile-name" class="text-input mono" required autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="profile-runtime">运行环境</label>
+          <select id="profile-runtime" class="select-input">
+            <option value="local">本机</option>
+            <option value="docker">Docker</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="profile-credentials">凭证方式</label>
+          <select id="profile-credentials" class="select-input">
+            <option value="auto">自动选择</option>
+            <option value="api">API</option>
+            <option value="subscription">本机订阅</option>
+          </select>
+        </div>
+        <div id="profile-local-options" class="field profile-full">
+          <label><input id="profile-trust-subscription" type="checkbox"> 自动选择时允许使用本机已登录的订阅</label>
+        </div>
+        <div id="profile-docker-options" class="profile-fields profile-full">
+          <div class="field">
+            <label for="profile-image">Docker 镜像</label>
+            <input id="profile-image" class="text-input mono" placeholder="eval-review:v1">
+          </div>
+          <div class="field">
+            <label for="profile-machines">机器列表</label>
+            <textarea id="profile-machines" class="text-area mono" rows="2" placeholder="local&#10;ssh://eval-host" aria-describedby="profile-machines-help"></textarea>
+            <span id="profile-machines-help" class="muted-text">每行一台，留空使用本机。</span>
+          </div>
+        </div>
+        <div class="field">
+          <label for="profile-harness">评测 Agent CLI</label>
+          <select id="profile-harness" class="select-input">
+            <option value="auto">自动选择</option>
+            <option value="codex">Codex</option>
+            <option value="claude-code">Claude Code</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="profile-model">评测默认模型</label>
+          <div id="profile-model-catalog" class="field hidden">
+            <select id="profile-model-choice" class="select-input" aria-label="从本机 Codex 选择模型"></select>
+            <span id="profile-model-catalog-status" class="muted-text" role="status"></span>
+            <button id="btn-reload-profile-models" type="button" class="btn btn-sm hidden">重试读取列表</button>
+          </div>
+          <input id="profile-model" class="text-input mono" placeholder="auto 或手动填写模型 ID">
+        </div>
+        <div class="field">
+          <label for="profile-timeout">候选超时（秒）</label>
+          <input id="profile-timeout" class="text-input mono" type="number" min="1" step="1" placeholder="使用内置默认值">
+        </div>
+        <div class="field">
+          <label for="profile-verifier-timeout">验收超时（秒）</label>
+          <input id="profile-verifier-timeout" class="text-input mono" type="number" min="1" step="1" placeholder="使用内置默认值">
+        </div>
+        <div class="field">
+          <label for="profile-cards">每题默认卡数</label>
+          <input id="profile-cards" class="text-input mono" type="number" min="0" step="1" placeholder="使用内置默认值">
+        </div>
+      </div>
+      <section class="field" id="profile-report-editor" aria-label="报告生成">
+        <div class="profile-fields">
+          <div class="field">
+            <label for="profile-report-mode">报告生成</label>
+            <select id="profile-report-mode" class="select-input">
+              <option value="standard">标准报告</option>
+              <option value="windows">AI 报告 · 本机 Windows</option>
+            </select>
+          </div>
+        </div>
+        <div id="profile-report-options" class="profile-fields hidden">
+          <div class="field">
+            <label for="profile-report-cli">报告 Agent CLI</label>
+            <select id="profile-report-cli" class="select-input">
+              <option value="codex">Codex</option>
+              <option value="claude-code">Claude Code</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="profile-report-auth">报告凭证方式</label>
+            <select id="profile-report-auth" class="select-input">
+              <option value="subscription">Windows 上已登录的 ChatGPT</option>
+              <option value="api">报告服务 API Key</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="profile-report-model">报告模型</label>
+            <input id="profile-report-model" class="text-input mono" placeholder="订阅可填 auto，API 填模型 ID">
+          </div>
+          <div class="field">
+            <label for="profile-report-timeout">报告超时（秒）</label>
+            <input id="profile-report-timeout" class="text-input mono" type="number" min="1" max="600" placeholder="180">
+          </div>
+          <div id="profile-report-provider-options" class="profile-fields profile-full hidden">
+            <div class="field">
+              <label for="profile-report-provider">报告模型服务商</label>
+              <select id="profile-report-provider" class="select-input"></select>
+            </div>
+            <div class="field">
+              <label for="profile-report-url">报告服务 Base URL</label>
+              <input id="profile-report-url" class="text-input mono" type="url" placeholder="https://…">
+            </div>
+            <div class="field profile-full">
+              <label for="profile-report-key">报告服务 API Key</label>
+              <input id="profile-report-key" class="text-input mono" type="password" autocomplete="off" maxlength="512"
+                placeholder="留空保留已保存的报告密钥">
+            </div>
+          </div>
+          <div class="profile-footer profile-full">
+            <span id="profile-report-check-status" class="muted-text" role="status"></span>
+            <button id="btn-check-report-agent" type="button" class="btn btn-sm btn-secondary">检查报告环境</button>
+          </div>
+        </div>
+      </section>
+      <details id="profile-advanced">
+        <summary>高级设置</summary>
+        <div class="field">
+          <label for="profile-extras">其它 Profile 字段（YAML）</label>
+          <textarea id="profile-extras" class="text-area mono" rows="7" spellcheck="false" aria-describedby="profile-extras-help"></textarea>
+          <span id="profile-extras-help" class="muted-text">可编辑验收 Agent、计量、挂载等设置。请在上方单独保存 OpenAI API Key。</span>
+        </div>
+      </details>
+      <div class="profile-footer">
+        <div id="profile-edit-status" role="status" class="muted-text"></div>
+        <button id="btn-save-profile" class="btn btn-primary" type="submit">保存 Profile</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Slide-over Trial Detail Drawer -->
   <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>

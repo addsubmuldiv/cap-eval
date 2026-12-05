@@ -52,6 +52,8 @@ cap-eval run
 
 也可以在项目目录运行 `cap-eval ui .` 打开本地网页，编辑和预检配置、启动评测、查看运行进度与历史结果。网页使用同一个 `eval.yaml` 和评测归档。 [Web 界面命令](docs/cli-and-reports.md#本地-web-界面)
 
+「编辑配置」中的「AI 辅助填写」使用 Windows 上已登录的 Codex 和内置的配置生成 Skill。它先展示变更字段和草稿预检结果，确认后再把草稿填入表单。保存和开跑由你通过页面上的按钮触发。
+
 > 如果终端提示找不到 `cap-eval`，可以用当前 Python 环境的 `python -m cap_eval` 代替。
 
 ---

@@ -165,13 +165,26 @@ def test_skill_native_pair_single_run(tmp_path, monkeypatch):
     fake = tmp_path / "fake.py"
     fake.write_text("""import json, os, sys
 from pathlib import Path
+from uuid import uuid4
 prompt = sys.stdin.read()
 assert 'Count' in prompt or 'count' in prompt
 home = Path(os.environ['HOME'])
 skill = any((home / path / 'skills/word-count/SKILL.md').is_file() for path in ('.agents', '.codex'))
 Path('result.txt').write_text('3' if skill else '1')
+thread = str(uuid4())
+usage = {'input_tokens':10 if skill else 30,'output_tokens':5,'cached_input_tokens':0,'cache_write_input_tokens':0}
+rollout = Path(os.environ['CODEX_HOME']) / 'sessions/2026/12/05' / f'rollout-example-{thread}.jsonl'
+rollout.parent.mkdir(parents=True, exist_ok=True)
+events = [
+    {'type':'session_meta','payload':{'id':thread,'model_provider':'openai','base_instructions':'private prompt'}},
+    {'type':'token_usage_record','payload':{'model':'gpt-6.2-sol','response_id':'response-one',
+                                           'usage':usage if skill else {**usage, 'input_tokens':25}}},
+    {'type':'event_msg','payload':{'type':'task_complete'}},
+]
+rollout.write_text(''.join(json.dumps(event) + chr(10) for event in events), encoding='utf-8')
+print(json.dumps({'type':'thread.started','thread_id':thread}))
 print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'done'}}))
-print(json.dumps({'type':'turn.completed','model':'mock','usage':{'input_tokens':10 if skill else 30,'output_tokens':5,'cached_input_tokens':0}}))
+print(json.dumps({'type':'turn.completed','usage':usage}))
 """, encoding="utf-8")
     if os.name == "nt":
         (tmp_path / "codex.cmd").write_text(f'@"{sys.executable}" "{fake}" %*\n', encoding="utf-8")
@@ -184,6 +197,16 @@ print(json.dumps({'type':'turn.completed','model':'mock','usage':{'input_tokens'
     assert main(["check"]) == 0
     assert main(["run", "-o", "out"]) == 0
     report = json.loads(Path("out/report.json").read_text(encoding="utf-8"))
+    trials = report["matrix"][0]["results"]
+    measured = trials["word-count"]["usage"]
+    assert measured["source"] == "codex_rollouts" and measured["provenance"] == "native_cli"
+    assert measured["by_model"]["gpt-6.2-sol"]["input_tokens"] == 10
+    assert measured["observations"][0]["model_source"] == "codex_session"
+    assert float(trials["word-count"]["pricing"]["estimated"]["total"]["USD"]) > 0
+    assert trials["raw-agent"]["usage"]["by_model"]["unknown-model"]["input_tokens"] == 30
+    assert trials["raw-agent"]["pricing"]["estimated"]["total"] is None
+    assert "private prompt" not in json.dumps(measured)
+    assert not list(Path("out").rglob("rollout-*.jsonl"))
     assert report["single_run_decision"]["completion_leaders"] == ["word-count"]
     # Only one candidate passed; its consumption is measured, but no resource rank is assigned.
     assert not report["single_run_decision"]["token_leaders"]

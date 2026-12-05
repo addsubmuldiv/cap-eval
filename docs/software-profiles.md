@@ -28,6 +28,8 @@ cap-eval config check             # 预检 CLI、账号凭证、机器、镜像�
 
 配置文件默认保存在 `~/.cap-eval/config.yaml`（Windows 在用户主目录下）。团队共享时，可以通过环境变量 `CAP_EVAL_CONFIG` 指定其他路径。你可以直接编辑这个 YAML 文件，修改或新增自己的 Profile。
 
+在 Web 界面点顶栏的「管理 Profile」，可以新建或编辑 Profile。运行环境、CLI、模型、镜像、机器和默认预算都可直接填在表单里，「高级设置」可编辑其它 YAML 字段。保存后，使用该 Profile 的项目会在下次预检或运行时读取新配置。用顶栏的下拉框切换全局默认项。
+
 ### 内置 Profile 一览
 
 | Profile | 使用的模型 CLI | 凭证方式 | 运行环境 |
@@ -115,7 +117,7 @@ cap-eval run
 当多个地方都配了参数时，按以下规则生效：
 1. **命令行最优先**：`cap-eval run --profile NAME`（或 `check --profile NAME`）会覆盖项目里写的 `profile: NAME`。
 2. **`default` 的含义**：新建 YAML 与 `auto` 省略 Profile 或写 `profile: default` 都会继承 `default_profile`。全局文件不存在时自动使用内置 `local-auto`，不会自动创建文件。
-3. **项目与单项覆盖**：项目的 `defaults`、`usage` 和 `env` 按子字段合并；候选还可单独指定模型、CLI 或用量统计设置，题目可覆盖预算与验收方式。
+3. **模型统一从 Profile 读取**。项目的 `defaults`、`usage` 和 `env` 按子字段合并。候选可指定 CLI 和用量统计设置，题目可覆盖预算与验收方式。验收模型在 Profile 的 `reviewer.model` 中单独设置。
 4. **关闭继承**：写 `profile: none` 或传 `--profile none` 可以禁用 Profile 继承。
 5. **归档可追溯**：每次运行的 `manifest.json` 都会锁定当时用到的 Profile 名称和实际参数。之后你改了全局 Profile，不会影响以前跑过的报告；但如果你用原来的 `-o` 目录续跑时环境已经不兼容，框架会拒绝续跑并提示换一个输出目录。
 

@@ -1,19 +1,22 @@
 profile: none
-model: local
 defaults:
   timeout_seconds: 10
+  verifier_timeout_seconds: 60
+  cards: 0
 infra_retries: 0
-
 candidates:
-  - id: workflow
-    kind: workflow
-    artifact_ref: example-workflow
-    command: ['{python}', './workflow.py', words]
-  - id: baseline
-    kind: workflow
-    artifact_ref: example-baseline
-    command: ['{python}', './workflow.py', lines]
-
+- kind: workflow
+  id: workflow
+  command:
+  - '{python}'
+  - ./workflow.py
+  - words
+- kind: workflow
+  id: baseline
+  command:
+  - '{python}'
+  - ./workflow.py
+  - lines
 reference: baseline
 tasks:
   entries:
@@ -23,3 +26,5 @@ tasks:
 verifier:
   kind: script
   path: ./verify.py
+repeats: 1
+pricing: official

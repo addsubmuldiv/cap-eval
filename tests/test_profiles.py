@@ -36,7 +36,7 @@ def test_config_lifecycle_and_no_overwrite(capsys):
 
 
 def test_resolution_precedence_and_legacy():
-    business = {"skills": ["skill"], "tasks": "tasks", "verifier": {"rubric": "acceptance.md"}, "model": "project-model", "defaults": {"timeout_seconds": 9}}
+    business = {"skills": ["skill"], "tasks": "tasks", "verifier": {"rubric": "acceptance.md"}, "defaults": {"timeout_seconds": 9}}
     assert merge_config(business) == (business, None)
     merged, name = merge_config({**business, "profile": "default"})
     assert name == "local-auto"
@@ -44,7 +44,7 @@ def test_resolution_precedence_and_legacy():
     write_profiles({"team": {"runtime": "docker", "image": "review:v1", "machines": ["ssh://team"], "harness": "codex", "model": "machine-model", "credential_mode": "api", "defaults": {"timeout_seconds": 600, "verifier_timeout_seconds": 700}, "pricing": "prices.json", "reviewer": {"model": "judge-model"}}, "laptop": {"harness": "claude-code", "credential_mode": "subscription"}}, "team")
     merged, name = merge_config(business)
     assert name == "team"
-    assert merged["model"] == "project-model"
+    assert merged["model"] == "machine-model"
     assert merged["defaults"] == {"timeout_seconds": 9, "verifier_timeout_seconds": 700}
     assert merged["pricing"] == str(config_path().parent / "prices.json")
     assert merged["machines"] == ["ssh://team"]

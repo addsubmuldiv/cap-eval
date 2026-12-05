@@ -1,5 +1,4 @@
 profile: none
-model: local
 defaults:
   timeout_seconds: 10
   verifier_timeout_seconds: 10
