@@ -1,4 +1,4 @@
-"""Size and format configured metric columns for a whole run."""
+"""Format and validate configured metric columns for a whole run."""
 
 from html import unescape
 import re
@@ -42,19 +42,16 @@ def custom_cells(row, facts):
             parts.append((format(value, style.get("format", "g")) + style.get("unit", ""))
                          if valid_metric(value) else "—")
         rendered[column["label"]] = " → ".join(parts) if any(part != "—" for part in parts) else "—"
-    if facts["fold_metric_columns"]:
-        return {"自定义指标": "; ".join(f"{markdown_text(label)}={value}" for label, value in rendered.items()
-                                       if value != "—") or "—"}
     return rendered
 
 
-def check_cells(cells, headers, row, facts, location):
+def overview_values(row, facts):
     usage = row.get("usage", {})
     partial = "（部分）" if usage.get("coverage") == "partial" else ""
     cache_partial = (
         "（部分）" if usage.get("cache_measured_inputs") != usage.get("input_tokens") or partial else ""
     )
-    expected = {
+    values = {
         "交付耗时(s)": measured_cell(row.get("candidate_seconds"), precision=3),
         "验收耗时(s)": measured_cell(row.get("verifier_seconds"), precision=3),
         "输入 token": measured_cell(usage.get("input_tokens"), partial),
@@ -63,7 +60,12 @@ def check_cells(cells, headers, row, facts, location):
         "折算金额": cost_cell(usage),
         "验证打回": measured_cell(row.get("diagnostics", {}).get("review_rejections")),
     }
-    expected.update(custom_cells(row, facts))
+    values.update(custom_cells(row, facts))
+    return values
+
+
+def check_cells(cells, headers, row, facts, location):
+    expected = overview_values(row, facts)
     for header, cell in zip(headers[4:], cells[4:]):
         if header == "失败原因":
             continue

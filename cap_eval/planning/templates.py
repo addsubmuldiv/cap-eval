@@ -6,7 +6,7 @@ from ..storage import EvalError
 
 
 def init_project(directory: Path, template: str) -> Path:
-    if template not in ("skill", "script", "agent", "hybrid", "manual"):
+    if template not in ("skill", "script", "agent", "hybrid"):
         raise EvalError("Unknown template")
     destination = directory.resolve()
     source = Path(__file__).resolve().parents[1] / "templates" / template

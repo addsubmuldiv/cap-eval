@@ -14,7 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .planning.config import expand_root, load_manifest, load_mapping, nonempty, prepare_run
-from .execution.external import import_results, judge, known_slot
+from .execution.external import import_results
 from .reporting.report import write_report
 from .execution.runner import run_trials
 from .accounting.native_usage import read_native_usage
@@ -63,8 +63,8 @@ def create_parser() -> argparse.ArgumentParser:
         mode.add_argument("--retry-infra", action="store_true", help="Allow another attempt for exhausted infrastructure failures")
     init = commands.add_parser("init", help="Create an editable example project (default: offline Workflow comparison)")
     init.add_argument("directory", type=Path)
-    init.add_argument("--template", choices=("skill", "script", "agent", "hybrid", "manual"), default="script",
-                      help="skill: Skill vs native Agent; script: Workflow vs control (no model); agent: model review; hybrid: tests then model review; manual: human judgment")
+    init.add_argument("--template", choices=("skill", "script", "agent", "hybrid"), default="script",
+                      help="skill: Skill vs native Agent; script: Workflow vs control (no model); agent: model review; hybrid: tests then model review")
     check = commands.add_parser("check", help="Check a plan and its environment before running it")
     check.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML (default: ./eval.yaml)")
     check.add_argument("--json", action="store_true")
@@ -131,14 +131,6 @@ def create_parser() -> argparse.ArgumentParser:
     ingest.add_argument("run_dir", type=Path)
     ingest.add_argument("envelope", type=Path)
 
-    judgment = commands.add_parser("judge", help="Record a human verdict for a pending trial")
-    judgment.add_argument("run_dir", type=Path)
-    judgment.add_argument("--task", required=True)
-    judgment.add_argument("--candidate", required=True)
-    judgment.add_argument("--repeat", required=True, type=int)
-    judgment.add_argument("--verdict", required=True, choices=("pass", "fail"))
-    judgment.add_argument("--evidence", required=True, type=Path, action="append")
-    judgment.add_argument("--reason")
     return parser
 
 
@@ -251,7 +243,7 @@ def display_check(result, *, json_output=False, only=()):
             print("TASK | CARDS / RESOURCES | CANDIDATE TIMEOUT | VERIFIER TIMEOUT | VERIFIER")
         for row in result.tasks:
             resources = row.get("cards") or ", ".join(row.get("resources") or []) or "—"
-            verifier = row.get("verifier") or "manual"
+            verifier = row.get("verifier") or "—"
             if not result.reviewer and (review := row.get("reviewer")):
                 verifier += f" (model: {review['model']}, billing: {reviewer_billing(review)})"
             timeout = row["verifier_timeout_seconds"]
@@ -517,8 +509,7 @@ def show_verification_errors(report, run_dir, only=()):
         print(f"{len(errors) - 5} additional verification errors; see report.json.", file=sys.stderr)
     if errors:
         print("Fix the verifier and start a new run. Failed verification is not a candidate failure and does not trigger candidate retries.", file=sys.stderr)
-    # Pending human judgment is intentional. All missing/error trials are not a successful evaluation.
-    return 2 if selected and all(result["verdict"] in ("verification_error", "infra_error", "missing") for _, _, result in selected) else 0
+    return 2 if selected and all(result["verdict"] not in ("pass", "fail") for _, _, result in selected) else 0
 
 
 def result_summary_text(row):
@@ -533,6 +524,10 @@ def execute_plan(args, plan, run_dir, jobs, resource_pool):
     unknown = set(args.only) - {c["id"] for c in plan.manifest["candidates"]}
     if unknown:
         raise EvalError(f"Unknown --only candidate: {', '.join(sorted(unknown))}")
+    if not args.prepare_only:
+        for task in plan.manifest["tasks"]:
+            if task.get("backend") != "benchflow" and not (task.get("verifier") or task.get("reviewer")):
+                raise EvalError(f"Task {task['id']} requires an automatic verifier")
     for source, _ in plan.sources.values():
         if source is not None and source.is_dir() and run_dir.is_relative_to(source):
             raise EvalError(f"Run directory must be outside pinned task input: {source}")
@@ -573,8 +568,6 @@ def execute_plan(args, plan, run_dir, jobs, resource_pool):
                 if len(rows) > 1:
                     print(decision_text(decision) + f" ({decision['grade']})", file=sys.stderr)
             print(f"Latest overview: {run_dir / 'report-latest.md'}", file=sys.stderr)
-            if any(r["pending_runs"] for r in rows):
-                print("Pending: see the judge command examples in the report.", file=sys.stderr)
         if not args.prepare_only:
             show_candidate_errors(report, run_dir, set(args.only))
         code = 0 if args.prepare_only else show_verification_errors(report, run_dir, set(args.only))
@@ -614,9 +607,6 @@ def update_run(args: argparse.Namespace) -> Path:
         if args.command == "import":
             count = import_results(run_dir, manifest, args.envelope)
             print(f"Imported {count} result(s).")
-        if args.command == "judge":
-            slot = known_slot(manifest, args.task, args.candidate, args.repeat)
-            judge(run_dir, manifest, slot, args.verdict, args.reason, args.evidence)
         prices = load_prices(args.prices) if getattr(args, "prices", None) else None
         return write_report(run_dir, manifest, prices=prices, exploratory=getattr(args, "exploratory", False),
                             author=author, offline=offline)

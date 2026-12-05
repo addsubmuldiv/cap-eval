@@ -25,7 +25,7 @@ description: >-
 - **题目**：已有哪个题库？每道题的提示词、初始代码或数据在哪里？不要把模板中的示例题目当作用户的真实题库。
 - **验收**：已有独立验收脚本、自然语言验收标准，还是明确要求人工验收？如果验收标准缺失，询问怎样才算通过，不要编造参考答案或默认为通过。
 
-如果用户已提供业务提示词和验收标准，可在其选定的项目内创建相应文件；无需为只修改配置的任务搬运 Skill、Workflow 或题库。新项目需要骨架时，可用 `cap-eval init <directory> --template skill`（也有 script、agent、hybrid、manual），随后替换示例配置和题库引用，而不是把示例任务混入本次评测。已有项目不需要再次 init。
+如果用户已提供业务提示词和验收标准，可在其选定的项目内创建相应文件；无需为只修改配置的任务搬运 Skill、Workflow 或题库。新项目需要骨架时，可用 `cap-eval init <directory> --template skill`（也有 script、agent、hybrid），随后替换示例配置和题库引用，而不是把示例任务混入本次评测。已有项目不需要再次 init。
 
 如能访问 CapEval V2 仓库，优先查阅同版本的 `README.md`、`docs/configuration.md`、`docs/parameters.md` 和 `docs/verification.md`。本 Skill 自带的 [配置示例](references/recipes.md) 可用于常见场景；不要将 V1 或旧版字段混入新版配置。
 
@@ -77,7 +77,6 @@ verifier:
 | 独立的确定性验收脚本 | `kind: script`，`path: ./verify.py` 或原有 `command`，二选一 |
 | 自然语言标准 | `kind: agent`，`rubric: ./acceptance.md` |
 | 必过测试 + Agent 审查 | `kind: agent`，`rubric` 加上 `tools: {tests: ./verify.py}`（也可引用审查 Skills） |
-| 明确要求人工复核 | `kind: manual` |
 
 确定性验收脚本读取 `CAP_EVAL_WORKSPACE`，并将 JSON 对象（例如 `{"verdict": "pass", "reason": "matched expected output"}`，也可附 `metrics`）写到 `CAP_EVAL_VERDICT_FILE`。已有通用测试只返回退出码时，不要假装它已经符合判决协议；经用户同意后可独立包装验收入口，而不是改候选代码。
 

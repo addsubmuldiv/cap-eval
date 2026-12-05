@@ -63,32 +63,31 @@ def latest_review_message(path, agent):
 
 
 def assess_message(message, workspace, tools, original):
-    pending = {"verdict": "pending", "reason": "The reviewer did not provide a verdict with verifiable evidence."}
+    invalid = {"verdict": "verification_error",
+               "reason": "The reviewer did not provide a pass or fail verdict with verifiable evidence."}
     if not isinstance(message, str) or len(message) > 32_768:
-        return pending
+        return invalid
     fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", message.strip(), re.IGNORECASE | re.DOTALL)
     if fenced:
         message = fenced[1]
     try:
         response = json.loads(message)
     except (ValueError, RecursionError):
-        return pending
-    if not isinstance(response, dict) or response.get("verdict") not in ("pass", "fail", "pending"):
-        return pending
+        return invalid
+    if not isinstance(response, dict) or response.get("verdict") not in ("pass", "fail"):
+        return invalid
     reason = response.get("reason")
     if not isinstance(reason, str) or not reason.strip() or len(reason) > 4000:
-        return pending
-    if response["verdict"] == "pending":
-        return {**pending, "reason": reason}
+        return invalid
     citations = response.get("citations")
     if not isinstance(citations, list) or not 0 < len(citations) <= 32:
-        return pending
+        return invalid
     for citation in citations:
         if not isinstance(citation, str) or len(citation) > 520:
-            return pending
+            return invalid
         if citation.startswith("tool:"):
             if citation[5:] not in tools:
-                return pending
+                return invalid
             continue
         if citation.startswith("deleted:"):
             try:
@@ -96,27 +95,27 @@ def assess_message(message, workspace, tools, original):
                 path = original.joinpath(*parts)
                 delivered = workspace.joinpath(*parts)
                 if not path.resolve().is_relative_to(original.resolve()) or not stat.S_ISREG(checked_mode(path)):
-                    return pending
+                    return invalid
                 if delivered.exists() or delivered.is_symlink():
-                    return pending
+                    return invalid
             except (OSError, EvalError, ValueError):
-                return pending
+                return invalid
             continue
         match = re.search(r":([1-9][0-9]*)$", citation)
         filename = citation[:match.start()] if match else citation
         try:
             path = workspace.joinpath(*evidence_path(filename).parts)
             if not path.resolve().is_relative_to(workspace.resolve()) or not stat.S_ISREG(checked_mode(path)):
-                return pending
+                return invalid
             if match:
                 line = int(match[1])
                 if line > 100_000 or path.stat().st_size > 16 * 1024 * 1024:
-                    return pending
+                    return invalid
                 with path.open("rb") as stream:
                     if next(islice(stream, line - 1, line), None) is None:
-                        return pending
+                        return invalid
         except (OSError, EvalError, ValueError):
-            return pending
+            return invalid
     return {"verdict": response["verdict"], "reason": reason, "citations": citations}
 
 
@@ -178,10 +177,11 @@ def judge_prompt(context, reviewer, archives, results, changes, public_task, *, 
         f"Apply the private criteria below. Read implementation files in {delivered} without changing them.\n"
         f"The frozen initial tree is available at {original} for comparison.\n"
         "Mandatory offline checks have already run. Use their results and the installed review skills as evidence.\n"
-        "Reply with one JSON object with verdict (pass, fail, or pending), reason, and citations. "
-        f"For pass or fail, cite at least one real file relative to {delivered}, optionally with :line, "
+        "Apply the rubric to decide pass or fail. Explain any unmet requirement in a fail verdict. "
+        "Reply with one JSON object with verdict (pass or fail), reason, and citations. "
+        f"Cite at least one real file relative to {delivered}, optionally with :line, "
         "a removed original file as deleted:<path>, or an executed check as tool:<name>. "
-        "Choose pending when evidence is insufficient. Do not include surrounding formatting.\n\n"
+        "Do not include surrounding formatting.\n\n"
         f"Review skills: {skills}\nPrivate files: {private_files}\nMandatory checks: {json.dumps(results, ensure_ascii=False)}\n\n"
         f"Private review criteria:\n{rubric}\n\nPublic task:\n{public_task}\n\n"
         f"CapEval workspace changes:\n{changes}\n"

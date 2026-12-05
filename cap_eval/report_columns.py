@@ -6,7 +6,7 @@ FIXED_OVERVIEW_COLUMNS = (
     "任务", "轮次", "候选", "结果", "交付耗时(s)", "验收耗时(s)", "输入 token", "输出 token",
     "缓存命中率", "折算金额",
 )
-RESERVED_OVERVIEW_COLUMNS = {*FIXED_OVERVIEW_COLUMNS, "验证打回", "失败原因", "自定义指标"}
+RESERVED_OVERVIEW_COLUMNS = {*FIXED_OVERVIEW_COLUMNS, "验证打回", "失败原因"}
 
 
 def task_columns(layout):
@@ -41,4 +41,4 @@ def overview_columns(layouts):
             columns.setdefault(label, (task_id, identity))
             current[label] = parts
         by_task[task_id] = current
-    return list(columns), by_task, len(columns) > 5
+    return list(columns), by_task

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from uuid import uuid4
 
 from ..accounting.native_usage import read_native_usage
 from ..storage import EvalError, copy_pinned, json_digest, now, path_digest, read_json, write_json
@@ -39,8 +38,8 @@ def prepare_import(records: list, manifest: dict, run_dir: Path, envelope_dir: P
     by_slot: dict[Slot, list[Attempt]] = {}
     for result in records:
         if (not isinstance(result, dict) or not isinstance(result.get("verdict"), str)
-                or result["verdict"] not in VERDICTS):
-            raise EvalError("Imported record must contain a verdict of pass, fail, pending, verification_error, or infra_error")
+                or result["verdict"] not in VERDICTS or result["verdict"] == "pending"):
+            raise EvalError("Imported record must contain a verdict of pass, fail, verification_error, or infra_error")
         if result.get("manifest_fingerprint", manifest["fingerprint"]) != manifest["fingerprint"]:
             raise EvalError("Imported record refers to a different manifest")
         slot = known_slot(manifest, result.get("task_id"), result.get("candidate_id"), result.get("repeat"))
@@ -126,34 +125,3 @@ def import_results(run_dir: Path, manifest: dict, envelope_path: Path) -> int:
             destination.parent.mkdir(parents=True, exist_ok=True)
             source.rename(destination)
     return len(planned)
-
-
-def judge(
-    run_dir: Path, manifest: dict, slot: Slot, verdict: str, reason: str | None, files: list[Path],
-) -> None:
-    attempts = read_attempts(run_dir, manifest, slot)
-    if not attempts or attempts[-1].verdict != "pending":
-        raise EvalError("Manual judgment requires a pending trial")
-    attempt = attempts[-1]
-    sources = []
-    for path in files:
-        path = path.resolve()
-        if not path.is_file():
-            raise EvalError(f"Judgment evidence must be a file: {path}")
-        sources.append((path, path_digest(path)))
-    evidence = attempt.path / f"judgment-evidence-{uuid4().hex[:8]}"
-    evidence.mkdir()
-    names = []
-    for index, (path, digest) in enumerate(sources, 1):
-        name = evidence / f"{index}-{path.name}"
-        copy_pinned(path, name, digest)
-        names.append(name.relative_to(attempt.path).as_posix())
-    judgment = {
-        **record_identity(manifest, slot, attempt.record["attempt"]),
-        "source": "manual",
-        "verdict": verdict,
-        "reason": reason,
-        "judged_at": now(),
-        "evidence": names,
-    }
-    write_json(attempt.path / "judgment.json", judgment)

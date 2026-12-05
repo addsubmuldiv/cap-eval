@@ -44,7 +44,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | --- | --- | --- |
 | **`candidates`** | 必填，非空列表 | 被评测对象列表，见下文候选字段 |
 | **`tasks`** | 必填，对象 | `directory` 自动发现，`entries` 显式配置或覆盖，`file` 引用外部题库 YAML |
-| **`verifier`** | 默认验收对象（也可逐题指定） | 选择 `kind: script / agent / manual / benchflow` |
+| **`verifier`** | 默认验收对象（也可逐题指定） | 选择 `kind: script / agent / benchflow` |
 | `profile` | 可选，`default` | 继承全局默认环境；没有全局配置文件则使用内置 `local-auto`；`none` 禁止继承 |
 | `reference` | 可选候选 ID | 指定单次报告里以谁作为对比基准，不影响执行 |
 | `harness` / `model` | `auto` / `auto` | 原生 CLI 和请求模型；可由 Profile 或单候选覆盖 |
@@ -105,13 +105,13 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 
 | 字段 | 用途 |
 | --- | --- |
-| `kind` | `script`、`agent`、`manual`、`benchflow`；项目默认必填，单题沿用同类型时可省略 |
+| `kind` | `script`、`agent`、`benchflow`；项目默认必填，单题沿用同类型时可省略 |
 | `path` / `command` | `script` 二选一：Python 脚本路径或任意验收命令数组；需写出结构化判决 JSON |
 | `rubric` | `agent` 验收标准文件（必填） |
 | `tools` | `agent` 可选，名称到检查脚本路径的映射（启用“先脚本后 Agent”混合验收） |
 | `skills` | `agent` 可选，验收专用 Skill 路径列表 |
 | `agent` / `model` / `runtime` / `usage` | Agent 验收使用的 CLI、模型、运行环境与计费设置，默认继承 Profile |
-| `manual` / `benchflow` | 只需声明 `kind` |
+| `benchflow` | 只需声明 `kind` |
 
 详细契约见 [验收机制指南](verification.md)。
 
@@ -181,6 +181,5 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | `usage` | 日志格式、日志文件 | `--provider`、`--model`、`--model-alias REPORTED=ACTUAL`、`--price-tier`、`--cache-write-ttl`、`--billing`、`--partial`、`--prices`、`-o` |
 | `freeze-prices` | LiteLLM 价目文件 | `--model`（可重复）、`--as-of YYYY-MM-DD`、`-o/--output` 必填 |
 | `import` | 运行目录、结果 JSON | 向 `--prepare-only` 建好的目录导入外部运行结果 |
-| `judge` | 运行目录 | `--task`、`--candidate`、`--repeat`、`--verdict pass\|fail`、`--evidence` 必填，可选 `--reason` |
 
 归档目录结构、指标解读与跨运行对比规则见 [CLI 参考、报告与对比](cli-and-reports.md)，命令占位符与环境变量见 [命令契约](configuration.md#三命令契约占位符与环境变量)。

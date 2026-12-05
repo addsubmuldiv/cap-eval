@@ -672,12 +672,12 @@ def resolve_verifiers(config, tasks, base, sandbox, check, *, unified, credentia
                 spec = verifier_spec(task.pop("_verifier_spec"), label, unified=True)
             if spec is None:
                 if not any(i["field"] == "verifier" and i["severity"] == "error" for i in check.issues):
-                    raise EvalError("Specify a verifier with kind: script, agent, manual, or benchflow.")
+                    raise EvalError("Specify a verifier with kind: script, agent, or benchflow.")
                 continue
             backend = (task or {}).get("backend", "command")
             kind = spec["kind"]
             if (kind == "benchflow") != (backend == "benchflow"):
-                raise EvalError("BenchFlow tasks require verifier.kind: benchflow; other tasks use script, agent or manual.")
+                raise EvalError("BenchFlow tasks require verifier.kind: benchflow; other tasks use script or agent.")
             value = inherited_reviewer(spec, config, runtime) if kind == "agent" and unified else {k: v for k, v in spec.items() if k != "kind"}
             saved = previous.get((task or {}).get("id"), {}) if kind == "agent" else {}
             prior = {"agent": saved.get("agent"), "credential_mode": archived_credential_mode(saved)} if saved else None
@@ -941,7 +941,7 @@ def verifier_description(task):
             return "script", f"script · {Path(argv[0]).name}"
         executable = "python" if argv[0] == "{python}" else Path(argv[0]).name
         return "command", f"command · {executable}"
-    return "manual", "manual"
+    return None, "—"
 
 
 def describe_task_verifiers(check):

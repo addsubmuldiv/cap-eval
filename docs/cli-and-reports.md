@@ -33,7 +33,6 @@
 | `cap-eval usage` | 解析单次试验的原生日志并可选估算费用 | `cap-eval usage claude-code out.jsonl --prices official` |
 | `cap-eval freeze-prices` | 从本地 LiteLLM 价目文件提取指定模型并锁定快照 | `cap-eval freeze-prices catalog.json --model foo --as-of 2026-12-01 -o prices.json` |
 | `cap-eval import` | 向 `--prepare-only` 创建的归档导入外部结果 | `cap-eval import runs/ext results.json` |
-| `cap-eval judge` | 为 `pending` 试验录入人工验收结论与证据 | `cap-eval judge runs/v1 --task t1 --candidate wf --repeat 1 --verdict pass --evidence note.md` |
 
 ### `run` 与 `auto` 常用参数
 
@@ -161,7 +160,7 @@ cap-eval compare \
 
 ### 退出码一览与验收异常（`verification_error`）
 
-- **`0`**：流程正常结束。候选是 `pass` 还是 `fail`，或者处于人工待确认 `pending`，都属于正常评测结果。
+- **`0`**：流程正常结束，选定范围内至少有一条 `pass` 或 `fail`。仅准备归档的 `--prepare-only` 完成后也返回 `0`。
 - **`1`**：配置文件写错、命令参数有误或系统执行出错。
 - **`2`**：`run` / `auto` 选定范围内的所有试验全是 `verification_error`、`infra_error` 或缺失，没有任何有效判决（已生成的报告仍会保留）；或者 `compare` 严格可比证据不足。
 - **什么是 `verification_error`**：指的是**验收脚本/验收器本身**崩溃、超时或没写出合法的结果文件。框架不会把它算成候选失败，也不会自动重跑候选，而是直接在终端打印错误日志尾部和完整路径，方便你先修验收脚本。只有在发生环境或网络故障（`infra_error`）时，才会按策略自动重试。

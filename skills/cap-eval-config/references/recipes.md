@@ -60,7 +60,7 @@ verifier:
 | 固定读取 `request.md` | 原命令 + `prompt_file: request.md`，不覆盖初始同名文件 |
 | 读取原有 `TASK_FILE`、`OUTPUT_DIR` | 原命令 + `env: {TASK_FILE: "{prompt}", OUTPUT_DIR: "{workspace}"}` |
 
-下面是固定读取 request.md 的 Workflow；普通题用共享脚本，特殊题改用自己的脚本，另有一道目录外的题等待人工验收。各路径依然相对于主 eval.yaml。
+下面是固定读取 request.md 的 Workflow；普通题用共享脚本，特殊题改用自己的脚本，目录外的题沿用共享验收脚本。各路径依然相对于主 eval.yaml。
 
 ```yaml
 profile: none
@@ -80,8 +80,6 @@ tasks:
     external:
       prompt: ../dataset/external.md
       workspace: ../dataset/input
-      verifier:
-        kind: manual
 verifier:
   kind: script
   path: ./verify.py

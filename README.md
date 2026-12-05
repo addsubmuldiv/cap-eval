@@ -132,7 +132,6 @@ cap-eval run
 | `skill` | 对比 Skill 和同一个裸 Agent（也可顺便加 Workflow） |
 | `agent` | 本机或容器内用独立 Agent 自动做代码/质量验收 |
 | `hybrid` | 先跑自动化脚本检查，通过后再让 Agent 验收 |
-| `manual` | 人工验收，运行后报告里会给出 `judge` 录入命令 |
 
 更多说明见 [模板指南](cap_eval/templates/README.md) 和 [可运行示例](examples/README.md)。
 
@@ -192,7 +191,7 @@ cap-eval usage claude-code out.jsonl --prices official    # 解析单次原生�
 **如果验收脚本自己报错了怎么办？**
 不用担心被误判成候选失败：当验收脚本崩溃、超时或没写出合法结果文件时，这一轮会记为 `verification_error`（验收异常），**不会**把候选判负，也不会白白重跑候选。终端会直接打印报错尾部和完整日志路径。修好验收脚本后，换一个新的 `-o` 输出目录重新跑即可。
 
-如果选定范围内的所有试验全是异常或缺失（没有产生任何有效 `pass`/`fail`），`run` 会返回退出码 `2` 提醒你；只要正常完成验收（哪怕候选全部 `fail`）或处于人工待验收（`pending`），都算流程正常完成（退出码 `0`）。
+如果选定范围没有产生有效的 `pass` 或 `fail`，`run` 会返回退出码 `2`。只要出现有效判决，哪怕候选全部 `fail`，评测流程也会返回退出码 `0`。
 
 ---
 
@@ -228,7 +227,7 @@ flowchart LR
 | [统一项目配置指南](docs/configuration.md) | 候选、题库与验收写法，单题扩展、环境变量、占位符与黑盒接入 |
 | [参数参考](docs/parameters.md) | 全部 YAML 字段的必填项、默认值与 CLI 命令行参数表 |
 | [全局环境配置（Profile）](docs/software-profiles.md) | 把模型、账号、机器和镜像从项目配置中抽离，多项目复用 |
-| [验收机制指南](docs/verification.md) | 脚本自动验收、独立验收 Agent、`judge` 人工复核与 `import` 外部导入 |
+| [验收机制指南](docs/verification.md) | 脚本自动验收、独立验收 Agent 与 `import` 外部导入 |
 | [运行环境、多机与动态分卡](docs/runtime-and-scheduling.md) | 本机进程 vs Docker 隔离、SSH 多机认证、GPU/NPU 探测与自动分卡 |
 | [Token 用量与费用核算](docs/usage-and-pricing.md) | 本地 API 代理、11 种原生日志格式、Claude Code 接入第三方渠道、价格表 |
 | [CLI 参考、报告与对比](docs/cli-and-reports.md) | 子命令用法、归档目录结构、指标解读、复用基线与 `compare` 核对 |

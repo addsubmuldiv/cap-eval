@@ -541,6 +541,10 @@ with urllib.request.urlopen(urllib.request.Request(url, b"{}", headers), timeout
     response.read()
 pathlib.Path(os.environ["CAP_EVAL_USAGE_FILE"]).write_text('{"source":"candidate","coverage":"complete","by_model":{}}')
 ''')
+    (tmp_path / "verify.py").write_text(
+        "import os, pathlib\npathlib.Path(os.environ['CAP_EVAL_VERDICT_FILE']).write_text('{\"verdict\":\"pass\"}')\n",
+        encoding="utf-8",
+    )
     config = tmp_path / "eval.yaml"
     config.write_text(f'''schema_version: 1
 model: demo
@@ -556,7 +560,7 @@ tasks:
   - id: measure
     prompt: prompt.md
     workspace: start
-    verifier: null
+    verifier: ["{{python}}", "{{root}}/verify.py"]
 ''')
     payload = {"model": "demo", "status": "completed", "usage": {"input_tokens": 5, "output_tokens": 2}}
     if mode == "gemini-relay":

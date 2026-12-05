@@ -133,9 +133,9 @@ def verifier_spec(value, label="verifier", *, unified):
     spec = mapping(value, label)
     kind = spec.get("kind")
     fields = {"script": {"path", "command"}, "agent": {"agent", "rubric", "skills", "tools", "model", "usage", "runtime"},
-              "manual": set(), "benchflow": set()}
+              "benchflow": set()}
     if not isinstance(kind, str) or kind not in fields:
-        raise EvalError(f"{label}.kind must be script, agent, manual, or benchflow")
+        raise EvalError(f"{label}.kind must be script, agent, or benchflow")
     reject_fields(spec, {"kind", *fields[kind]}, label)
     if kind == "script" and (("path" in spec) == ("command" in spec)):
         raise EvalError(f"{label} requires exactly one of path or command")

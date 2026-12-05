@@ -243,6 +243,40 @@ def test_configured_agent_authors_markdown_from_template_and_report_data(tmp_pat
     assert read_json(run / "report.json")["matrix"][0]["results"]["good"]["verdict"] == "pass"
 
 
+def test_report_author_accepts_data_and_markdown_over_384_kib(tmp_path, monkeypatch):
+    from cap_eval.reporting import author
+    from cap_eval.reporting.report import trial_overview_markdown
+
+    matrix = [{"task_id": "one", "repeat": i, "results": {"candidate": {
+        "verdict": "fail", "failure": {"summary": "Unmet requirement. " * 90},
+    }}} for i in range(1, 251)]
+    report = {"task_count": 1, "repeats": len(matrix), "model": "test",
+              "matrix": matrix, "candidates": [], "comparisons": []}
+    content = "# Report\n\n## 候选结果\n" + "\n".join(trial_overview_markdown(report))
+    content += "\n\n## 失败与异常详情\n"
+    assert len(content.encode("utf-8")) > 384 * 1024
+    monkeypatch.setattr(author, "agent_message", lambda *args: ("print('renderer')\n", {}))
+
+    def docker(argv, files, context, phase, timeout, **options):
+        assert (context.workspace / "report.json").stat().st_size > 384 * 1024
+        (context.attempt_dir / "verifier.stdout.log").write_text(content, encoding="utf-8")
+        return {"status": "exited", "returncode": 0}
+
+    monkeypatch.setattr(command_sandbox, "run_docker_phase", docker)
+    profile = {"image": "sha256:" + "a" * 64, "timeout": 30}
+    assert author.write_agent_report(report, tmp_path, profile).read_text(encoding="utf-8") == content
+
+
+def test_failure_analysis_preserves_tail_and_line_numbers_for_large_logs(tmp_path):
+    from cap_eval.execution.failure_analysis import MAX_LOG_BYTES, excerpts
+
+    log = tmp_path / "verifier.stderr.log"
+    log.write_bytes((b"noise" * 100 + b"\r\n") * 2500 + b"final error\r\n")
+    assert log.stat().st_size > MAX_LOG_BYTES
+    lines = excerpts(tmp_path, {})["verifier.stderr.log"]
+    assert len(lines) == 48 and lines[2501] == "final error"
+
+
 def test_bad_archived_diagnostics_do_not_break_report(tmp_path):
     config = sample(tmp_path)
     run = tmp_path / "run"
@@ -256,7 +290,7 @@ def test_bad_archived_diagnostics_do_not_break_report(tmp_path):
     assert row["diagnostics"] == {"first_pass": False}
 
 
-def test_report_agent_stops_after_three_invalid_drafts_and_keeps_json(tmp_path, monkeypatch):
+def test_report_agent_stops_after_three_invalid_drafts_and_writes_standard_report(tmp_path, monkeypatch):
     from cap_eval.reporting import author
 
     config = sample(tmp_path)
@@ -274,11 +308,13 @@ def test_report_agent_stops_after_three_invalid_drafts_and_keeps_json(tmp_path, 
     monkeypatch.setattr(author, "agent_message", invalid_draft)
     monkeypatch.setattr(author, "run_report_script", lambda *args: ("# Bad report\n", {}), raising=False)
     assert main(["report", str(run), "-o", str(out), "--agent", "codex", "--image",
-                 "sha256:" + "a" * 64, "--model", "test"]) == 1
+                 "sha256:" + "a" * 64, "--model", "test"]) == 0
     assert len(prompts) == 3
     assert read_json(out / "report.json")["matrix"][0]["results"]["good"]["verdict"] == "pass"
     assert (out / "report.md").read_text(encoding="utf-8") == "# Earlier report\n"
-    assert not (out / "report-2.md").exists()
+    latest = (out / "report-latest.md").read_text(encoding="utf-8")
+    assert (out / "report-2.md").read_text(encoding="utf-8") == latest
+    assert "| Trend |" in latest and "3.00 → 2.00" in latest
     assert len(read_json(out / "report-author-error.json")["attempts"]) == 3
 
 
@@ -325,6 +361,27 @@ def test_author_facts_distinguish_partial_estimate_from_platform_reported_paymen
     assert facts["reported"] == reported
 
 
+def test_agent_markdown_keeps_more_than_five_custom_columns():
+    from cap_eval.reporting.author import author_material, validate_draft
+
+    report = {
+        "task_count": 1, "repeats": 1, "model": "test", "candidates": [], "comparisons": [],
+        "metric_layouts": {"demo": {
+            "report_columns": [{"label": "Trend", "pair": ["start", "end"], "format": ".2f"}],
+            "metric_order": ["start", "end", "accuracy", "loss", "speedup", "errors", "samples"],
+            "metric_display": {"accuracy": {"format": ".1f", "unit": "%"}},
+        }},
+        "matrix": [{"task_id": "demo", "repeat": 1, "results": {"example": {
+            "verdict": "pass",
+            "metrics": {"start": 2, "end": 1.5, "accuracy": 95, "loss": 0.4, "speedup": 1.5, "errors": 0},
+        }}}],
+    }
+    template, headers, facts = author_material(report)
+    assert headers[10:] == ["Trend", "accuracy", "loss", "speedup", "errors", "samples"]
+    row = "| demo | 1 | example | pass | — | — | — | — | — | — | 2.00 → 1.50 | 95.0% | 0.4 | 1.5 | 0 | — |\n"
+    validate_draft(template + row, template, headers, facts)
+
+
 def test_validator_rejects_wrong_money_and_accepts_ordinary_markdown_escaping():
     from cap_eval.reporting.author import validate_draft
     from cap_eval.storage import EvalError
@@ -333,7 +390,7 @@ def test_validator_rejects_wrong_money_and_accepts_ordinary_markdown_escaping():
     template = "# Report\n## 逐试验指标一览\n| 任务 | 轮次 | 候选 | 结果 | 折算金额 |\n| --- | --- | --- | --- | --- |\n"
     facts = {"rows": [{"task": "demo_task", "repeat": 1, "candidate": "raw", "verdict": "pass", "failure": None,
                        "usage": {"estimated_total": {"USD": "4.20"}, "pricing_coverage": "complete"}}],
-             "metric_layout": {}, "fold_metric_columns": False}
+             "metric_layout": {}}
     cells = r"| demo\_task | 1 | raw | **pass** | USD 4.20 |"
     validate_draft(template + cells, template, headers, facts)
     with pytest.raises(EvalError):

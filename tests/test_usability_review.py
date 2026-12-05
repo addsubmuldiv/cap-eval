@@ -236,7 +236,7 @@ def test_multiple_repeats_distinguish_reliability_from_any_pass(tmp_path):
     assert "第 1 名" not in text and "第 2 名" not in text
 
 
-def test_large_report_groups_repeated_failures_and_previews_metrics(tmp_path, capsys):
+def test_large_report_groups_repeated_failures_and_keeps_all_measured_metrics(tmp_path, capsys):
     path = demo(tmp_path / "demo")
     task = path.parent / "tasks" / "count-words"
     for i in range(25):
@@ -255,8 +255,8 @@ def test_large_report_groups_repeated_failures_and_previews_metrics(tmp_path, ca
     assert text.count("Expected 3 words, got 1") == 1
     assert "fail，26 个试次" in text and "另 14 个试次" in text
     assert text.count("原因见 F1") == 26
-    assert "共 52 条实测值" in text and "| line-count-control | reported_count | 26 |" in text
-    assert text.count("指标：reported\\_count=1") == 26
+    assert text.count("| reported\\_count |") == 52
+    assert "| words-24 | 1 | line-count-control | reported\\_count | 1 |" in text
     assert "words-24/line-count-control/1/attempt-0001/record.json" in text
     assert "candidate.stderr.log" in text
     from cap_eval.reporting.crossrun import compare_runs, comparison_markdown

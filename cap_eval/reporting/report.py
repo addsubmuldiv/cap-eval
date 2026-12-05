@@ -11,6 +11,7 @@ from ..execution.failure_analysis import saved_analysis
 from math import inf
 from pathlib import Path, PurePosixPath
 import re
+import sys
 
 from .conditions import assess, task_conditions, usage_models
 from ..accounting.pricing import cost_change, summarize_pricing
@@ -956,10 +957,6 @@ def timing_status_is_in_detail(timing, detail):
     return type(code) is int and code != 0 and f"候选退出码 {code}" in detail
 
 
-METRIC_DETAIL_LIMIT = 48
-TRIAL_METRIC_PREVIEW = 4
-
-
 def numeric_metrics(result):
     return [(key, val) for key, val in result.get("metrics", {}).items() if type(val) in (int, float)]
 
@@ -969,22 +966,28 @@ def metrics_markdown(report):
                for arm, r in row["results"].items() for key, val in numeric_metrics(r)]
     if not metrics:
         return []
-    lines = ["", "## 验收指标", ""]
-    if len(metrics) <= METRIC_DETAIL_LIMIT:
-        lines += ["| 任务 | 轮次 | 候选 | 指标 | 实测值 |", "| --- | ---: | --- | --- | ---: |"]
-        lines.extend(f"| {t} | {i} | {a} | {table_value(k)} | {v:g} |" for t, i, a, k, v in metrics)
-        return lines
-    groups = defaultdict(list)
-    for task, repeat, arm, key, value in metrics:
-        groups[arm, key].append((task, repeat, value))
-    lines += [f"共 {len(metrics)} 条实测值。逐题表列出每个试次的前 {TRIAL_METRIC_PREVIEW} 项指标。仅按候选和指标名汇总记录条数，"
-              "每组预览前 3 条，不合并不同题目的实测数值。完整逐题指标见 [report.json](report.json) 的 matrix。",
-              "", "| 候选 | 指标 | 实测条数 | 题目/轮次：实测值（示例） |", "| --- | --- | ---: | --- |"]
-    for (arm, key), values in list(groups.items())[:METRIC_DETAIL_LIMIT]:
-        examples = "；".join(f"{table_value(task)} #{repeat}：{value:g}" for task, repeat, value in values[:3])
-        lines.append(f"| {table_value(arm)} | {table_value(key)} | {len(values)} | {examples} |")
-    if len(groups) > METRIC_DETAIL_LIMIT:
-        lines.append(f"另 {len(groups) - METRIC_DETAIL_LIMIT} 组指标见 report.json。")
+    lines = ["", "## 验收指标", "", "| 任务 | 轮次 | 候选 | 指标 | 实测值 |", "| --- | ---: | --- | --- | ---: |"]
+    lines.extend(f"| {table_value(task)} | {repeat} | {table_value(arm)} | {plain_cell(key)} | {value:g} |"
+                 for task, repeat, arm, key, value in metrics)
+    return lines
+
+
+def trial_overview_markdown(report):
+    from .author import OVERVIEW, author_material
+    from .overview import overview_values
+
+    _, headers, facts = author_material(report)
+    lines = ["", OVERVIEW, "", "| " + " | ".join(headers) + " |",
+             "| " + " | ".join("---" for _ in headers) + " |"]
+    for row in facts["rows"]:
+        values = overview_values(row, facts)
+        if failure := row["failure"]:
+            summary = failure.get("summary")
+            analysis = (failure.get("analysis") or {}).get("summary")
+            values["失败原因"] = " · ".join(filter(None, (summary, analysis)))
+        cells = [row["task"], row["repeat"], row["candidate"], row["verdict"]]
+        cells.extend(values.get(header, "—") for header in headers[4:])
+        lines.append("| " + " | ".join(map(plain_cell, cells)) + " |")
     return lines
 
 
@@ -1062,8 +1065,6 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
         for index, (group, entries) in enumerate(groups.items(), 1):
             if len(entries) > 1:
                 repeated_reasons[group] = f"{prefix}{index}"
-    compact_metrics = sum(len(numeric_metrics(r)) for row in report["matrix"]
-                          for r in row["results"].values()) > METRIC_DETAIL_LIMIT
     lines += ["", "## 任务和轮次", "", "| 任务 | 轮次 | " + " | ".join(row["id"] for row in candidates) + " |",
               "| --- | ---: | " + " | ".join("---" for _ in candidates) + " |"]
     for row in report["matrix"]:
@@ -1092,11 +1093,6 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
                 verdict += " · " + plain_cell(detail)
             if result["verdict"] == "pending" and result.get("workspace"):
                 verdict += f" · [交付物]({result['workspace']}/)"
-            if compact_metrics and (values := numeric_metrics(result)):
-                verdict += " · 指标：" + "；".join(plain_cell(f"{key}={value:g}")
-                                               for key, value in values[:TRIAL_METRIC_PREVIEW])
-                if len(values) > TRIAL_METRIC_PREVIEW:
-                    verdict += f"（另 {len(values) - TRIAL_METRIC_PREVIEW} 项见 report.json）"
             results.append(verdict)
         lines.append(f"| {row['task_id']} | {row['repeat']} | " + " | ".join(results) + " |")
 
@@ -1107,21 +1103,6 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
     if verification_errors:
         lines += ["", "## 验收错误", "", "这些试次未得到有效判决，不计为候选失败，也不自动重试候选。", ""]
         lines += failure_groups_markdown(verification_errors, prefix="V")
-    pending = next(((row["task_id"], arm, row["repeat"], result) for row in report["matrix"]
-                    for arm, result in row["results"].items() if result["verdict"] == "pending"), None)
-    if pending:
-        task_id, arm, repeat, result = pending
-        command_dir = str(run_dir.resolve()) if run_dir is not None else "<run-dir>"
-        lines += ["", "## 待人工验收", "", f"以 {task_id}/{arm} 第 {repeat} 轮为例："]
-        if workspace := result.get("workspace"):
-            lines.append(f"- 交付物目录：[workspace]({workspace}/)")
-        else:
-            lines.append("- 未发现已归档的交付物目录，请先查看原始记录及其证据。")
-        if record := result.get("record"):
-            lines.append(f"- [原始记录]({record})")
-        lines += ["", "先检查交付物，将证据写入 review-notes.md（替换为实际证据路径），按真实结果选择 pass 或 fail：", "",
-                  "```sh", f'cap-eval judge "{command_dir}" --task {task_id} --candidate {arm} --repeat {repeat} --verdict pass --evidence review-notes.md',
-                  "```", "", "judge 会自动更新 report-latest.md，打开最新报告即可。" if run_dir is not None else "将 <run-dir> 替换为本次运行目录；judge 会自动更新 report-latest.md。"]
     if report["repeats"] > 1:
         lines += ["", "## 重复试验", "", "平均通过率只统计每一轮都完成验收的题目。", "",
                   "| 候选 | 完整验收题数 | 平均逐题通过率 | 每轮均通过题数 | 既有通过又有失败的题数 |",
@@ -1197,6 +1178,8 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
             if show_cache:
                 lines += ["", "已测命中率为缓存读取 token 除以缓存明细已测输入 token。"]
         lines += efficiency_markdown((c["id"], c["all_attempts"], c["passed_usage"]) for c in candidates)
+    if any(report.get("metric_layouts", {}).values()):
+        lines += trial_overview_markdown(report)
     lines += metrics_markdown(report)
     if show_model:
         lines += pricing_markdown(report)
@@ -1234,12 +1217,11 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
         conclusion = "\n".join(decision_markdown(report["single_run_decision"]))
         try:
             authored = write_agent_report(report, destination, report_agent_profile(author))
-        except (EvalError, OSError, ValueError):
-            write_text(latest, "# CapEval report\n\nAgent report generation failed. Raw results: report.json.\n" + conclusion + "\n")
-            raise
-        title, _, body = authored.read_text(encoding="utf-8").rstrip().partition("\n")
-        write_text(latest, title + "\n" + conclusion + "\n" + body + "\n")
-        return authored
+            title, _, body = authored.read_text(encoding="utf-8").rstrip().partition("\n")
+            write_text(latest, title + "\n" + conclusion + "\n" + body + "\n")
+            return authored
+        except (EvalError, OSError, ValueError) as error:
+            print(f"cap-eval: report Agent failed; using standard Markdown: {error}", file=sys.stderr)
     markdown_path, _ = next_report_paths(destination)
     rendered = markdown(report, run_dir)
     write_text(markdown_path, rendered)

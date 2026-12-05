@@ -8,7 +8,7 @@
 
 ## 目录
 
-- [三种验收方式对比](#三种验收方式对比)
+- [验收方式对比](#验收方式对比)
 - [一、脚本自动验收](#一脚本自动验收)
   - [最小验收脚本示例](#最小验收脚本示例)
   - [判决状态与可信度](#判决状态与可信度)
@@ -18,19 +18,17 @@
   - [严格 Docker 模式配置示例](#严格-docker-模式配置示例)
   - [执行流程](#执行流程)
   - [计量与对比注意事项](#计量与对比注意事项)
-- [三、人工录入与外部导入](#三人工录入与外部导入)
-  - [为 `pending` 试验录入人工结论](#为-pending-试验录入人工结论)
+- [三、外部结果导入](#三外部结果导入)
   - [导入外部运行结果](#导入外部运行结果)
 
 ---
 
-## 三种验收方式对比
+## 验收方式对比
 
 | 验收方式 | 适用场景 | 运行环境 | 判决产出 |
 | --- | --- | --- | --- |
 | **脚本自动验收** | 单测、输出比对、静态检查、短训指标门禁 | 本机或 Docker | 脚本写入 `CAP_EVAL_VERDICT_FILE` |
 | **独立验收 Agent** | 代码审查、架构/风格评估、测试 + 人工标准结合 | 可信本机开发或 Linux Docker | 必过工具 + 独立审查 Agent |
-| **人工录入 / 外部导入** | 需要人工复核的 `pending` 试验或外部系统结果 | 离线 CLI | `cap-eval judge` / `cap-eval import` |
 
 ---
 
@@ -76,8 +74,8 @@ Path(os.environ["CAP_EVAL_VERDICT_FILE"]).write_text(
 
 - **`pass` / `fail`**：有效验收结果，计入通过率分母。
 - **`infra_error`**：环境或网络故障（或验收器显式报告的可恢复环境错误），不计入通过率分母，会按重试策略自动重跑。
-- **`verification_error`**：验收脚本本身崩溃、超时或没写出合法结果文件，**不算候选失败，也不重跑候选**（终端和报告会给出日志路径方便排查）。
-- **`pending`**：待人工复核，后续通过 `cap-eval judge` 补录最终结果。
+- **`verification_error`**：验收器崩溃、超时或未产出有效判决，例如脚本没写出合法结果文件，或验收 Agent 的证据引用无效。这个状态**不算候选失败，也不重跑候选**。终端和报告会给出日志路径。
+- **`pending`**：历史归档的待判状态，仅供查看。
 - **`evidence_trust`**：验收器可标注证据来源为 `independent`（独立验算）、`mixed` 或 `cooperative`（依赖候选自身回执）。
 
 ### 隔离与防篡改规则
@@ -137,9 +135,9 @@ flowchart LR
     B -->|任一必过检查失败| C["直接判定 fail"]
     B -->|全部通过| D["阶段 2：独立只读容器启动验收 Agent"]
     D --> E["读取只读交付物 + 工具回执 + 私有 rubric"]
-    E --> F{"证据是否充分?"}
-    F -->|充分| G["判定 pass / fail（附文件行号或 tool:tests 引用）"]
-    F -->|不足| H["记为 pending 等待人工复核"]
+    E --> F{"是否返回带有效证据的 pass / fail?"}
+    F -->|是| G["记录判决与证据引用"]
+    F -->|否| H["记录 verification_error"]
 ```
 
 ### 计量与对比注意事项
@@ -149,23 +147,7 @@ flowchart LR
 
 ---
 
-## 三、人工录入与外部导入
-
-人工验收使用 `verifier: {kind: manual}`，运行后结果为 `pending`。
-
-### 为 `pending` 试验录入人工结论
-
-```sh
-cap-eval judge runs/my-eval \
-  --task task-01 \
-  --candidate workflow \
-  --repeat 1 \
-  --verdict pass \
-  --evidence ./review-notes.md \
-  --reason "Verified edge case handling manually"
-```
-
-可多次传入 `--evidence` 附加多份证据文件；录入后会刷新运行目录中的 `report.json`，并输出本次 Markdown 报告的路径，旧 Markdown 会保留。
+## 三、外部结果导入
 
 ### 导入外部运行结果
 

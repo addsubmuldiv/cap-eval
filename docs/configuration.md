@@ -172,7 +172,8 @@ tasks:
       prompt: ../dataset/special/prompt.md
       workspace: ../dataset/special/input
       verifier:
-        kind: manual
+        kind: script
+        path: ./verify-special.py
 ```
 
 - 新增目录外题目时 `prompt` 必填；省略 `workspace` 会创建空工作区。
@@ -190,7 +191,6 @@ tasks:
 | --- | --- | --- |
 | `script` | `path: ./verify.py` 或 `command: [program, ...]` | 用脚本自动检查输出或跑单测 |
 | `agent` | `rubric: ./acceptance.md`；可选 `tools` 和 `skills` | 用独立 Agent 审查代码；配了 `tools` 即“先脚本后 Agent”混合验收 |
-| `manual` | 只写 `kind` | 等待人工运行 `cap-eval judge` 录入结果 |
 | `benchflow` | 只写 `kind` | 使用 BenchFlow 题包自带验收 |
 
 Agent 验收的 CLI、模型和计费默认继承 Profile，也可在 `verifier` 里直接写 `agent`、`model`、`runtime` 和 `usage`。详细规则见 [验收机制指南](verification.md)。
@@ -249,6 +249,8 @@ report_agent:
 1. `cap-eval check` 会提前检查报表用的镜像、执行机和 API 凭证是否就绪。
 2. 评测跑完后，框架先保存标准 `report.json`，再让 `report_agent` 编写生成 Markdown 的 Python 脚本。
 3. 框架在**断网的容器**里运行该脚本并填入真实数据，同时自动校验章节、表头、行列和数值是否准确；算错会打回修改（最多重试 2 次）。
+
+如果报表脚本执行失败或最终校验未通过，CapEval 会用同一份实测结果生成普通 Markdown 报告。
 
 ---
 

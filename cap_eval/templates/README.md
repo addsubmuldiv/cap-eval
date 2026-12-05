@@ -12,7 +12,6 @@
 | `skill` | Skill 与同一个裸 Agent 的对比 |
 | `agent` | 独立 Agent 根据验收标准判断结果 |
 | `hybrid` | 先运行脚本检查，再由 Agent 验收 |
-| `manual` | 人工验收，按报告中的 `cap-eval judge` 命令录入 |
 
 进入项目目录执行 `cap-eval check`、`cap-eval run`，然后打开终端提示的 `report-latest.md`。添加题目请新建 `tasks/<id>/prompt.md`，单题扩展使用 `task.yaml` 或 `tasks.entries.<id>`。比较 Skill 时直接填 `kind: skill` 的 `path`，可加 `kind: agent` 作为裸 Agent（默认 ID 为 `raw-agent`）。纯离线模板的 `profile: none` 禁止继承全局环境；引入模型后可删除它或改为 `profile: default`。详见 [配置指南](../../docs/configuration.md) 与 [验收机制](../../docs/verification.md)。
 

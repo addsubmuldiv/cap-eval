@@ -348,7 +348,8 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         installation = read_json(context.attempt_dir / "skill-installation.json")
     if installation:
         result["activation"] = skill_activation(installation, execution["argv"], context.attempt_dir / "candidate.stdout.log")
-    reported_infra_error = not candidate.get("prompt_stdin") and execution["status"] == "exited" and execution["returncode"] == 70
+    reported_infra_error = (task.get("adapter") and not candidate.get("prompt_stdin")
+                            and execution["status"] == "exited" and execution["returncode"] == 70)
     if execution["status"] == "start_error" or reported_infra_error:
         execution.setdefault("failure_phase", "delivery")
         receipt = context.attempt_dir / "candidate-verdict.json"
@@ -356,7 +357,7 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         return {**result, "verdict": "infra_error", "reason": execution.get("reason") or detail.get("reason") or
                 "Candidate reported an infrastructure error"}
     if task["verifier"] is None and not task.get("reviewer"):
-        return {**result, "verdict": "pending", "reason": "Manual judgment required"}
+        return {**result, "verdict": "verification_error", "reason": "No automatic verifier is configured"}
 
     verifier_usage, verdict_path = phase_paths(context, "verifier")
     verifier_usage.unlink(missing_ok=True)

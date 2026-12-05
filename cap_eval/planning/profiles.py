@@ -223,7 +223,7 @@ def merge_config(project, override=None, *, path=None, task_collection=None, bas
         apply_credential(reviewer_defaults, reviewer_mode)
         if unified:
             # Retain defaults for task.yaml and per-task Agent verifiers, without
-            # turning script/manual verifiers or black-box Workflows into model clients.
+            # turning script verifiers or black-box Workflows into model clients.
             merged["_reviewer_defaults"] = reviewer_defaults
             native_usage = native_defaults.get("usage", {})
             merged["_native_usage"] = {**native_usage, **business.get("usage", {})} if isinstance(business.get("usage", {}), dict) else native_usage

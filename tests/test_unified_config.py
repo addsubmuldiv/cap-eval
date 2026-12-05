@@ -54,13 +54,13 @@ def test_same_unified_shape_supports_task_overrides(tmp_path):
     config.update(defaults={"timeout_seconds": 40, "verifier_timeout_seconds": 22}, repeats=2)
     config["tasks"]["entries"] = {"one": {"timeout_seconds": 33, "resources": ["gpu0"],
                                          "verifier": {"kind": "script", "command": ["python", "./other.py"]}},
-                                    "two": {"prompt": "./another.md", "verifier": {"kind": "manual"}}}
+                                    "two": {"prompt": "./another.md"}}
     path = write(tmp_path, config)
     m = load_plan(path).manifest
     one, two = m["tasks"]
     assert one["timeout_seconds"] == 33 and one["resources"] == ["gpu0"]
     assert one["verifier"] == ["{python}", "{root}/other.py"]
-    assert two["id"] == "two" and two["verifier"] is None
+    assert two["id"] == "two" and two["verifier"] == ["{python}", "{root}/verify.py"]
     assert m["timeout_seconds"] == 40 and m["verifier_timeout_seconds"] == 22 and m["repeats"] == 2
 
 
@@ -291,7 +291,7 @@ def test_legacy_native_projects_and_unified_defaults_resume_same_manifest(tmp_pa
 
 def test_verifier_kind_change_does_not_resurrect_shared_script(tmp_path):
     config = fixture(tmp_path)
-    (tmp_path / "tasks/one/task.yaml").write_text("verifier: {kind: manual}\n", encoding="utf-8")
+    (tmp_path / "tasks/one/task.yaml").write_text("verifier: {kind: agent, rubric: rubric.md}\n", encoding="utf-8")
     config["tasks"]["entries"] = {"one": {"verifier": {"kind": "script"}}}
     check = quickstart.preflight(config, tmp_path)
     assert not check.plan

@@ -2,11 +2,11 @@ from pathlib import Path
 import pytest
 
 from cap_eval.cli import main
-from cap_eval.planning.config import load_mapping, load_plan
+from cap_eval.planning.config import load_mapping
 from cap_eval.planning.quickstart import preflight
 
 
-@pytest.mark.parametrize('template', ['script', 'agent', 'hybrid', 'manual'])
+@pytest.mark.parametrize('template', ['script', 'agent', 'hybrid'])
 def test_init_template(tmp_path, template):
     target = tmp_path / template
     assert main(['init', str(target), '--template', template]) == 0
@@ -15,8 +15,6 @@ def test_init_template(tmp_path, template):
     assert (target / 'workflow.py').is_file()
     if template == 'script':
         assert preflight(config, target, credentials=False).require_plan()
-    elif template == 'manual':
-        assert load_plan(target / 'eval.yaml').manifest['tasks'][0]['verifier'] is None
     else:
         assert config['verifier']['rubric'] == './acceptance.md'
         assert (target / 'acceptance.md').is_file()
@@ -26,9 +24,8 @@ def test_init_template(tmp_path, template):
     assert (target / 'eval.yaml').read_bytes() == original
 
 
-@pytest.mark.parametrize("template", ["script", "manual"])
-def test_default_path_and_scenario_report(tmp_path, monkeypatch, capsys, template):
-    assert main(["init", str(tmp_path / "eval"), "--template", template]) == 0
+def test_default_path_and_scenario_report(tmp_path, monkeypatch, capsys):
+    assert main(["init", str(tmp_path / "eval")]) == 0
     monkeypatch.chdir(tmp_path / "eval")
     assert main(["check"]) == 0
     assert main(["run", "-o", "output"]) == 0
@@ -38,7 +35,6 @@ def test_default_path_and_scenario_report(tmp_path, monkeypatch, capsys, templat
     assert "unknown-model" not in report
     assert "## 已观测模型用量" not in report
     assert "## 模型费用" not in report
-    assert ("cap-eval judge" in report) == (template == "manual")
 
 
 def test_missing_task_prompt_is_error(tmp_path):
@@ -209,20 +205,17 @@ print(json.dumps({'type':'turn.completed','model':'mock','usage':{'input_tokens'
 
 
 
-def test_manual_judgment_updates_latest_view(tmp_path, monkeypatch):
-    target = tmp_path / "manual"
-    assert main(["init", str(target), "--template", "manual"]) == 0
-    monkeypatch.chdir(target)
-    assert main(["run", "-o", "out"]) == 0
-    archive = Path("out/report.md").read_text(encoding="utf-8")
-    assert "cap-eval judge" in archive
-    assert "judge 会自动更新 report-latest.md" in archive
-    assert "交付物目录：[workspace]" in archive and "attempt-0001/workspace/" in archive
-    assert "attempt-0001/record.json" in archive
-    Path("review.md").write_text("Verified result.txt contains 3.", encoding="utf-8")
-    assert main(["judge", "out", "--task", "count-words", "--candidate", "workflow", "--repeat", "1", "--verdict", "pass", "--evidence", "review.md"]) == 0
-    assert "cap-eval judge" not in Path("out/report-latest.md").read_text(encoding="utf-8")
-    assert Path("out/report.md").read_text(encoding="utf-8") == archive
+def test_manual_template_command_and_new_config_are_rejected(tmp_path):
+    target = tmp_path / "eval"
+    with pytest.raises(SystemExit):
+        main(["init", str(target), "--template", "manual"])
+    with pytest.raises(SystemExit):
+        main(["judge", str(target)])
+    assert main(["init", str(target)]) == 0
+    config = target / "eval.yaml"
+    text = config.read_text(encoding="utf-8").partition("\nverifier:")[0]
+    config.write_text(text + "\nverifier: {kind: manual}\n", encoding="utf-8")
+    assert main(["check", str(config)]) == 1
 
 
 def test_crashing_verifier_reports_error_without_repeating_candidate(tmp_path, monkeypatch, capsys):

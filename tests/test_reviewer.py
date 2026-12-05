@@ -39,10 +39,14 @@ def configured(tmp_path, monkeypatch):
     ("fail", {}, "fail", ["candidate", "verifier"]),
     ("pass", {"verdict": "pass", "reason": "Implementation matches", "citations": ["answer.txt"]},
      "pass", ["candidate", "verifier", "reviewer"]),
+    ("pass", {"verdict": "fail", "reason": "Implementation misses the rubric", "citations": ["answer.txt"]},
+     "fail", ["candidate", "verifier", "reviewer"]),
+    ("pass", {"verdict": "pending", "reason": "Uncertain", "citations": ["answer.txt"]},
+     "verification_error", ["candidate", "verifier", "reviewer"]),
     ("pass", {"verdict": "pass", "reason": "Missing citation", "citations": ["absent.txt"]},
-     "pending", ["candidate", "verifier", "reviewer"]),
+     "verification_error", ["candidate", "verifier", "reviewer"]),
     ("pass", {"verdict": "pass", "reason": "Unverifiable line", "citations": ["answer.txt:999999"]},
-     "pending", ["candidate", "verifier", "reviewer"]),
+     "verification_error", ["candidate", "verifier", "reviewer"]),
 ])
 def test_agent_review_preserves_tool_gate_private_inputs_and_evidence(configured, monkeypatch, mandatory, message, expected, stages):
     root, config = configured
@@ -80,6 +84,7 @@ def test_agent_review_preserves_tool_gate_private_inputs_and_evidence(configured
             assert options["meter"]["metering"] == "openai-relay"
             prompt = context.prompt.read_text()
             assert "private rubric" in prompt and "private task criterion" in prompt
+            assert "verdict (pass or fail)" in prompt and "pending" not in prompt
             assert "public prompt" in prompt and "tests" in prompt
             assert "Use $candidate-only" not in prompt and "[CapEval trial" not in prompt
             assert "CAP_EVAL_CANDIDATE_ID" not in command_sandbox.phase_env(context, phase, timeout, None)
@@ -119,9 +124,9 @@ def test_private_rubric_in_candidate_inputs_is_rejected(configured):
 @pytest.mark.parametrize(("message", "expected"), [
     ("```json\n{verdict}\n```", "pass"),
     (" \n```\r\n{verdict}\r\n```\n", "pass"),
-    ("Explanation\n```json\n{verdict}\n```", "pending"),
-    ("```json\n{verdict}\n```\nExplanation", "pending"),
-    ("```python\n{verdict}\n```", "pending"),
+    ("Explanation\n```json\n{verdict}\n```", "verification_error"),
+    ("```json\n{verdict}\n```\nExplanation", "verification_error"),
+    ("```python\n{verdict}\n```", "verification_error"),
 ])
 def test_review_accepts_only_a_whole_message_json_fence(tmp_path, message, expected):
     result = {"verdict": "pass", "reason": "The check passed", "citations": ["tool:tests"]}
@@ -129,7 +134,7 @@ def test_review_accepts_only_a_whole_message_json_fence(tmp_path, message, expec
         "verdict"] == expected
     result["citations"] = ["tool:unknown"]
     assert reviewer.assess_message(message.format(verdict=json.dumps(result)), tmp_path, {"tests"}, tmp_path)[
-        "verdict"] == "pending"
+        "verdict"] == "verification_error"
 
 
 def test_compare_detects_review_spec_and_actual_model_changes(configured):
@@ -216,7 +221,7 @@ def test_reviewer_can_cite_a_deleted_original_file(tmp_path):
                           "citations": ["deleted:required.py"]})
     assert reviewer.assess_message(verdict, delivery, {}, original)["verdict"] == "fail"
     (delivery / "required.py").write_text("present")
-    assert reviewer.assess_message(verdict, delivery, {}, original)["verdict"] == "pending"
+    assert reviewer.assess_message(verdict, delivery, {}, original)["verdict"] == "verification_error"
 
 
 def test_over_budget_tool_never_turns_into_candidate_failure(configured, monkeypatch):

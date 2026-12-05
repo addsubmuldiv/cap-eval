@@ -106,7 +106,7 @@ def business_files(tmp_path, monkeypatch):
         ("references/recipes.md", 1, ["workflow-a", "workflow-b"],
          {"normal": "script", "edge": "script"}, 4),
         ("references/recipes.md", 2, ["file-workflow"],
-         {"normal": "script", "edge": "script", "external": "manual"}, 6),
+         {"normal": "script", "edge": "script", "external": "script"}, 6),
         ("references/recipes.md", 3, ["workflow"],
          {"normal": "agent", "edge": "agent"}, 2),
     ],

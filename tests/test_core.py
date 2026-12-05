@@ -37,12 +37,13 @@ usage = {'coverage': 'complete', 'source': 'test', 'by_model': {
     'model': {'input_tokens': 2 if candidate == 'next' else 8, 'output_tokens': 2}}}
 pathlib.Path(os.environ['CAP_EVAL_USAGE_FILE']).write_text(json.dumps(usage))
 if candidate == 'retry' and attempt.name == 'attempt-0001':
+    (workspace / 'test-environment-error').touch()
     sys.exit(70)
 if candidate != 'old':
     (workspace / 'result.txt').write_text('usable')
 pathlib.Path(os.environ['CAP_EVAL_VERDICT_FILE']).write_text('{"verdict":"pass"}')
 if candidate == 'nonzero':
-    sys.exit(9)
+    sys.exit(70)
 if candidate == 'slow':
     time.sleep(5)
 ''')
@@ -50,6 +51,8 @@ if candidate == 'slow':
 import json, os, pathlib
 path = pathlib.Path('result.txt')
 verdict = 'pass' if path.is_file() and path.read_text() == 'usable' else 'fail'
+if pathlib.Path('test-environment-error').exists():
+    verdict = 'infra_error'
 pathlib.Path(os.environ['CAP_EVAL_VERDICT_FILE']).write_text(json.dumps({'verdict': verdict}))
 ''')
     return tmp_path
@@ -154,6 +157,7 @@ print(json.dumps({"type": "result", "subtype": "success", "total_cost_usd": 5, "
     "inputTokens": 1000, "cacheReadInputTokens": 1000, "cacheCreationInputTokens": 0, "outputTokens": 200,
 }}}))
 if pathlib.Path(os.environ["CAP_EVAL_ATTEMPT_DIR"]).name == "attempt-0001":
+    pathlib.Path("test-environment-error").touch()
     sys.exit(70)
 pathlib.Path("result.txt").write_text("usable")
 ''')
@@ -265,19 +269,10 @@ def test_verifies_timeout_artifact_and_tracks_infra_cost(fixture):
     assert "超时" in (output / "report.md").read_text(encoding="utf-8")
 
 
-def test_manual_judgment_and_import_are_bound_to_run(fixture):
-    output = fixture / "out"
-    config = configure(fixture, ["next"], verifier=False)
-    assert main(["run", str(config), "-o", str(output)]) == 0
+def test_import_requires_a_manifest_and_an_effective_verdict(fixture):
+    config = configure(fixture, ["next"])
     evidence = fixture / "review.txt"
-    write(evidence, "I checked the file")
-    assert main([
-        "judge", str(output), "--task", "file", "--candidate", "next", "--repeat", "1",
-        "--verdict", "pass", "--evidence", str(evidence),
-    ]) == 0
-    assert read(record_dir(output, "next") / "record.json")["verdict"] == "pending"
-    assert read(output / "report.json")["candidates"][0]["passed_runs"] == 1
-
+    write(evidence, "External verifier receipt")
     blank = fixture / "blank"
     assert main(["run", str(config), "-o", str(blank), "--prepare-only"]) == 0
     envelope = fixture / "external.json"
@@ -286,6 +281,9 @@ def test_manual_judgment_and_import_are_bound_to_run(fixture):
     write(envelope, json.dumps({"manifest_fingerprint": "wrong", "records": [result]}))
     assert main(["import", str(blank), str(envelope)]) != 0
     fingerprint = read(blank / "manifest.json")["fingerprint"]
+    write(envelope, json.dumps({"manifest_fingerprint": fingerprint, "records": [{**result, "verdict": "pending"}]}))
+    assert main(["import", str(blank), str(envelope)]) != 0
+    assert not record_dir(blank, "next").exists()
     write(envelope, json.dumps({"manifest_fingerprint": fingerprint, "records": [result]}))
     assert main(["import", str(blank), str(envelope)]) == 0
     assert main(["import", str(blank), str(envelope)]) == 0
@@ -400,7 +398,7 @@ tasks:
     assert report["candidates"][1]["passed_runs"] == 2
     assert report["candidates"][1]["passed_tasks"] == 1
     nonzero = read(record_dir(output, "nonzero") / "record.json")
-    assert nonzero["execution"]["returncode"] == 9
+    assert nonzero["execution"]["returncode"] == 70
     assert nonzero["verdict"] == "pass"
 
     write(control, "changed dependency")

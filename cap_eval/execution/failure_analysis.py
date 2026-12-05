@@ -32,6 +32,26 @@ PROMPT = (
 )
 
 
+def log_tail(source):
+    with source.open("rb") as stream:
+        size = stream.seek(0, 2)
+        stream.seek(0)
+        before_tail = max(0, size - MAX_LOG_BYTES)
+        first_line = 1
+        while before_tail:
+            chunk = stream.read(min(before_tail, MAX_LOG_BYTES))
+            if not chunk:
+                break
+            first_line += chunk.count(b"\n")
+            before_tail -= len(chunk)
+        content = stream.read(MAX_LOG_BYTES)
+    lines = content.decode("utf-8", errors="replace").split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    first_line += max(0, len(lines) - MAX_LOG_LINES)
+    return enumerate(lines[-MAX_LOG_LINES:], first_line)
+
+
 def excerpts(path, record):
     try:
         path = path.resolve()
@@ -54,15 +74,9 @@ def excerpts(path, record):
             # Reject links and local substitutions before reading outside the archived attempt.
             if source.resolve() != source or not stat.S_ISREG(checked_mode(source)):
                 continue
-            with source.open("rb") as stream:
-                content = stream.read(MAX_LOG_BYTES + 1)
-            if len(content) > MAX_LOG_BYTES:
-                continue
+            selected = [(index, line.rstrip("\r")) for index, line in log_tail(source) if line.strip()]
         except (OSError, EvalError, RuntimeError):
             continue
-        lines = content.decode("utf-8", errors="replace").splitlines()
-        selected = [(index, line) for index, line in enumerate(lines, 1)
-                    if index > len(lines) - MAX_LOG_LINES and line.strip()]
         if filename == "candidate.stderr.log":
             # Pass only a line that independently matches the final error recorded by the runner.
             selected = [(index, line) for index, line in selected if line.strip() == terminal_reason.strip()]
