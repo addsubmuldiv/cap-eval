@@ -1,0 +1,45 @@
+# 架构设计与核心原则
+
+CapEval V2 的核心目标是：**在可复现、可核对的隔离条件下，回答“不同 Agent / Skill / Workflow 在同一批任务上完成了多少题、花了多少 token、时间和费用”**。
+
+---
+
+## 一、核心设计原则
+
+1. **同一套起点，公平配对**：所有候选从相同的初始工作区、任务提示、预算和隔离条件出发，默认采用 `balanced` 调度在不同题目和轮次间轮换候选顺序，减少模型服务时段波动偏差。
+2. **清单冻结与可追溯**：运行前将任务输入、候选版本（Git 提交号 / SHA-256）、Docker 不可变镜像 ID、验收协议和价格快照全部冻结进 `manifest.json`。续跑和跨运行对比严格核对指纹。
+3. **候选与验收彻底隔离**：候选可写工作区，验收阶段在独立会话/离线容器中以只读方式检查交付物，且私有用例和验收标准对候选不可见。
+4. **账本诚实优先于强行凑数**：区分宿主中继账本（`host_relay`）、原生日志（`native_cli`）和控制器回执（`host_controller`）；用量覆盖不足、缺少档位或模型未知时如实标出缺口，不把估算值伪装成实测值。
+5. **统一的配置入口与执行模型**：新项目统一声明候选、题目和验收对象，按需增加可选字段。`init` 与 `auto` 使用相同语法。配置层继承 Profile、解析默认值和单项覆盖后构建同一种 `Plan`，由执行内核冻结清单。旧目录简写通过兼容转换复用候选与任务解析；旧显式计划仍按历史语义读取，不作为新项目接口。
+
+---
+
+## 二、一次评测的数据流
+
+```mermaid
+flowchart LR
+    A["YAML 配置 / auto 参数"] --> B["planning：编译与预检（check）"]
+    B --> C["冻结 manifest.json 与输入快照"]
+    C --> D["execution：按调度与资源租约展开试次"]
+    D --> E["sandbox：本机 / Docker / SSH 多机动态分卡"]
+    E --> F["执行候选（经 accounting 中继/原生日志计量）"]
+    F --> G["独立验收（脚本或只读验收 Agent）"]
+    G --> H["归档逐次结果、证据与用量"]
+    H --> I["reporting：生成单次报告与跨运行 compare"]
+```
+
+---
+
+## 三、源码模块职责
+
+| 目录 / 文件 | 职责 |
+| --- | --- |
+| [`cap_eval/cli.py`](../cap_eval/cli.py) | 命令行解析与 12 个子命令入口（`run`、`auto`、`init`、`check`、`config`、`report`、`analyze-failures`、`compare`、`freeze-prices`、`usage`、`import`、`judge`） |
+| [`cap_eval/planning/`](../cap_eval/planning/) | 统一项目结构及兼容转换（`project_config.py`）、Profile 继承（`profiles.py`）、解析与预检（`quickstart.py`）、执行计划和清单冻结（`config.py`） |
+| [`cap_eval/execution/`](../cap_eval/execution/) | 试次调度（`runner.py`、`trials.py`、`dynamic.py`）、独立验收 Agent（`reviewer.py`）、终端进度渲染（`progress.py`）、外部导入与人工判分（`external.py`） |
+| [`cap_eval/sandbox/`](../cap_eval/sandbox/) | Docker 容器隔离（`command_sandbox.py`）、远端 SSH Docker 与密码复用（`remote_docker.py`、`ssh_password.py`）、设备探测与跨机动态分卡租约（`resource_pool.py`）、中继网络与 Windows 作业控制（`sandbox_network.py`、`windows_job.py`） |
+| [`cap_eval/accounting/`](../cap_eval/accounting/) | 宿主 API 中继计量（`metering.py`、`relay_protocols.py`）、11 种原生日志解析（`native_usage.py`、`usage.py`）、官方与 LiteLLM 价目快照及计费引擎（`pricing.py`、`litellm.py`） |
+| [`cap_eval/reporting/`](../cap_eval/reporting/) | 单次评测报告（`report.py`）、跨运行配对对比（`crossrun.py`）、可比性条件检查（`conditions.py`）、统计区间与 pass@k/pass^k（`task_stats.py`） |
+| [`cap_eval/adapters/`](../cap_eval/adapters/) | 外部评测适配器契约（`adapter_contract.py`）与 BenchFlow 后端集成（`benchflow_backend.py`） |
+| [`cap_eval/native_harness.py`](../cap_eval/native_harness.py) | Codex / Claude Code 的 Skill 安装、触发检测与订阅凭证定位 |
+| [`cap_eval/storage.py`](../cap_eval/storage.py) | 文件锁定、SHA-256 摘要、原子 JSON/文本读写与快照复制 |

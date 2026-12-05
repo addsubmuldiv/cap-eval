@@ -2,6 +2,7 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -76,6 +77,33 @@ def record_dir(output, candidate, attempt=1):
     return output / "trials" / "file" / candidate / "1" / f"attempt-{attempt:04}"
 
 
+@pytest.mark.parametrize("source,provenance", [
+    ("custom_gateway", "native_cli"), ("custom-meter", "host_relay"), ("unverified_gateway", None),
+])
+def test_adapter_usage_survives_post_dispatch_failure(tmp_path, monkeypatch, source, provenance):
+    from types import SimpleNamespace
+    from cap_eval.adapters import adapter_contract
+    from cap_eval.execution import runner
+
+    receipt = {"coverage": "complete", "source": source, "requests": 1,
+               "by_model": {"model": {"input_tokens": 100, "output_tokens": 8}}}
+    if provenance is not None:
+        receipt["provenance"] = provenance
+    script = tmp_path / "controller.py"
+    write(script, "import os, pathlib, sys\npathlib.Path(os.environ['CAP_EVAL_USAGE_FILE']).write_text("
+          + repr(json.dumps(receipt)) + ")\nsys.exit(70)\n")
+    monkeypatch.setattr(adapter_contract, "trusted_adapter_argv", lambda name, argv: argv)
+    monkeypatch.setattr(runner, "local_metering", lambda *a, **k: pytest.fail("controller owns the model channel"))
+    context = runner.ExecutionContext(tmp_path, tmp_path, tmp_path, tmp_path / "prompt", "model",
+                                      SimpleNamespace(task_id="task", candidate_id="test", repeat=1))
+    candidate = {"entry": ["{python}", str(script)], "entry_files": [], "usage": {"metering": "openai-relay"}}
+    record = runner.command_trial({"timeout_seconds": 5}, {"adapter": "custom"}, candidate, context)
+    assert record["verdict"] == "infra_error" and record["usage"]["by_model"] == receipt["by_model"]
+    assert record["usage"]["source"] == source and record["usage"]["requests"] == 1
+    assert record["usage"].get("provenance") == provenance
+    assert read(tmp_path / "usage.json") == receipt
+
+
 def test_isolates_inputs_and_pairs_independent_verdicts(fixture):
     output = fixture / "out"
     config = configure(fixture, ["old", "next"])
@@ -83,6 +111,9 @@ def test_isolates_inputs_and_pairs_independent_verdicts(fixture):
     assert (fixture / "start/seed.txt").read_text() == "pristine"
     assert read(record_dir(output, "old") / "record.json")["verdict"] == "fail"
     assert read(record_dir(output, "next") / "record.json")["verdict"] == "pass"
+    assert read(output / "report.json")["comparisons"][0]["evidence_grade"] == "exploratory"
+    assert read(output / "report.json")["comparisons"][0]["token_delta"] is None
+    assert main(["report", str(output), "--exploratory"]) == 0
     report = read(output / "report.json")
     assert report["comparisons"][0]["improved"] == 1
     assert report["comparisons"][0]["token_savings_percent"] == 60
@@ -269,7 +300,7 @@ def test_manual_judgment_and_import_are_bound_to_run(fixture):
     assert main(["import", str(blank), str(envelope)]) != 0
 
 
-def test_reports_paired_wall_time_from_imported_trials(fixture):
+def test_reports_paired_wall_time_from_imported_trials(fixture, capsys):
     output = fixture / "out"
     config = configure(fixture, ["old", "next"])
     assert main(["run", str(config), "-o", str(output), "--prepare-only"]) == 0
@@ -283,6 +314,7 @@ def test_reports_paired_wall_time_from_imported_trials(fixture):
     ]
     write(envelope, json.dumps({"manifest_fingerprint": fingerprint, "records": records}))
     assert main(["import", str(output), str(envelope)]) == 0
+    assert main(["report", str(output), "--exploratory"]) == 0
     report = read(output / "report.json")
     assert report["comparisons"][0]["timing"] == {
         "measured_pairs": 1, "baseline_seconds": 20, "candidate_seconds": 15,
@@ -290,9 +322,56 @@ def test_reports_paired_wall_time_from_imported_trials(fixture):
     }
     assert report["candidates"][0]["timing"]["verifier"]["observed_seconds"] == 0
     assert report["candidates"][1]["timing"]["verifier"]["observed_seconds"] is None
-    markdown = (output / "report.md").read_text(encoding="utf-8")
+    markdown_path = Path(capsys.readouterr().out.splitlines()[-1])
+    markdown = markdown_path.read_text(encoding="utf-8")
     assert "执行 15.000 秒" in markdown
     assert "25.00%" in markdown
+
+
+def test_compare_reuses_baseline_and_reports_changed_protocol(fixture):
+    first, second, destination = (fixture / n for n in ("first", "second", "comparison"))
+    config = configure(fixture, ["old", "next"])
+    assert main(["run", str(config), "-o", str(first), "--only", "old"]) == 0
+    assert not record_dir(first, "next").exists()
+    assert main(["run", str(config), "-o", str(second), "--only", "next"]) == 0
+    compare = ["compare", "--arm", f"base={first}:old", "--arm", f"test={second}:next", "-o", str(destination)]
+    assert main(compare) == 2
+    assert read(destination / "comparison.json")["comparisons"][0]["tasks"][0]["token_delta"] is None
+    assert main([*compare, "--exploratory"]) == 0
+    result = read(destination / "comparison.json")
+    task, = result["comparisons"][0]["tasks"]
+    assert (result["status"], task["pass_delta_pp"], task["token_delta"], task["cost_delta"]) == ("exploratory", 100, -6, None)
+    previous = (second / "report.json").read_bytes()
+    reprice = fixture / "reprice"
+    assert main(["report", str(second), "--prices", "litellm", "-o", str(reprice)]) == 0
+    assert (second / "report.json").read_bytes() == previous
+    assert (reprice / "report.json").is_file()
+    write(fixture / "prompt.txt", "changed task")
+    third = fixture / "third"
+    assert main(["run", str(config), "-o", str(third), "--prepare-only"]) == 0
+    assert main(["compare", "--arm", f"a={first}:old", "--arm", f"b={third}:next", "-o", str(destination)]) == 2
+    assert "inputs" in read(destination / "comparison.json")["comparisons"][0]["tasks"][0]["incompatible"]
+
+
+def test_repeated_samples_do_not_pair_by_repeat_number():
+    from cap_eval.reporting.report import compare
+
+    def row(verdict, seconds):
+        return {"verdict": verdict, "timing": {"candidate_status": "exited", "candidate_returncode": 0,
+                                               "candidate_seconds": seconds},
+                "usage": {"coverage": "complete", "by_model": {"a": {"input_tokens": 0, "output_tokens": 0}}}}
+
+    def compared(a, b):
+        return compare("a", "b", [{"task_id": "case", "repeat": i, "results": {"a": x, "b": y}}
+                                  for i, (x, y) in enumerate(zip(a, b), 1)])
+
+    a = [row("pass", 12), row("pass", 18), row("fail", 1)]
+    b = [row("fail", 2), row("pass", 10), row("pass", 14)]
+    result = compared(a, b)
+    assert result == compared(a, list(reversed(b)))
+    assert result["pairs"] is None and result["improved"] == result["regressed"] == 0
+    assert result["tasks"][0]["baseline"]["flaky"]
+    assert result["timing"]["baseline_seconds"] == 15 and result["timing"]["candidate_seconds"] == 12
 
 
 def test_repeated_suite_pins_transitive_files_and_reports_offline(fixture):
@@ -337,7 +416,7 @@ def test_interrupted_attempt_is_preserved_when_allowing_another(fixture):
     interrupted = record_dir(output, "next")
     interrupted.mkdir(parents=True)
     write(interrupted / "candidate.stdout.log", "work begun")
-    assert main(["run", str(config), "-o", str(output)]) == 0
+    assert main(["run", str(config), "-o", str(output)]) == 2
     first = read(interrupted / "record.json")
     assert first["source"] == "interrupted"
     assert first["verdict"] == "infra_error"
@@ -354,9 +433,9 @@ def test_discards_preexisting_verifier_output(fixture):
     script = fixture / "candidate.py"
     with script.open("a", encoding="utf-8") as handle:
         handle.write('''\n(attempt / "verdict.json").write_text('{"verdict":"pass"}')\n''')
-    assert main(["run", str(config), "-o", str(output)]) == 0
+    assert main(["run", str(config), "-o", str(output)]) == 2
     trial = read(record_dir(output, "next") / "record.json")
-    assert trial["verdict"] == "infra_error"
+    assert trial["verdict"] == "verification_error"
     assert trial["verifier_execution"]["returncode"] == 0
 
 

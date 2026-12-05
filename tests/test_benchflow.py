@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 from tempfile import TemporaryDirectory
 
-from cap_eval.benchflow_backend import run_benchflow
+from cap_eval.adapters.benchflow_backend import run_benchflow
 
 
 class BenchFlowBackendTests(unittest.TestCase):
@@ -50,8 +50,8 @@ class BenchFlowBackendTests(unittest.TestCase):
                 (trial / "verifier" / "reward.txt").write_text(reward_text, encoding="utf-8")
             return subprocess.CompletedProcess(args, jobs_exit)
 
-        with patch("cap_eval.benchflow_backend.shutil.which", return_value="benchflow"), patch(
-            "cap_eval.benchflow_backend.subprocess.run", side_effect=run_cli
+        with patch("cap_eval.adapters.benchflow_backend.shutil.which", return_value="benchflow"), patch(
+            "cap_eval.adapters.benchflow_backend.subprocess.run", side_effect=run_cli
         ):
             return run_benchflow(
                 task={"id": "orders", "benchflow_target": str(self.task)},
@@ -100,6 +100,16 @@ class BenchFlowBackendTests(unittest.TestCase):
         result = self.run_trial("oracle", native, reward_text="1\n")
         self.assertEqual(result["verdict"], "infra_error")
 
+    def test_timing_comes_from_distinct_native_phases(self):
+        native = self.native_control("oracle", 1.0)
+        native["timing"] = {"agent_execution": 0.5, "verifier": 4.0, "verifier_sandbox_total": 12.0}
+        result = self.run_trial("oracle", native, reward_text="1\n")
+        self.assertEqual(result["execution"]["duration_seconds"], 0.5)
+        self.assertEqual(result["verifier_execution"]["duration_seconds"], 4.0)
+        self.assertEqual(result["execution"]["status"], "completed")
+        self.assertIsNone(result["execution"]["returncode"])
+        self.assertGreaterEqual(result["execution"]["backend_wall_seconds"], 0)
+
     def test_scored_agent_timeout_uses_the_verifier_reward_and_partial_usage(self):
         native = self.native_control("codex-acp", 0.0)
         native["model"] = "demo-model"
@@ -120,9 +130,11 @@ class BenchFlowBackendTests(unittest.TestCase):
         result = self.run_trial("codex-acp", native, reward_text="0\n", jobs_exit=1)
         self.assertEqual(result["verdict"], "fail")
         self.assertEqual(result["usage"]["coverage"], "partial")
-        self.assertEqual(
-            result["usage"]["by_model"], {"demo-model": {"input_tokens": 129, "output_tokens": 15}}
-        )
+        self.assertEqual(result["usage"]["by_model"]["demo-model"], {
+            "input_tokens": 129, "output_tokens": 15, "cache": {"measured_input_tokens": 129, "read_input_tokens": 25}})
+        self.assertEqual(result["usage"]["observations"][0]["uncached_input_tokens"], 100)
+        self.assertEqual(result["execution"]["status"], "timeout")
+        self.assertEqual(result["execution"]["backend_returncode"], 1)
 
     def test_missing_model_telemetry_stays_unknown(self):
         native = self.native_control("codex-acp", 1.0)

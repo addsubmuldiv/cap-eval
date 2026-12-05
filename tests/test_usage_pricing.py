@@ -11,7 +11,103 @@ def write_json(path, value):
 
 
 def write_events(path, *events):
-    path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    path.write_text("".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events), encoding="utf-8")
+
+
+def test_controller_zero_usage_depends_on_receipt_not_source_name():
+    from cap_eval.accounting.pricing import estimate
+
+    book = {"providers": {"provider": {"currency": "USD"}}}
+    usage = {"coverage": "complete", "source": "custom-preflight", "by_model": {}, "requests": 0}
+    assert estimate(book, [{**usage, "provenance": "host_controller"}], 1)["total"] == {"USD": "0"}
+    assert estimate(book, [{**usage, "provenance": "command_reported"}], 1)["total"] is None
+    assert estimate(book, [{**usage, "provenance": "host_controller", "requests": 1}], 1)["total"] is None
+    legacy = {**usage, "source": "legacy:no_model_call", "provenance": "legacy_controller"}
+    assert estimate(book, [legacy], 1)["total"] == {"USD": "0"}
+
+
+def test_freeze_litellm_catalog_prices_request_boundaries_without_charging_a_gateway(tmp_path):
+    from cap_eval.accounting.pricing import load_prices, summarize_pricing
+    from cap_eval.accounting.usage import observation, usage_result
+
+    catalog, snapshot = tmp_path / "catalog.json", tmp_path / "prices.json"
+    write_json(catalog, {"sample": {"litellm_provider": "openai", "input_cost_per_token": 0.000001,
+        "output_cost_per_token": 0.000002, "input_cost_per_token_above_1k_tokens": 0.000003,
+        "output_cost_per_token_above_1k_tokens": 0.000004, "cache_read_input_token_cost": 0.0000005,
+        "cache_creation_input_token_cost": 0.000002, "cache_creation_input_token_cost_above_12hr": 0.000003}})
+    assert main(["freeze-prices", str(catalog), "--model", "sample", "--as-of", "2026-12-01", "-o", str(snapshot)]) == 0
+    book = load_prices(str(snapshot))
+    def measured(inputs, **fields):
+        return observation("sample", input_value=inputs, output=10, cache_read=0, cache_write=0,
+                           inclusive=True, **fields)
+
+    rows = [measured(1000, scope="request"), measured(1001, scope="request"),
+            measured(1001, scope="session", billing="subscription")]
+    usage = usage_result("codex", rows, complete=True)
+    estimate = summarize_pricing([usage], book)["estimated"]
+    assert estimate["observed"] == {"USD": "0.004063"} and estimate["total"] is None
+    assert estimate["gaps"] == {"missing_request_size": 1}
+    assert estimate["priced_by_scope"] == {"request": 2} and estimate["assumptions"] == {"standard_tier": 2}
+    samples = [measured(100, provider="my-router"), measured(100, billing="gateway")]
+    unknown = summarize_pricing([usage_result("api", samples, complete=True)], book)["estimated"]
+    assert unknown["gaps"] == {"unknown_provider": 2} and unknown["observed"] == {}
+    ttl = observation("sample", input_value=8, output=0, cache_read=0, cache_write=8, inclusive=True,
+                      cache_write_by_ttl={"30m": 1, "12h": 7}, scope="request")
+    assert summarize_pricing([usage_result("api", [ttl], complete=True)], book)["estimated"]["total"] == {"USD": "0.000023"}
+
+
+def test_bundled_luna_catalog_distinguishes_partial_billing_and_service_tier(tmp_path):
+    source, output = tmp_path / "events.jsonl", tmp_path / "usage.json"
+    write_events(source, {"type": "turn.completed", "usage": {"input_tokens": 1000, "cached_input_tokens": 900,
+                                                               "output_tokens": 100, "reasoning_output_tokens": 10}})
+    assert main(["usage", "codex", str(source), "--model", "gpt-6-luna", "--billing", "subscription",
+                 "--prices", "litellm", "-o", str(output)]) == 0
+    price = read_json(output)["pricing"]
+    assert price["estimated"]["total"] is None
+    assert price["estimated"]["gaps"] == {"unconfirmed_model": 1}
+    assert read_json(output)["observations"][0]["model_source"] == "request"
+    assert read_json(output)["observations"][0]["cache_write_input_tokens"] is None
+    assert price["billing_modes"] == ["subscription"] and price["reported"] == []
+    write_events(source, {"type": "turn.completed", "model": "gpt-6-luna", "usage": {"input_tokens": 1000, "cached_input_tokens": 900,
+                                                               "cache_write_input_tokens": 0, "output_tokens": 100}})
+    assert main(["usage", "codex", str(source), "--model", "gpt-6-luna", "--billing", "subscription",
+                 "--prices", "litellm", "-o", str(output)]) == 0
+    assert read_json(output)["pricing"]["estimated"]["total"] == {"USD": "0.000069"}
+
+
+@pytest.mark.parametrize(("provider", "model", "expected_write"), [
+    ("openai", "gpt-6.2-sol", None), ("openai", "gpt-5.5", 0),
+    ("kimi", "kimi-k3", None), ("deepseek", "deepseek-v4-flash", 0),
+    ("private", "gpt-5.5", None),
+])
+def test_codex_missing_cache_counters_require_independent_evidence(tmp_path, provider, model, expected_write):
+    from cap_eval.accounting.native_usage import read_native_usage
+
+    source = tmp_path / "codex.jsonl"
+    write_events(source, {"type": "turn.completed", "model": model, "usage": {"input_tokens": 50, "output_tokens": 3}})
+    sample = read_native_usage(source, {"format": "codex", "model": model, "provider": provider})["observations"][0]
+    assert sample["cache_read_input_tokens"] is None and sample["uncached_input_tokens"] is None
+    assert sample["input_tokens"] == 50 and sample["cache_write_input_tokens"] == expected_write
+
+
+@pytest.mark.parametrize("format_name", ["anthropic-api", "claude-code"])
+def test_anthropic_compatible_native_infers_only_a_known_write_channel(tmp_path, format_name):
+    from cap_eval.accounting.native_usage import read_native_usage
+
+    path = tmp_path / "claude.json"
+    if format_name == "anthropic-api":
+        value = {"id": "x", "model": "alias", "stop_reason": "end_turn",
+                 "usage": {"input_tokens": 4, "cache_read_input_tokens": 6, "output_tokens": 2}}
+    else:
+        value = {"type": "result", "subtype": "success", "modelUsage": {
+            "alias": {"inputTokens": 4, "cacheReadInputTokens": 6, "outputTokens": 2}}}
+    write_json(path, value)
+    settings = {"format": format_name, "model_aliases": {"alias": "deepseek-v4-flash"}}
+    known = read_native_usage(path, {**settings, "provider": "deepseek"})
+    unknown = read_native_usage(path, {**settings, "provider": "private"})
+    assert known["coverage"] == "complete" and known["observations"][0]["input_tokens"] == 10
+    assert known["observations"][0]["cache_write_input_tokens"] == 0
+    assert unknown["coverage"] == "partial" and unknown["observations"][0]["cache_write_input_tokens"] is None
 
 
 def claude_result(model="claude-sonnet-4-6"):
@@ -174,6 +270,7 @@ def test_codex_request_ledger_can_be_priced_by_request(tmp_path):
     write_events(source,
                  {"type": "session_meta", "payload": {"id": "actual-run"}},
                  {"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}},
+                 {"type": "response_item", "payload": {"output": "a\u2028b\u2029c"}},
                  charge, charge, {"type": "token_usage_record", "payload": {"response_id": "two", "usage": usage}},
                  {"type": "event_msg", "payload": {"type": "task_complete"}})
     assert main(["usage", "codex", str(source), "--provider", "openai", "--prices", "official",
@@ -219,3 +316,38 @@ def test_native_usage_formats(tmp_path, format_name, events, input_tokens, outpu
     assert usage["by_model"]["actual"]["input_tokens"] == input_tokens
     assert usage["by_model"]["actual"]["output_tokens"] == output_tokens
     assert [amount["kind"] for amount in usage.get("reported_amounts", [])] == ([kind] if kind else [])
+
+
+def test_zero_usage_can_be_compared_to_single_currency_cost():
+    from cap_eval.accounting.pricing import cost_change
+
+    assert cost_change({"USD": "0", "CNY": "0"}, {"USD": "1"}) == {
+        "currency": "USD", "delta": "1", "percent": None,
+    }
+    assert cost_change({"USD": "1"}, {"USD": "0", "CNY": "0"}) == {
+        "currency": "USD", "delta": "-1", "percent": -100.0,
+    }
+    assert cost_change({"USD": "1", "CNY": "2"}, {"USD": "0"}) is None
+
+
+@pytest.mark.parametrize("inherited_time", ["2026-11-01T00:00:00Z", "2026-11-01T08:00:00+08:00"])
+def test_codex_fork_excludes_inherited_events_at_their_actual_time(inherited_time):
+    from cap_eval.accounting.native_usage import codex_rollout
+
+    events = [{"type": "session_meta", "timestamp": "2026-11-01T00:00:00.500Z",
+               "payload": {"forked_from_id": "parent"}}]
+    for when, name in [(inherited_time, "inherited"), ("2026-11-01T00:00:01Z", "child")]:
+        events.append({"type": "token_usage_record", "timestamp": when,
+                       "payload": {"response_id": name, "usage": {"input_tokens": 12, "output_tokens": 3}}})
+    got = codex_rollout(events, {"model": "test"})
+    assert [item["request_id"] for item in got.observations] == ["child"]
+
+
+def test_deep_native_event_preserves_other_usage_evidence(tmp_path):
+    from cap_eval.accounting.native_usage import read_events
+
+    logfile = tmp_path / "events.jsonl"
+    good = '{"type":"turn.completed"}'
+    nested = '{"detail":' + '[' * 3000 + '0' + ']' * 3000 + '}'
+    logfile.write_text(nested + "\n" + good + "\n", encoding="utf-8")
+    assert read_events(logfile) == ([{"type": "turn.completed"}], True)

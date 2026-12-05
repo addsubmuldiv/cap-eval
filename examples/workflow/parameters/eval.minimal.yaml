@@ -1,0 +1,10 @@
+profile: none
+candidates:
+  - id: workflow
+    kind: workflow
+    path: ./workflow.py
+tasks:
+  directory: ./tasks
+verifier:
+  kind: script
+  path: ./verify.py

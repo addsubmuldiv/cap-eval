@@ -1,0 +1,18 @@
+# 离线示例：不使用模型或全局运行环境。
+# "{python}" 自动选择执行环境的 Python（本机为运行 CapEval 的解释器）。
+profile: none
+candidates:
+  - id: workflow
+    kind: workflow
+    command: ["{python}", "./workflow.py"]
+  - id: line-count-control
+    kind: workflow
+    command: ["{python}", "./baseline.py"]
+# 可以直接填写现有脚本的绝对路径或相对于本文件的路径。
+# repeats: 1
+# defaults: {cards: 0, timeout_seconds: 600, verifier_timeout_seconds: 60}
+tasks:
+  directory: ./tasks
+verifier:
+  kind: script
+  path: ./verify.py

@@ -1,0 +1,25 @@
+profile: none
+model: local
+defaults:
+  timeout_seconds: 10
+infra_retries: 0
+
+candidates:
+  - id: workflow
+    kind: workflow
+    artifact_ref: example-workflow
+    command: ['{python}', './workflow.py', words]
+  - id: baseline
+    kind: workflow
+    artifact_ref: example-baseline
+    command: ['{python}', './workflow.py', lines]
+
+reference: baseline
+tasks:
+  entries:
+    count-words:
+      prompt: prompt.md
+      workspace: input
+verifier:
+  kind: script
+  path: ./verify.py

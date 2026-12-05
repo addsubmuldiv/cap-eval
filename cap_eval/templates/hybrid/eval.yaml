@@ -1,0 +1,13 @@
+# 模型、凭证和验收 Agent 的运行环境自动继承默认 Profile。
+# "{python}" 自动选择执行环境的 Python（本机为运行 CapEval 的解释器）。
+candidates:
+  - id: workflow
+    kind: workflow
+    command: ["{python}", "./workflow.py"]
+tasks:
+  directory: ./tasks
+verifier:
+  kind: agent
+  rubric: ./acceptance.md
+  tools:
+    tests: ./verify.py

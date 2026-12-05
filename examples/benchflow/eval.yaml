@@ -1,0 +1,25 @@
+profile: none
+model: benchflow-control
+defaults:
+  timeout_seconds: 120
+repeats: 1
+
+candidates:
+  - id: oracle
+    kind: benchflow
+    artifact_ref: benchflow@0.9.3:oracle
+    agent: oracle
+  - id: nop
+    kind: benchflow
+    artifact_ref: benchflow@0.9.3:nop
+    agent: nop
+
+tasks:
+  entries:
+    order-totals:
+      backend: benchflow
+      prompt: ./order-totals/task.md
+      workspace: ./order-totals/environment
+      benchflow_target: ./order-totals
+verifier:
+  kind: benchflow
