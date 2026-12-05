@@ -25,7 +25,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | **`candidates`** | 必填，非空列表 | 被评测对象；见候选字段 |
 | **`tasks`** | 必填，对象 | `directory` 自动发现，`entries` 显式配置或覆盖，`file` 引用同样结构 |
 | **`verifier`** | 默认验收对象（也可逐题指定） | 选择 `kind: script / agent / manual / benchflow` |
-| `profile` | 可选 | 默认继承已选择的全局环境；`default` 显式选择默认，`none` 禁止继承。无全局文件且省略时不隐式使用订阅 |
+| `profile` | 可选，`default` | 继承全局默认环境；没有全局配置文件则使用内置 `local-auto`。`none` 禁止继承 |
 | `reference` | 可选候选 ID | 明确单次报告比较的参照方向，不影响执行或选择胜出者 |
 | `harness` / `model` | `auto` / `auto` | 原生 CLI 和请求模型；可由 Profile 或单候选覆盖 |
 | `defaults.cards` | 非负整数，`0` | 默认每题需要的加速卡数 |
@@ -51,7 +51,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | 字段 | 用途 |
 | --- | --- |
 | `kind` | 必填：`skill`、`workflow`、`agent` 或 `benchflow` |
-| `id` | 唯一候选 ID。Skill 可从 SKILL.md name 推导；裸 Agent 可自动生成 raw-codex / raw-claude-code；其他候选需要明确 ID |
+| `id` | 唯一候选 ID。Skill 可从 SKILL.md name 推导；裸 Agent 默认固定为 `raw-agent`；多个裸 Agent 或其他候选需要明确不同 ID |
 | `path` | Skill 目录/入口文件；或单文件 Python Workflow |
 | `command` | Workflow 原始命令参数数组，与 Workflow.path 二选一；Skill/Agent 也可显式提供所选 CLI 的完整命令 |
 | `stdin` / `prompt_file` / `env` | Workflow 的可选输入适配：`stdin: prompt`、安全工作区相对文件名，或映射脚本原有环境变量 |
@@ -119,9 +119,9 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 
 | 参数 | 默认值 | 用法 |
 | --- | --- | --- |
-| `usage.format` / `metering` | 按入口/配置 | 记录原生日志格式，或选择 openai-relay、anthropic-relay、gemini-relay；原生 Agent 的自动 CLI 选择受这些字段约束，明确指定 API 中继时不会退回订阅 |
+| `usage.format` / `metering` | 按入口/配置 | 记录原生日志格式，或选择 openai-relay、anthropic-relay、gemini-relay；原生 Agent 的自动 CLI 选择受这些字段约束，明确指定 API 中继时不会退回订阅；BenchFlow 不支持 CapEval API 中继 |
 | `usage.provider` / `model` / `model_aliases` | 可省略 | 计价渠道、日志缺失时的模型和实际模型名映射 |
-| `usage.billing` / `price_tier` / `cache_write_ttl` | 可省略 | api、subscription、gateway，价格档位与缓存写入期限 |
+| `usage.billing` / `price_tier` / `cache_write_ttl` | 可省略 | api、subscription、gateway，价格档位与缓存写入期限；本机登录订阅与 API 中继互斥，明确声明第三方 `provider` 的订阅网关除外 |
 | `metrics` | 可省略 | score: higher 或 direction/label/format/unit/source 声明；数值格式支持 g、0–8 位精度的 f/g/%；source 可绑定 Agent 回归工具指标 |
 | `report_columns` | 按指标声明 | 可配置 label、metric 或 pair，及可选 format |
 | `report_agent` | 可省略 | 容器报表 Agent 的完整镜像 ID、model；可选 agent（默认 codex）、host、timeout（默认 180 秒，1–600） |
@@ -140,7 +140,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | **`run [CONFIG]` / `check [CONFIG]`** | 默认 ./eval.yaml | 输入配置文件路径。前者启动或续跑，后者检查并展开配置 |
 | **`run/auto -o, --output, --run-dir DIR`** | 默认在配置目录下生成新的 `runs/` 子目录 | 指定归档位置，复用同目录表示续跑 |
 | `run/auto --jobs N` | 通常为 `1`，动态分卡时默认按可执行主机数 | 并发槽数。固定卡组串行运行时用 `--jobs 1` |
-| `run/auto --only CANDIDATE` | 默认执行全部，可重复 | 只执行指定候选，例如 `--only workflow --only raw-codex` |
+| `run/auto --only CANDIDATE` | 默认执行全部，可重复 | 只执行指定候选，例如 `--only workflow --only raw-agent` |
 | `run/auto --prepare-only` | 开关 | 冻结清单和输入，供检查或导入，同时跳过试次执行 |
 | `run/auto --retry-infra` | 开关，与 `--prepare-only` 互斥 | 允许已耗尽自动重试次数的基础设施故障再试一次 |
 | `check --json` | 开关 | 输出结构化的候选、任务、机器和预检问题 |
@@ -148,7 +148,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | `auto --workflow NAME=PY / --skill DIR` | 至少一个候选，均可重复 | 免写 YAML 时指定候选 |
 | `auto --with-baseline / --harness / --image / --machine` | 基线默认关闭，宿主默认 `auto`，机器默认 `local` | 加裸基线、选宿主、指定镜像及执行机；多机可重复写 `--machine` |
 | `run/auto/check --profile NAME` | 可选 | 覆盖项目 Profile，none 禁用继承 |
-| `auto --dry-run / --write-config FILE` | 可选 | 不执行模型的预检；导出同一套项目 YAML，不覆盖已有文件 |
+| `auto --dry-run / --write-config FILE` | 可选 | 不执行模型的预检；导出同一套项目 YAML，不覆盖已有文件。本机项目跨目录导出会将题目覆盖展开成绝对路径；Docker/宿主适配器项目在原目录导出 |
 | `auto --trusted-local-subscription` | 开关 | 复用可信本机候选的 CLI 订阅 |
 
 ### 报告、比较与归档

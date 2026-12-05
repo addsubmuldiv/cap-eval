@@ -12,7 +12,7 @@ CapEval 提供评测、报告和日志分析命令。
 | `cap-eval run` | 创建或续跑评测，输出 Markdown 和 `report.json` | `cap-eval run eval.yaml -o runs/v1` |
 | `cap-eval report` | 重出已有归档的报告，沿用已配置的报表 Agent | `cap-eval report runs/v1 --prices litellm -o runs/v1-repriced` |
 | `cap-eval analyze-failures` | 用 Agent 分析最终失败的归档日志并刷新报告 | `cap-eval analyze-failures runs/v1 --image <image-id> --model <model-id>` |
-| `cap-eval compare` | 跨多次归档按题配对比较候选，核对可比条件 | `cap-eval compare --arm raw=runs/base:raw-codex --arm wf=runs/new:workflow` |
+| `cap-eval compare` | 跨多次归档按题配对比较候选，核对可比条件 | `cap-eval compare --arm raw=runs/base:raw-agent --arm wf=runs/new:workflow` |
 | `cap-eval usage` | 解析单次试验的原生日志并可选估算费用 | `cap-eval usage claude-code out.jsonl --prices official` |
 | `cap-eval freeze-prices` | 从本地 LiteLLM 价目文件提取指定模型并冻结快照 | `cap-eval freeze-prices catalog.json --model foo --as-of 2026-12-01 -o prices.json` |
 | `cap-eval import` | 向 `--prepare-only` 创建的归档导入外部试验结果 | `cap-eval import runs/ext results.json` |
@@ -36,8 +36,8 @@ CapEval 提供评测、报告和日志分析命令。
 
 如果想在写 YAML 之前先用 `cap-eval auto` 试跑：
 - 建议先加上 `--dry-run` 做一次免费预检，确认候选、题目和环境没问题再去掉它开跑；
-- 加上 `--write-config eval.yaml` 可以把命令行参数导出成一份等价的可编辑 YAML（不会覆盖已有文件）；
-- 在本机跑可信任务且已登录 Codex / Claude CLI 时，如果还没建全局配置，记得加上 `--profile default` 或 `--trusted-local-subscription`（否则会沿用旧版凭证规则，不会自动复用本机订阅）。
+- 加上 `--write-config eval.yaml` 可以把命令行参数导出成一份可编辑 YAML（不会覆盖已有文件）。在原项目目录导出时保留题目自动发现及 `task.yaml` 的继承；本机项目导出到其他目录时，会把当时的逐题配置展开到 `tasks.entries`，文件仍引用原始绝对路径，无需复制。Docker 或宿主适配器项目的挂载与控制文件依赖原项目根目录，请在原目录导出。跨目录导出用于新的评测，不保证与旧归档指纹相同；
+- `auto` 与新版手写 YAML 默认继承同一个软件 Profile，没有全局文件时使用内置可信本机环境。显式 `--profile none` 可关闭继承。
 
 ### 预检（`check`）与实时进度
 
@@ -81,14 +81,15 @@ runs/my-eval/
 1. **通过率与状态分类**：
    - 逐题通过率的分母为**有效验收次数**（`pass + fail`）。
    - 环境故障（`infra_error`）、验收错误（`verification_error`）、待人工复核（`pending`）和未执行轮次单独列出，不拉低也不虚增有效通过率。
-   - 多轮重复（`repeats = k`）时，同时给出通过率的 95% 置信区间，以及 `pass@k`（至少一次通过）和 `pass^k`（全部 k 次均通过）比例。
+   - 多轮重复（`repeats = k`）时，单次报告展示通过试次数、每轮均通过题数及至少通过一次题数。`compare` 的重复试验表仅列有至少两次有效验收的候选/题目，给出 Wilson 95% 置信区间以及 `pass@k` 和 `pass^k`。
 2. **耗时统计**：
    - 分别统计**候选执行耗时**与**独立验收耗时**。受控 Docker 和提供阶段回执的适配器还会细分环境准备、Agent 执行与收尾时间。
    - **耗时中位数**：基于正常交付且通过的轮次计算。
 3. **每次通过成本（Cost per Pass）**：
    - 基于**全部候选尝试**（包括失败、超时与重试）的总 token、总费用与总耗时，除以最终通过次数，真实反映完成一道题的实际代价。
+   - 原始资源消耗保留所有候选的实测值；没有通过记录或缺少完整数据时，不计算每次通过成本。默认报告不提供名次或候选推荐。
 4. **业务指标（`metrics`）**：
-   - 当任务声明了指标方向（如 `speedup: higher`、`max_abs_error: lower`），且对比双方在该题的有效轮次都观测到该指标时，报告会评估质量回退及通过率/费用/耗时之间的权衡。
+   - 当任务声明了指标方向（如 `speedup: higher`、`max_abs_error: lower`），且对比双方在该题的有效轮次都观测到该指标时，报告会描述各指标的变化。指标较多时逐题表展示每次的前几个指标，并汇总指标记录条数及部分示例；完整指标始终可在 `report.json` 的 `matrix` 中查阅。
 5. **模型身份未知时**：
    - 若日志未能确认实际运行的模型，报告保留实测 token 数，注明模型名来自请求配置，并留空依赖真实模型身份的费用估值。
 
@@ -97,6 +98,7 @@ runs/my-eval/
 ### 单次评测里的“同题对比”怎么看
 
 默认报告还会把两个候选在同一道题、同一轮次的实测结果两两对照：列出**均通过、仅 A 通过、仅 B 通过、均失败**，以及**有一方没得出有效结果**（例如缺失、待人工确认、验收或环境报错——这些情况都不会被当成候选失败）。
+重复失败原因按候选、判决类别及原因分组，逐题表和 `report.json` 仍保留每个试次的记录与证据链接。
 > 说明：本机直接运行时虽然会展示这些实测对照，但因为没有容器隔离，报告不会把它当成严格受控的正式对比结论。
 
 关于谁是“参照基准 A”：
@@ -115,7 +117,7 @@ cap-eval run eval.yaml --only workflow -o runs/new
 
 # 2. 与已有基线归档按题配对对比，并统一价目表
 cap-eval compare \
-  --arm raw=runs/baseline:raw-codex \
+  --arm raw=runs/baseline:raw-agent \
   --arm workflow=runs/new:workflow \
   --baseline raw \
   --prices litellm \

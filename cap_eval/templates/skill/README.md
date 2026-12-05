@@ -1,5 +1,14 @@
-# Skill vs native Agent
+# Skill 与裸 Agent 对比
 
-Log in to Codex or Claude Code, optionally run `cap-eval config use local-codex` (or local-claude) to select machine-wide infrastructure, then `cap-eval check` and `cap-eval run` here. The sample evaluates the word-count Skill against the same native CLI without the Skill. Set the Skill candidate's `path` directly to an existing directory or SKILL.md (absolute, relative or home paths); no copying is required. Edit `tasks/` and `verify.py` for your scenario. Add a `kind: workflow` candidate with its original command if desired. If `cap-eval` is not on PATH, use `python -m cap_eval` in the installed Python environment.
+先安装并登录 Codex 或 Claude Code，然后在项目目录执行：
 
-This is trusted local development, not container-level isolation. To use strict evaluation, configure a Linux Docker image and host API relay per the configuration guide. The script verifier is deterministic; verifier Agent use is optional. The report lists observed completion, tokens, and candidate time. Missing data is not zero.
+```sh
+cap-eval check
+cap-eval run
+```
+
+本例比较词数统计 Skill 与不带 Skill 的同一原生 Agent（默认 ID 为 `raw-agent`）。将 `eval.yaml` 中 Skill 候选的 `path` 改为你已有的 Skill 目录或 SKILL.md（支持绝对路径、相对路径和用户主目录路径），不需要复制文件。根据业务修改 `tasks/` 和 `verify.py`；也可以加入 `kind: workflow` 的候选，填写原有启动命令。
+
+模型、凭证和运行环境自动继承软件默认 Profile；如需固定本机 CLI 和订阅，可选择 `cap-eval config use local-codex` 或 `local-claude`。若终端找不到 `cap-eval`，在已安装的 Python 环境使用 `python -m cap_eval`。
+
+本机模式仅用于可信项目，不是容器级隔离。严格评测请选择 Linux Docker 和宿主 API 中继。示例使用确定性脚本验收，也可改用 Agent 验收。运行结束后打开 `report-latest.md`，查看通过题数、Token 与候选耗时；未知用量不会当作零。

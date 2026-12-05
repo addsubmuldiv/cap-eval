@@ -43,7 +43,7 @@ cap-eval run
 
 ### 1. 创建 Skill 对照项目
 
-本机先安装并登录 Codex 或 Claude Code（任选其一）。`skill` 模板默认配置了 `profile: default`：如果你还没做过全局配置，它会自动使用本机默认环境（优先用宿主环境变量里的 API Key，没有的话就复用你本机已登录的 CLI 订阅）。
+本机先安装并登录 Codex 或 Claude Code（任选其一）。模板、手写新版 YAML 和 `auto` 都默认使用同一个软件环境；如果你还没做过全局配置，内置本机环境会优先选择具有可用 API 凭证的 CLI，否则复用已登录订阅（仅适合可信本机项目）。
 
 ```sh
 cap-eval init my-eval --template skill
@@ -55,12 +55,11 @@ cd my-eval
 - `skills/word-count/`：这只是个示例。你可以在 `eval.yaml` 里直接填你现有 Skill 的目录或 `SKILL.md` 路径，不用把文件复制过来；Workflow 也一样，直接写现有脚本路径就行。
 - `tasks/<题号>/prompt.md`：每道题的题目描述（必填）；如果需要初始代码或数据文件，放在同级 `workspace/` 目录下。
 - `verify.py`：统一的验收脚本，按你的标准判断做没做对，并把 `pass`/`fail` 和原因写入框架指定的 JSON 文件。
-- `eval.yaml`：统一的评测主配置文件。所有评测对象都写在 `candidates` 列表；`kind: agent` 是不带 Skill 的裸 Agent。模型、凭证和执行环境由 `profile: default` 继承（自定义 Workflow 自己调用模型时，仍需接入可靠用量采集）。
+- `eval.yaml`：统一的评测主配置文件。所有评测对象都写在 `candidates` 列表；`kind: agent` 是不带 Skill 的裸 Agent（默认 ID 为 `raw-agent`）。模型、凭证和执行环境默认继承软件 Profile（自定义 Workflow 自己调用模型时，仍需接入可靠用量采集）。
 
 下面是一份可以按需增减候选的配置：
 
 ```yaml
-profile: default
 candidates:
   - id: my-skill
     kind: skill
@@ -90,17 +89,17 @@ candidates:
 
 ```sh
 cap-eval check
-cap-eval run -o runs/my-eval
+cap-eval run
 ```
 
-`cap-eval check` 会在不花钱调模型的前提下，把候选、题目、模型、计费方式、运行环境和总试验数先列出来检查一遍。确认没问题后再执行 `run`。跑完直接看 `runs/my-eval/report-latest.md`，不用再手动运行 `report`。
+`cap-eval check` 会在不调用模型的前提下，把候选、题目、模型、计费方式、运行环境和总试验数先列出来检查一遍。确认没问题后再执行 `run`。跑完打开终端打印的 `report-latest.md`，不用再手动运行 `report`。每次省略 `-o` 都会生成新运行目录；只有续跑同一份未变更的配置才复用原来的 `-o`，修改题目或候选后请换新目录。
 
 报告里会清楚列出：
-- 每个候选通过了几题、有效验收几次、一共花了多少 token 和时间（包含失败和重试的消耗）；
+- 每个候选通过了多少试次、有效验收几次、一共花了多少 token 和时间（包含失败和重试的消耗）；多轮时还区分每轮均通过和至少通过一次的题数，未执行的候选单独标明；
 - 同一道题同一轮里，哪些是双方都通过、只有一方通过、都失败，或者有一方没得出有效结果；
-- 失败原因以及对应的 `stderr` 日志链接，方便直接排查。
+- 失败原因以及对应的 `stderr` 日志链接，重复原因合并列出；完整逐题记录及业务指标保存在 `report.json`。
 
-> 说明：单次报告只客观展示各项实测数据与单项排名，不会强行打总分或替你下“谁绝对更好”的结论；没采集到用量的地方会标为未知，不会当成 0 来算。此外，本机直接运行缺少容器隔离，报告中会明确标注为“探索性观测”（仅作开发参考，正式对比请使用 Docker）。
+> 说明：单次报告只客观展示各项实测数据，不打总分、不做候选排名或推荐；更低的原始消耗不等于更高的交付效率。没采集到用量的地方会标为未知，不会当成 0 来算。此外，本机直接运行缺少容器隔离，报告中会明确标注为“探索性观测”（仅作开发参考，正式对比请使用 Docker）。
 
 ### 其他可用模板
 
@@ -129,11 +128,11 @@ cap-eval config check             # 检查环境、CLI 和凭证是否就绪
 如果你想**不写任何 YAML** 直接快速试跑一个可信的本机 Skill，可以这样：
 
 ```sh
-cap-eval auto --skill ./my-skill --with-baseline --tasks ./tasks --verifier ./verify.py --profile default --dry-run
+cap-eval auto --skill ./my-skill --with-baseline --tasks ./tasks --verifier ./verify.py --dry-run
 ```
 
 先用 `--dry-run` 看一遍预检结果，确认无误后把 `--dry-run` 去掉就会真正开始跑。
-> 小提示：执行一次 `cap-eval config use local-codex`（或 `local-claude`）后，手写 YAML 与 `auto` 默认继承同一个全局环境。只有在尚未配置全局文件且未显式选择 Profile 时，才不会自动复用本机订阅。`--write-config eval.yaml` 可导出同一套 YAML。
+> 小提示：不需要先创建全局配置，也不需要指定 `--profile default`。可用 `--write-config eval.yaml` 将参数导出为同一套 YAML；`profile: none`（或 `--profile none`）可关闭环境继承。
 
 如果需要通过密码连接远程 SSH 机器，请额外安装 `ssh` 依赖：
 

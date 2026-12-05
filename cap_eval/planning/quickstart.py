@@ -12,8 +12,8 @@ import subprocess
 import sys
 
 from ..sandbox.command_sandbox import IMAGE, apply_init_shell, checked_docker, probe_options
-from .config import Plan, SCHEMA_VERSION, bounded_int, build_plan, entries, load_mapping, metadata, nonempty, normalize_sandbox, command, command_files, workflow_input
-from .project_config import (BUDGETS, CONTAINER_OPTIONS, INTERNAL_PROFILE_FIELDS, LEGACY_COMPACT_FIELDS,
+from .config import Plan, SCHEMA_VERSION, bounded_int, build_plan, entries, load_mapping, metadata, nonempty, normalize_sandbox, command, command_files, validate_candidate_usage, workflow_input
+from .project_config import (BUDGETS, CONTAINER_OPTIONS, DEFAULT_AGENT_ID, INTERNAL_PROFILE_FIELDS, LEGACY_COMPACT_FIELDS,
                              PROJECT_FIELDS, RUNTIME_FIELDS, STATIC_OPTIONS, candidate_specs,
                              existing_path, inherited_reviewer, is_authored_project, is_unified,
                              read_task_collection, verifier_spec)
@@ -22,7 +22,7 @@ from ..accounting.metering import _gateway
 from ..sandbox.remote_docker import parse_remote_host
 from ..sandbox import resource_pool
 from ..storage import EvalError, path_digest, json_digest
-from ..accounting.usage import usage_settings
+from ..accounting.usage import subscription_gateway, usage_settings
 
 
 COMPACT_FIELDS = LEGACY_COMPACT_FIELDS
@@ -153,7 +153,7 @@ def harness_choices(requested, usage, label):
     """Explicit format and metering constrain auto selection, not just validation."""
     if not isinstance(requested, str) or requested not in ("auto", *HARNESSES):
         raise EvalError(f"{label}: use auto, codex, or claude-code.")
-    if usage.get("billing") == "subscription" and usage.get("metering"):
+    if usage.get("billing") == "subscription" and usage.get("metering") and not subscription_gateway(usage):
         raise EvalError(f"{label}: choose subscription billing or API relay metering, not both.")
     candidates = tuple(HARNESSES) if requested == "auto" else (requested,)
     eligible = tuple(kind for kind in candidates if usage.get("format", kind) == kind
@@ -163,26 +163,40 @@ def harness_choices(requested, usage, label):
     return eligible
 
 
-def reviewer_config(value, base, sandbox, check, *, credentials, trusted_local=False, preferred_agent=None):
+def select_credential_route(available, usage, *, trusted_subscription, frozen_agent=None, frozen_mode=None):
+    """Prefer ready API routes across compatible CLIs, not merely within the first CLI.
+
+    An archived implicit choice is kept even if its credentials are now absent;
+    preflight reports that failure instead of silently changing execution conditions.
+    """
+    if usage.get("billing") == "subscription" and not usage.get("metering"):
+        agent = next((kind for kind in available if subscription_file(kind)), available[0])
+        return agent, "subscription"
+    automatic = not usage.get("billing") and not usage.get("metering")
+    if automatic and frozen_agent in available and frozen_mode in ("api", "subscription"):
+        if frozen_mode != "subscription" or trusted_subscription:
+            return frozen_agent, frozen_mode
+    for kind in available:
+        if relay_ready(HARNESSES[kind][1], usage):
+            return kind, "api"
+    if automatic and trusted_subscription:
+        for kind in available:
+            if subscription_file(kind):
+                return kind, "subscription"
+    return available[0], "api"
+
+
+def archived_credential_mode(record):
+    usage = record.get("usage", {})
+    return record.get("credential_mode") or ("subscription" if usage.get("billing") == "subscription" and not usage.get("metering") else "api")
+
+
+def reviewer_config(value, base, sandbox, check, *, credentials, trusted_local=False, preferred_agent=None, prior=None):
     if set(value) - {"agent", "rubric", "skills", "tools", "model", "usage", "runtime"}:
         raise EvalError("Agent verifier accepts agent, rubric, skills, tools, model, runtime and usage.")
-    agent = value.get("agent")
+    requested = value.get("agent")
     usage = usage_settings(value.get("usage", {}))
-    eligible = harness_choices(agent, usage, "Verifier")
-    if agent == "auto":
-        choices = [kind for kind in eligible if check_harness(kind, sandbox, check)]
-        if preferred_agent in choices:
-            choices.remove(preferred_agent)
-            choices.insert(0, preferred_agent)
-        def ready(kind):
-            if usage.get("billing") == "subscription":
-                return bool(subscription_file(kind))
-            return relay_ready(HARNESSES[kind][1], usage) or (
-                trusted_local and not sandbox and not usage.get("billing") and not usage.get("metering")
-                and bool(subscription_file(kind)))
-        if not choices:
-            raise EvalError(f"Install {' or '.join(eligible)} for Agent verification; configure the reviewer in your software profile.")
-        agent = next((kind for kind in choices if ready(kind)), choices[0])
+    eligible = harness_choices(requested, usage, "Verifier")
     runtime = value.get("runtime", "docker")
     if runtime not in ("docker", "local"):
         raise EvalError("verifier.runtime must be docker or local.")
@@ -191,10 +205,21 @@ def reviewer_config(value, base, sandbox, check, *, credentials, trusted_local=F
         raise EvalError("Local reviewer requires local process execution without image or remote machines; use runtime: docker for strict evaluation.")
     if not local and not sandbox:
         raise EvalError("Agent verification requires a Docker image for strict judging. For trusted local development, set verifier.runtime: local explicitly.")
+    prior = prior or {}
+    frozen_agent = prior.get("agent")
+    frozen_mode = prior.get("credential_mode")
+    if requested == "auto" and frozen_agent in eligible:
+        eligible = (frozen_agent,)
+    choices = [kind for kind in eligible if check_harness(kind, sandbox, check)]
+    if not choices:
+        raise EvalError(f"Install {' or '.join(eligible)} for Agent verification; configure the reviewer in your software profile.")
+    if preferred_agent in choices:
+        choices.remove(preferred_agent)
+        choices.insert(0, preferred_agent)
+    agent, credential_mode = select_credential_route(choices, usage, trusted_subscription=local and trusted_local,
+                                                     frozen_agent=frozen_agent, frozen_mode=frozen_mode)
     if not local and credentials and sys.platform != "linux" and not check.hosts and (sandbox or {}).get("host", "local") == "local":
         check.issue("verifier.agent", "Strict local model relay requires Linux Docker; use WSL/Linux or configure machines: [ssh://host].")
-    if not check_harness(agent, sandbox, check):
-        check.issue("verifier.agent", f"Install {HARNESSES[agent][0]} {'on PATH' if local else 'in the evaluation image'}.")
     if local:
         check.issue("verifier.runtime", "Trusted local development only: process/workspace copies are not host isolation; do not use for untrusted candidates or hidden tests.", severity="warning")
     rubric = existing_path(value.get("rubric"), base, "verifier.rubric")
@@ -209,9 +234,7 @@ def reviewer_config(value, base, sandbox, check, *, credentials, trusted_local=F
         raise EvalError("verifier.tools must map tool names to Python scripts.")
     usage = dict(usage)
     meter = HARNESSES[agent][1]
-    subscription = usage.get("billing") == "subscription"
-    if local and trusted_local and not usage.get("metering") and not usage.get("billing"):
-        subscription = not relay_ready(meter, usage) and bool(subscription_file(agent))
+    subscription = credential_mode == "subscription"
     login = "codex login" if agent == "codex" else "claude (sign in)"
     if subscription:
         if not local or not trusted_local or usage.get("metering"):
@@ -472,22 +495,9 @@ def native_template(config, sandbox, check, existing):
     if not available:
         check.issue("harness", f"Install {' or '.join(choices)} on the execution host or in the selected image.")
         return {}
-    forced_subscription = common.get("billing") == "subscription"
     trusted_subscription = config.get("trusted_local_subscription") is True and not sandbox
-    automatic_route = not common.get("billing") and not common.get("metering")
-    def mode(kind):
-        if forced_subscription:
-            return "subscription"
-        if relay_ready(HARNESSES[kind][1], common):
-            return "api"
-        if trusted_subscription and automatic_route and subscription_file(kind):
-            return "subscription"
-        return None
-    harness = next((kind for kind in available if (bool(subscription_file(kind)) if forced_subscription else mode(kind))), available[0])
-    credential_mode = prior.get("credential_mode") if frozen == harness and automatic_route else None
-    if credential_mode == "subscription" and not trusted_subscription:
-        credential_mode = None
-    credential_mode = credential_mode or mode(harness) or "api"
+    harness, credential_mode = select_credential_route(available, common, trusted_subscription=trusted_subscription,
+                                                       frozen_agent=frozen, frozen_mode=prior.get("credential_mode"))
     binary, meter = HARNESSES[harness]
     argv = ([binary, "-c", 'web_search="disabled"', "exec", "--json", "--skip-git-repo-check",
              "--sandbox", "workspace-write"]
@@ -608,6 +618,11 @@ def explicit_command_model(argv, requested):
     return models[0] if models else None
 
 
+def native_command_harness(argv):
+    binary = Path(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe").removesuffix(".cmd")
+    return next((kind for kind, (program, _) in HARNESSES.items() if binary == program), None)
+
+
 def workflow_program(entry):
     if not isinstance(entry, list) or not entry or not isinstance(entry[0], str):
         return None
@@ -634,7 +649,7 @@ def authored_programs(config, tasks=()):
     return programs
 
 
-def resolve_verifiers(config, tasks, base, sandbox, check, *, unified, credentials, preferred_agent):
+def resolve_verifiers(config, tasks, base, sandbox, check, *, unified, credentials, preferred_agent, existing=None):
     """Use one verifier record per task; shared defaults are just a convenience."""
     shared = None
     if "verifier" in config or not unified:
@@ -646,6 +661,7 @@ def resolve_verifiers(config, tasks, base, sandbox, check, *, unified, credentia
     reviewers = []
     summaries = []
     rows = {row["id"]: row for row in check.tasks}
+    previous = {task["id"]: task.get("reviewer", {}) for task in (existing or {}).get("tasks", [])}
     for task in tasks or [None]:
         label = "verifier"
         spec = shared
@@ -663,12 +679,14 @@ def resolve_verifiers(config, tasks, base, sandbox, check, *, unified, credentia
             if (kind == "benchflow") != (backend == "benchflow"):
                 raise EvalError("BenchFlow tasks require verifier.kind: benchflow; other tasks use script, agent or manual.")
             value = inherited_reviewer(spec, config, runtime) if kind == "agent" and unified else {k: v for k, v in spec.items() if k != "kind"}
-            key = json_digest({"kind": kind, "value": value, "sandbox": runtime})
+            saved = previous.get((task or {}).get("id"), {}) if kind == "agent" else {}
+            prior = {"agent": saved.get("agent"), "credential_mode": archived_credential_mode(saved)} if saved else None
+            key = json_digest({"kind": kind, "value": value, "sandbox": runtime, "prior": prior})
             if key not in cache:
                 if kind == "agent":
                     reviewer = reviewer_config(value, base, runtime, check, credentials=credentials,
                                                trusted_local=config.get("trusted_local_subscription") is True,
-                                               preferred_agent=preferred_agent)
+                                               preferred_agent=preferred_agent, prior=prior)
                     cache[key] = (None, reviewer)
                 elif kind == "script":
                     if "path" in value:
@@ -688,8 +706,9 @@ def resolve_verifiers(config, tasks, base, sandbox, check, *, unified, credentia
                     reference = Path(task["prompt"]).with_name("acceptance.md")
                     if reference.is_file() and (not unified or reference.resolve() != Path(reviewer["rubric"]).resolve()):
                         task["reviewer_rubric"] = str(reference)
+                    route = reviewer.get("credential_mode", "api")
                     summary = {"agent": reviewer["agent"], "model": reviewer["model"],
-                               "credential_mode": reviewer.get("credential_mode", "api")}
+                               "credential_mode": route, "billing": reviewer["usage"].get("billing", route)}
                     rows[task["id"]]["reviewer"] = summary
                     summaries.append(summary)
                     reviewers.append(reviewer)
@@ -716,14 +735,8 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
         prior = existing
         if existing:
             saved = next((c for c in existing["candidates"] if c["id"] == identifier), None) if identifier else None
-            if saved is None and identifier is None and entry["kind"] == "agent":
-                requested_harness = effective.get("harness", "auto")
-                generated = [c for c in existing["candidates"] if c.get("kind") == "native" and c.get("harness")
-                             and c["id"] == f"raw-{c['harness']}" and requested_harness in ("auto", c["harness"])]
-                if len(generated) == 1:
-                    saved = generated[0]
             if saved and saved.get("harness"):
-                mode = saved.get("credential_mode") or ("subscription" if saved.get("usage", {}).get("billing") == "subscription" else "api")
+                mode = archived_credential_mode(saved)
                 prior = {"candidates": [saved], "quickstart": {"harness": saved["harness"], "credential_mode": mode}}
         cache_key = json_digest({"harness": effective.get("harness", "auto"), "model": effective.get("model", "auto"),
                                  "usage": settings, "prior": (prior or {}).get("quickstart", {}),
@@ -738,7 +751,7 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
             native_cache[cache_key] = resolved
         return native_cache[cache_key]
 
-    for key, entry in specs:
+    for index, (key, entry) in enumerate(specs):
         kind = entry["kind"]
         field = key
         try:
@@ -748,6 +761,15 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
             if "harness" in entry and (not isinstance(entry["harness"], str) or entry["harness"] not in ("auto", *HARNESSES)):
                 field = f"{key}.harness"
                 raise EvalError("Use auto, codex, or claude-code.")
+            if kind in ("skill", "agent") and "command" in entry:
+                field = f"{key}.command"
+                argv = command(entry["command"], field)
+                inferred = native_command_harness(argv) if argv else None
+                requested = entry.get("harness", config.get("harness", "auto"))
+                if inferred is None or requested not in ("auto", inferred):
+                    raise EvalError("An explicit Agent command must start with its selected Codex or Claude CLI; use kind: workflow for other executables.")
+                # A concrete command is more informative than an automatic CLI choice.
+                entry = {**entry, "harness": inferred}
             if kind == "skill":
                 field = f"{key}.path" if unified else key
                 path = skill_path(entry.get("path"), base, field)
@@ -767,11 +789,22 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
                     field = f"{key}.prompt_suffix"
                     candidate["prompt_suffix"] = nonempty(entry.get("prompt_suffix", f"Use {trigger} to complete this task."), field)
             elif kind == "agent":
-                launch = native(entry, entry.get("id"))
+                identifier = entry.get("id")
+                if unified and "id" not in entry:
+                    identifier = DEFAULT_AGENT_ID
+                    archived = (existing or {}).get("candidates", [])
+                    # Keep old default IDs for this position only when resuming.
+                    # The full manifest comparison still rejects any changed plan.
+                    if index < len(archived):
+                        saved = archived[index]
+                        if saved.get("kind") == "native" and saved.get("harness") in HARNESSES and saved["id"] in (
+                                DEFAULT_AGENT_ID, f"raw-{saved['harness']}"):
+                            identifier = saved["id"]
+                launch = native(entry, identifier)
                 if not launch:
                     continue
                 harness = launch["harness"]
-                candidate = {**launch, "id": nonempty(entry.get("id", f"raw-{harness}"), f"{key}.id"),
+                candidate = {**launch, "id": nonempty(identifier if unified else entry.get("id", f"raw-{harness}"), f"{key}.id"),
                              "kind": "native", "artifact_ref": harness}
             elif kind == "benchflow":
                 agent = nonempty(entry.get("agent"), f"{key}.agent")
@@ -817,8 +850,7 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
             if kind in ("skill", "agent") and "command" in entry and candidate.get("harness"):
                 field = f"{key}.command"
                 argv = workflow_command(entry["command"], base, field, container=bool(sandbox))
-                binary = Path(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe").removesuffix(".cmd")
-                if binary != HARNESSES[candidate["harness"]][0]:
+                if native_command_harness(argv) != candidate["harness"]:
                     raise EvalError("An explicit Agent command must start with its selected Codex or Claude CLI; use kind: workflow for other executables.")
                 requested = entry.get("model", config.get("model", "auto"))
                 if model := explicit_command_model(argv, requested):
@@ -847,10 +879,13 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
     for candidate in candidates:
         route = {**common, **candidate.get("usage", {})}
         subscription = candidate.get("credential_mode") == "subscription"
-        if subscription and route.get("metering"):
-            check.issue("usage", f"{candidate['id']}: choose subscription billing or API relay metering, not both.")
-        meter = route.get("metering")
         candidate["usage"] = route
+        try:
+            validate_candidate_usage(route, candidate["id"], benchflow="benchflow_agent" in candidate, subscription=subscription)
+        except EvalError as error:
+            check.issue("usage", error)
+            continue
+        meter = route.get("metering")
         all_metered |= bool(meter)
         if only and candidate["id"] not in only:
             continue
@@ -876,9 +911,8 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
                 if config.get("trusted_local_subscription"):
                     hint = f" Or run {login} to sign in and select a subscription profile if needed."
                 else:
-                    hint = (f" For trusted local tasks, run {login} and set trusted_local_subscription: true "
-                            "in YAML, select a trusted local profile (profile: default / --profile default uses the built-in one "
-                            "when no software config exists), or pass --trusted-local-subscription to cap-eval auto.")
+                    hint = (f" For trusted local tasks, run {login} and use profile: default / --profile default, "
+                            "or set trusted_local_subscription: true (auto: --trusted-local-subscription).")
             check.issue("credentials", f"Configure {names} and any provider base URL for {meter} on the launch host.{hint}")
             warned.add(meter)
     if sandbox and all_metered:
@@ -1001,7 +1035,7 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
     if profile_name is _UNRESOLVED_PROFILE:
         from .profiles import resolve_project_config
         try:
-            config, profile_name, task_collection = resolve_project_config(config, base)
+            config, profile_name, task_collection = resolve_project_config(config, base, existing=existing)
         except (EvalError, OSError, ValueError) as error:
             check.issue("profile", error)
             return check
@@ -1032,6 +1066,11 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
         suggestions = [f"{key} -> {match[0]}" for key in unknown
                        if (match := get_close_matches(key, sorted(allowed - INTERNAL_PROFILE_FIELDS), n=1, cutoff=0.7))]
         hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+        if unified and set(unknown) & {"skills", "workflows", "baseline", "schema_version", "suite"}:
+            hint += (" Do not mix legacy and unified YAML. Move skills/workflows into candidates "
+                     "(kind: skill with path, kind: workflow with path or command), add kind: agent "
+                     "instead of baseline: true, and use reference: raw-agent for that default Agent ID. "
+                     "See docs/configuration.md for the unified format.")
         check.issue("config", f"Unknown {'project' if unified else 'compact'} fields: {', '.join(unknown)}{hint}")
         return check
     for name in ("baseline", "trusted_local_subscription"):
@@ -1079,7 +1118,7 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
     native_candidates = [c for c in candidates if c.get("harness")]
     preferred = native_candidates[0]["harness"] if native_candidates else template.get("harness")
     reviewers = resolve_verifiers(config, tasks, base, sandbox, check, unified=unified, credentials=credentials,
-                                  preferred_agent=preferred)
+                                  preferred_agent=preferred, existing=existing)
     def available(program, runtime=sandbox, *, all_targets=True):
         if check.static_targets:
             return static_program_available(runtime, program, check, all_targets=all_targets)

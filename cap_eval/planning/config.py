@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import yaml
 
 from ..accounting.pricing import load_prices, validate_prices
-from ..accounting.usage import usage_settings
+from ..accounting.usage import subscription_gateway, usage_settings
 from ..native_harness import skill_installation, skill_name
 from ..report_columns import overview_columns
 from ..storage import EvalError, copy_pinned, file_digest, json_digest, path_digest, read_json, write_json
@@ -456,6 +456,16 @@ def workspace_input(entry, base, destination, sources, *, compact):
     return {"path": destination.as_posix(), "sha256": digest}
 
 
+def validate_candidate_usage(usage, candidate_id, *, benchflow=False, subscription=False):
+    """Check the effective route after shared and candidate settings are merged."""
+    if not usage.get("metering"):
+        return
+    if benchflow:
+        raise EvalError(f"{candidate_id}: BenchFlow uses native metering; omit usage.metering (CapEval API relay is not supported).")
+    if subscription or (usage.get("billing") == "subscription" and not subscription_gateway(usage)):
+        raise EvalError(f"{candidate_id}: choose subscription billing or API relay metering, not both.")
+
+
 def load_candidates(config: dict, config_dir: Path, backends: set[str], sources: dict, *, compact=False) -> list[dict]:
     candidates = []
     default_usage = usage_settings(config.get("usage", {}))
@@ -501,6 +511,8 @@ def load_candidates(config: dict, config_dir: Path, backends: set[str], sources:
         if "benchflow" in backends:
             candidate["benchflow_agent"] = nonempty(entry.get("benchflow_agent"), f"{candidate_id} benchflow_agent")
         usage = {**default_usage, **usage_settings(entry.get("usage", {}))}
+        validate_candidate_usage(usage, candidate_id, benchflow="benchflow" in backends,
+                                 subscription=candidate.get("credential_mode") == "subscription")
         if usage:
             candidate["usage"] = usage
         candidates.append(candidate)

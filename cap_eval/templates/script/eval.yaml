@@ -1,4 +1,5 @@
 # 离线示例：不使用模型或全局运行环境。
+# "{python}" 自动选择执行环境的 Python（本机为运行 CapEval 的解释器）。
 profile: none
 candidates:
   - id: workflow

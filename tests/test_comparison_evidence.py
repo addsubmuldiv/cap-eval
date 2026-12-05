@@ -375,7 +375,9 @@ def test_exploratory_mode_provides_labeled_regressions_pareto_and_arm_summary(tm
     assert pair["exploratory_assessment"]["regressions"] == []
     text = comparison_markdown(exp)
     assert "## 各候选跨题汇总（共同可比题）" in text
-    assert "探索性视图" in text and "对照占优（探索性）" in text
+    assert "探索性视图" in text and "适用条件与计量限制" in text
+    assert "对照占优" not in text and "基线占优" not in text
+    assert "## 重复试验" in text
 
 
 def test_trial_prefix_handles_utf8_bom_cleanly(tmp_path):

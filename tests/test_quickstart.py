@@ -49,8 +49,9 @@ def test_compact_check_run_resume_and_auto(tmp_path, monkeypatch, capsys):
     assert read_json(out / "manifest.json")["infra_retries"] == 1
 
     monkeypatch.chdir(tmp_path)
+    # Explicitly select the same unprofiled conditions as the legacy compact YAML.
     assert main(["auto", "--workflow", "review=workflow.py", "--tasks", "tasks",
-                 "--verifier", "verify.py", "-o", "auto-output"]) == 0
+                 "--verifier", "verify.py", "--profile", "none", "-o", "auto-output"]) == 0
     assert read_json(tmp_path / "auto-output" / "manifest.json")["fingerprint"] == read_json(out / "manifest.json")["fingerprint"]
 
 
@@ -118,7 +119,7 @@ def test_skill_and_baseline_use_isolated_homes_and_stdin(tmp_path, monkeypatch):
                  "--tasks", "tasks", "--verifier", "verify.py", "-o", "auto-output"]) == 0
     records = {record["candidate_id"]: record["verdict"] for record in
                map(read_json, (tmp_path / "auto-output").glob("trials/*/*/*/*/record.json"))}
-    assert records == {"raw-claude-code": "pass", "sample-skill": "pass"}
+    assert records == {"raw-agent": "pass", "sample-skill": "pass"}
 
 
 def test_resume_inspects_frozen_id_instead_of_changed_tag(tmp_path, monkeypatch):

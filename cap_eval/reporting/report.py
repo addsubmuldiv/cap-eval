@@ -19,6 +19,7 @@ from .task_stats import (delivery, exploratory_merge_evidence, merge_evidence, m
                          task_difference, task_sample)
 from ..accounting.usage import CACHE_FIELDS, INPUT_COMPONENTS, TOKEN_FIELDS, decimal_text
 from ..execution.trials import VALID_VERDICTS, Attempt, Slot, read_attempts, slots
+from ..planning.project_config import DEFAULT_AGENT_ID
 
 
 def summarize_usage(usage: list[dict], expected: int | None = None) -> dict:
@@ -291,6 +292,8 @@ def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict |
             "effective_prompt_sha256": record.get("effective_prompt_sha256"),
             "record": (path / ("judgment.json" if judgment else "record.json")).as_posix()
             if (attempt.path / "record.json").exists() else None,
+            "workspace": (path / "workspace").as_posix()
+            if (attempt.path / "workspace").is_dir() and not (attempt.path / "workspace").is_symlink() else None,
             "evidence": [(path / name).as_posix() for name in evidence],
         }, [record["usage"]], prices)
     return [{"task_id": task_id, "repeat": repeat, "results": results} for (task_id, repeat), results in rows.items()]
@@ -378,7 +381,7 @@ def observed_pair_outcomes(matrix, a, b):
 
 
 def comparison_reference(manifest):
-    """The generated raw Agent is the explicit compact baseline; otherwise honor the baseline ID.
+    """Honor the explicit reference or the stable (including historical) baseline ID.
 
     Do not infer a baseline from declaration order or from an arbitrary candidate name.
     """
@@ -386,6 +389,8 @@ def comparison_reference(manifest):
     explicit = manifest.get("quickstart", {}).get("reference")
     if explicit is not None and any(c["id"] == explicit for c in candidates):
         return explicit
+    if any(c["id"] == DEFAULT_AGENT_ID and c.get("kind") == "native" for c in candidates):
+        return DEFAULT_AGENT_ID
     harness = manifest.get("quickstart", {}).get("harness")
     if harness and any(c["id"] == f"raw-{harness}" and c.get("kind") == "native" for c in candidates):
         return f"raw-{harness}"
@@ -622,7 +627,7 @@ def efficiency_markdown(rows):
     return lines
 
 
-def trial_timing_text(timing: dict) -> str:
+def trial_timing_text(timing: dict, *, include_status=True) -> str:
     parts = []
     if (seconds := timing.get("candidate_seconds")) is not None:
         parts.append(f"执行 {seconds_text(seconds)} 秒")
@@ -637,11 +642,11 @@ def trial_timing_text(timing: dict) -> str:
             parts.append(f"{title} {seconds_text(timing[key])} 秒")
     status = timing.get("candidate_status")
     code = timing.get("candidate_returncode")
-    if status == "timeout":
+    if include_status and status == "timeout":
         parts.append("超时")
-    elif status == "start_error":
+    elif include_status and status == "start_error":
         parts.append("启动失败")
-    elif type(code) is int and code:
+    elif include_status and type(code) is int and code:
         parts.append(f"退出码 {code}")
     return " · ".join(parts)
 
@@ -736,8 +741,8 @@ def assessment_markdown(pair, *, arm_labels=("基线", "对照")):
         "degraded_delivery": "部分任务出现了更多异常退出后通过验收的交付。",
         "incomplete_efficiency": "单位成功成本或耗时缺少可比数据。",
         "incomplete_metrics": "部分预先指定的验收指标缺少完整测量。",
-        "insufficient_evidence": "部分任务缺少严格可比条件，正式配对差值不可用。",
-        "observed_regressions": "本批复测观察到回归。",
+        "insufficient_evidence": "正式配对证据有缺口；已观测结果与严格配对结论须分开理解。",
+        "observed_regressions": "本批复测观察到通过率下降或预先指定的验收指标退化。",
         "no_observed_regressions": "本批复测未观察到通过率或预先指定的验收指标退化。",
     }[status]
     lines = [text]
@@ -746,10 +751,12 @@ def assessment_markdown(pair, *, arm_labels=("基线", "对照")):
     if names := assessment["degraded_delivery_tasks"]:
         lines.append("异常交付占比上升的任务为 " + "、".join(names) + "。")
     if names := assessment["unassessed_tasks"]:
-        lines.append("正式配对条件不充分的任务为 " + "、".join(names) + "。")
+        preview = "、".join(names[:12])
+        lines.append(f"未计算正式配对差值的任务共 {len(names)} 题：{preview}"
+                     + (f"（另 {len(names) - 12} 题见逐题数据）" if len(names) > 12 else "") + "。")
     if exp := pair.get("exploratory_assessment"):
         if status == "insufficient_evidence" and exp["assessed_tasks"]:
-            parts = [f"探索性视图（含受限条件，共 {exp['assessed_tasks']} 题可比）"]
+            parts = [f"探索性视图（非正式配对结论；已计算 {exp['assessed_tasks']} 题的观测差值）"]
             if exp["pass_rate_improvements"]:
                 parts.append("通过率上升：" + "、".join(exp["pass_rate_improvements"]))
             if exp["pass_rate_regressions"]:
@@ -796,57 +803,69 @@ def decision_markdown(decision):
     evidence = f"证据等级：**{grade}**。" if len(rows) > 1 else "单候选实测结果。"
     lines = ["", "## 本次评测总结", "", evidence + "候选资源消耗包含失败及重试，不计入独立验收成本。", ""]
     show_tokens = decision["model_expected"]
-    lines += ["| 候选 | 通过 / 计划（有效验收） | 候选总耗时（秒） |" + (" 总 token | token / 通过 |" if show_tokens else ""),
-              "| --- | ---: | ---: |" + (" ---: | ---: |" if show_tokens else "")]
+    multi = any(r["planned"] > r["tasks_planned"] for r in rows)
+    lines += ["| 候选 | 通过试次 / 计划（有效验收） |"
+              + (" 每轮均通过题数 |" if multi else "")
+              + " 候选总耗时（秒） |" + (" 总 token | token / 通过 |" if show_tokens else ""),
+              "| --- | ---: |" + (" ---: |" if multi else "") + " ---: |" + (" ---: | ---: |" if show_tokens else "")]
     for r in rows:
+        if not r["attempts"]:
+            lines.append(f"| {r['id']} | 未执行（计划 {r['planned']}） |" + (" — |" if multi else "")
+                         + " — |" + (" — | — |" if show_tokens else ""))
+            continue
         seconds = seconds_text(r["seconds"]) if r["seconds"] is not None else (
             seconds_text(r["observed_seconds"]) + "（部分）" if r["observed_seconds"] is not None else "—")
-        line = f"| {r['id']} | {r['passed']}/{r['planned']}（{r['valid']}） | {seconds} |"
+        line = f"| {r['id']} | {r['passed']}/{r['planned']}（{r['valid']}） |"
+        if multi:
+            line += f" {number(r.get('tasks_all_passed'))}/{r['tasks_planned']} |"
+        line += f" {seconds} |"
         if show_tokens:
             tokens = number(r["tokens"]) if r["tokens"] is not None else (
                 number(r["observed_tokens"]) + "（部分）" if r["observed_tokens"] is not None else "—")
             line += f" {tokens} | {number(r['tokens_per_pass'])} |"
         lines.append(line)
     lines += ["", "**观测总结（各指标独立，不设权重）：**", ""]
-    ranks = decision["ranks"]
-    def placement(metric, row):
-        if not any(r["passed"] for r in rows):
-            return ""
-        rank = ranks[metric].get(row["id"])
-        if rank is None:
-            return ""
-        tied = list(ranks[metric].values()).count(rank) > 1
-        return f"（{'并列' if tied else ''}第 {rank} 名）"
     for r in rows:
-        facts = [f"至少通过一次的题目 {r['tasks_passed']}/{r['tasks_planned']}" + placement("passed_tasks", r),
-                 f"通过试次 {r['passed']}/{r['planned']}，有效验收 {r['valid']} 次"]
+        if not r["attempts"]:
+            lines.append(f"- **{r['id']}**：尚未执行（计划 {r['planned']} 个试次）。")
+            continue
+        facts = [f"通过试次 {r['passed']}/{r['planned']}，有效验收 {r['valid']} 次"]
+        if multi:
+            facts.extend([f"每轮均通过的题目 {number(r.get('tasks_all_passed'))}/{r['tasks_planned']}",
+                          f"至少通过一次的题目 {r['tasks_passed']}/{r['tasks_planned']}"])
         if r["seconds"] is not None:
-            facts.append(f"候选总耗时 {seconds_text(r['seconds'])} 秒" + placement("seconds", r))
+            facts.append(f"候选总耗时 {seconds_text(r['seconds'])} 秒")
         elif r["observed_seconds"] is not None:
             facts.append(f"已观测耗时 {seconds_text(r['observed_seconds'])} 秒（部分）")
         if show_tokens:
             if r["tokens"] is not None:
-                facts.append(f"总 Token {number(r['tokens'])}" + placement("tokens", r))
+                facts.append(f"总 Token {number(r['tokens'])}")
             elif r["observed_tokens"] is not None:
                 facts.append(f"已观测 Token {number(r['observed_tokens'])}（部分）")
         lines.append(f"- **{r['id']}**：" + "；".join(facts) + "。")
     lines.append("")
-    if len(rows) > 1:
-        if not any(r["passed"] for r in rows):
-            lines.append("尚无已通过的试次；仅展示原始资源消耗，不作名次描述。")
-        else:
-            lines.append("题数从多到少、耗时和 Token 从低到高分别排序；较低的原始总消耗不等于较高交付效率。")
+    if len(rows) > 1 and not any(r["passed"] for r in rows):
+        lines.append("尚无已通过的试次，无法比较成功交付效率。")
+    else:
+        lines.append("较低的原始总消耗不等于较高交付效率。")
     if decision["status"] == "limited":
-        lines.append("试验覆盖不完整或条件不一致：保留实际数值，不对缺乏可比证据的指标排名。")
+        lines.append("试验覆盖不完整或条件不一致：仅展示各自实测值，不据此推断可比的效率差异。")
     if len(rows) > 1:
-        lines.append("不提供综合排名或推荐；指标的重要性由使用者决定。")
+        lines.append("不提供候选排名或推荐；指标的重要性由使用者决定。")
     if "unconfirmed_models" in decision["limitations"]:
-        lines.append("模型名部分未获服务端确认；Token 排名仅是客户端实测计数，不代表严格效率结论。")
+        lines.append("模型名部分未获服务端确认；Token 仅为客户端实测计数，不代表严格效率结论。")
     if "different_models" in decision["limitations"]:
-        lines.append("实际模型组合不同，Token 不做直接排名。")
+        lines.append("实际模型组合不同，Token 数值不能直接视为可比的效率差异。")
     if not show_tokens:
         lines.append("未配置且未观测到候选模型用量，总结仅展示完成数和耗时；缺失用量不视为零。")
     return lines
+
+
+def local_only_pairs(pairs):
+    return bool(pairs) and all(
+        pair["evidence_grade"] == "exploratory" and not pair.get("exploratory_assessment")
+        and all("isolation_unverified" in task["limitations"] for task in pair["tasks"])
+        for pair in pairs)
 
 
 def observed_comparisons_markdown(report):
@@ -857,7 +876,9 @@ def observed_comparisons_markdown(report):
              "按同一题目、同一轮次的有效判决直接列出双方结果；仅描述已观测到的通过/失败，不推断因果或优劣。",
              "待验收、验收错误、基础设施故障及缺失试次不计作失败。"]
     if reference := report.get("comparison_reference"):
-        lines.append(f"本次指定参照候选为 {plain_cell(reference)}；包含它的比较固定以它为 A。")
+        lines.append(f"本次参照候选为 {plain_cell(reference)}；包含它的比较固定以它为 A。")
+    if local_only_pairs(pairs):
+        lines.append("本机运行缺少独立隔离证据，此处仅展示实测结果；严格配对数据见 report.json。")
     lines += ["", "| A | B | 均通过 | 仅 A 通过 | 仅 B 通过 | 均失败 | 无双有效判决 |",
               "| --- | --- | --- | --- | --- | --- | --- |"]
     def cell(items):
@@ -894,6 +915,79 @@ def failure_log_links(result):
             for log in result.get("evidence", []) if log.rsplit("/", 1)[-1] in labels]
 
 
+def failure_groups(report, verdicts):
+    """Group identical reasons without merging distinct candidates or verdicts."""
+    groups = defaultdict(list)
+    for row in report["matrix"]:
+        for arm, result in row["results"].items():
+            if result["verdict"] in verdicts:
+                groups[arm, result["verdict"], failure_text(result)].append(
+                    (row["task_id"], row["repeat"], result))
+    return groups
+
+
+def failure_groups_markdown(groups, *, prefix):
+    lines = []
+    for index, ((arm, verdict, reason), entries) in enumerate(groups.items(), 1):
+        group = f"{prefix}{index}"
+        lines.append(f"- **{group} · {plain_cell(arm)}（{verdict}，{len(entries)} 个试次）**：{plain_cell(reason)}")
+        examples = []
+        for task, repeat, result in entries[:12]:
+            label = f"{plain_cell(task)} #{repeat}"
+            examples.append(f"[{label}]({result['record']})" if result.get("record") else label)
+        lines.append("  - 题目/轮次：" + "、".join(examples)
+                     + (f"（另 {len(entries) - 12} 个试次，见逐题表及 report.json）" if len(entries) > 12 else ""))
+        # Logs are representative examples; all records and evidence are kept
+        # in the task matrix and report.json.
+        for task, repeat, result in entries:
+            if links := failure_log_links(result):
+                label = f"示例日志（{plain_cell(task)} #{repeat}）：" if len(entries) > 1 else "日志："
+                lines.append("  - " + label + " | ".join(links))
+                break
+    return lines
+
+
+def timing_status_is_in_detail(timing, detail):
+    status, code = timing.get("candidate_status"), timing.get("candidate_returncode")
+    if status == "timeout":
+        return "候选超时" in detail
+    if status == "start_error":
+        return "启动失败" in detail
+    return type(code) is int and code != 0 and f"候选退出码 {code}" in detail
+
+
+METRIC_DETAIL_LIMIT = 48
+TRIAL_METRIC_PREVIEW = 4
+
+
+def numeric_metrics(result):
+    return [(key, val) for key, val in result.get("metrics", {}).items() if type(val) in (int, float)]
+
+
+def metrics_markdown(report):
+    metrics = [(row["task_id"], row["repeat"], arm, key, val) for row in report["matrix"]
+               for arm, r in row["results"].items() for key, val in numeric_metrics(r)]
+    if not metrics:
+        return []
+    lines = ["", "## 验收指标", ""]
+    if len(metrics) <= METRIC_DETAIL_LIMIT:
+        lines += ["| 任务 | 轮次 | 候选 | 指标 | 实测值 |", "| --- | ---: | --- | --- | ---: |"]
+        lines.extend(f"| {t} | {i} | {a} | {table_value(k)} | {v:g} |" for t, i, a, k, v in metrics)
+        return lines
+    groups = defaultdict(list)
+    for task, repeat, arm, key, value in metrics:
+        groups[arm, key].append((task, repeat, value))
+    lines += [f"共 {len(metrics)} 条实测值。逐题表列出每个试次的前 {TRIAL_METRIC_PREVIEW} 项指标。仅按候选和指标名汇总记录条数，"
+              "每组预览前 3 条，不合并不同题目的实测数值。完整逐题指标见 [report.json](report.json) 的 matrix。",
+              "", "| 候选 | 指标 | 实测条数 | 题目/轮次：实测值（示例） |", "| --- | --- | ---: | --- |"]
+    for (arm, key), values in list(groups.items())[:METRIC_DETAIL_LIMIT]:
+        examples = "；".join(f"{table_value(task)} #{repeat}：{value:g}" for task, repeat, value in values[:3])
+        lines.append(f"| {table_value(arm)} | {table_value(key)} | {len(values)} | {examples} |")
+    if len(groups) > METRIC_DETAIL_LIMIT:
+        lines.append(f"另 {len(groups) - METRIC_DETAIL_LIMIT} 组指标见 report.json。")
+    return lines
+
+
 def markdown(report: dict, run_dir: Path | None = None) -> str:
     candidates = report["candidates"]
     observed = report["costs"]["observed_total"]
@@ -915,16 +1009,26 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
     if report.get("single_run_decision"):
         lines += decision_markdown(report["single_run_decision"])
     lines += ["", "## 候选结果", ""]
-    header = "| 候选 | 至少通过一次的题数 | 有效验收 | 通过 | 失败 | 待验收 | 验收错误 | 基础设施故障 | 缺失 |"
-    divider = "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    multi = report["repeats"] > 1
+    header = "| 候选 | 状态 |" + (" 每轮均通过题数 |" if multi else "") + " 至少通过一次的题数 | 有效验收 | 通过 | 失败 | 待验收 | 验收错误 | 基础设施故障 | 缺失 |"
+    divider = "| --- | --- |" + (" ---: |" if multi else "") + " ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     if show_model:
         header += " 已观测 token | 完整覆盖次数 | 每次通过的 token |"
         divider += " ---: | ---: | ---: |"
     lines += [header, divider]
     for row in candidates:
-        line = (f"| {row['id']} | {row['passed_tasks']}/{row['task_count']} | {row['valid_runs']}/{row['planned_runs']} "
-                f"| {row['passed_runs']} | {row['failed_runs']} | {row['pending_runs']} | {row.get('verification_error_runs', 0)} "
-                f"| {row['infra_error_runs']} | {row['missing_runs']} |")
+        unrun = row["missing_runs"] == row["planned_runs"]
+        if unrun:
+            lines.append(f"| {row['id']} | 未执行（计划 {row['planned_runs']}） |" + (" — |" if multi else "")
+                         + " — | — | — | — | — | — | — |" + f" {row['missing_runs']} |"
+                         + (" — | — | — |" if show_model else ""))
+            continue
+        line = f"| {row['id']} | {'部分执行' if row['missing_runs'] else '已记录'} |"
+        if multi:
+            line += f" {row['stability']['all_repeats_passed']}/{row['task_count']} |"
+        line += (f" {row['passed_tasks']}/{row['task_count']} | {row['valid_runs']}/{row['planned_runs']} "
+                 f"| {row['passed_runs']} | {row['failed_runs']} | {row['pending_runs']} | {row.get('verification_error_runs', 0)} "
+                 f"| {row['infra_error_runs']} | {row['missing_runs']} |")
         if show_model:
             usage = row["usage"]
             line += f" {observed_tokens(usage)} | {usage['coverage']['complete']} | {number(usage['tokens_per_pass'])} |"
@@ -932,6 +1036,8 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
     lines.append("")
     if show_model:
         for row in candidates:
+            if row["missing_runs"] == row["planned_runs"]:
+                continue
             usage = row["all_attempts"]["usage"]
             observed = "、".join(observed_model_display(value) for value in usage["observed_models"]) or "未上报"
             requested = requested_model_display(row["requested_model"], native=bool(row.get("harness")))
@@ -949,6 +1055,15 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
         lines += ["", "**本机开发模式（可信输入）**：验收 Agent 使用独立副本与本机进程，不提供容器级隔离；仅供开发调试，不能视为严格受控评测。"]
 
     lines += observed_comparisons_markdown(report)
+    failures = failure_groups(report, ("fail", "infra_error"))
+    verification_errors = failure_groups(report, ("verification_error",))
+    repeated_reasons = {}
+    for prefix, groups in (("F", failures), ("V", verification_errors)):
+        for index, (group, entries) in enumerate(groups.items(), 1):
+            if len(entries) > 1:
+                repeated_reasons[group] = f"{prefix}{index}"
+    compact_metrics = sum(len(numeric_metrics(r)) for row in report["matrix"]
+                          for r in row["results"].values()) > METRIC_DETAIL_LIMIT
     lines += ["", "## 任务和轮次", "", "| 任务 | 轮次 | " + " | ".join(row["id"] for row in candidates) + " |",
               "| --- | ---: | " + " | ".join("---" for _ in candidates) + " |"]
     for row in report["matrix"]:
@@ -957,46 +1072,54 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
             result = row["results"][candidate["id"]]
             verdict = result["verdict"]
             health = delivery(result)
+            if verdict == "missing":
+                verdict = "未执行"
             if result.get("record"):
                 verdict = f"[{verdict}]({result['record']})"
-            if timing := trial_timing_text(result.get("timing", {})):
+            detail = ""
+            if result["verdict"] in ("fail", "infra_error", "verification_error"):
+                reason = failure_text(result)
+                group = repeated_reasons.get((candidate["id"], result["verdict"], reason))
+                detail = f"原因见 {group}" if group else " ".join(reason.split())
+            timing_data = result.get("timing", {})
+            if timing := trial_timing_text(timing_data, include_status=not timing_status_is_in_detail(timing_data, detail)):
                 verdict += f" · {timing}"
             if health == "degraded":
                 verdict += " · 交付异常"
-            if result["verdict"] in ("fail", "infra_error"):
-                detail = " ".join(failure_text(result).split())
+            if detail:
                 if len(detail) > 180:
                     detail = detail[:177] + "…（见失败明细）"
                 verdict += " · " + plain_cell(detail)
+            if result["verdict"] == "pending" and result.get("workspace"):
+                verdict += f" · [交付物]({result['workspace']}/)"
+            if compact_metrics and (values := numeric_metrics(result)):
+                verdict += " · 指标：" + "；".join(plain_cell(f"{key}={value:g}")
+                                               for key, value in values[:TRIAL_METRIC_PREVIEW])
+                if len(values) > TRIAL_METRIC_PREVIEW:
+                    verdict += f"（另 {len(values) - TRIAL_METRIC_PREVIEW} 项见 report.json）"
             results.append(verdict)
         lines.append(f"| {row['task_id']} | {row['repeat']} | " + " | ".join(results) + " |")
 
-    failures = [(row["task_id"], row["repeat"], arm, result)
-                for row in report["matrix"] for arm, result in row["results"].items()
-                if result["verdict"] in ("fail", "infra_error")]
     if failures:
         lines += ["", "## 失败与异常明细", ""]
-        for task, repeat, arm, result in failures:
-            prefix = f"- **{plain_cell(task)}/{plain_cell(arm)} #{repeat}**（{result['verdict']}）："
-            links = ([f"[原始记录]({result['record']})"] if result.get("record") else []) + failure_log_links(result)
-            lines.append(prefix + plain_cell(failure_text(result)) + ("；" + " | ".join(links) if links else ""))
+        lines += failure_groups_markdown(failures, prefix="F")
 
-    verification_errors = [(row["task_id"], row["repeat"], arm, result)
-                           for row in report["matrix"] for arm, result in row["results"].items()
-                           if result["verdict"] == "verification_error"]
     if verification_errors:
         lines += ["", "## 验收错误", "", "这些试次未得到有效判决，不计为候选失败，也不自动重试候选。", ""]
-        for task, repeat, arm, result in verification_errors:
-            lines.append(f"- **{task}/{arm} #{repeat}**：{table_value(result.get('reason') or '验收未生成有效判决')}。")
-            for log in result.get("evidence", []):
-                if log.endswith(("verifier.stderr.log", "reviewer.stderr.log")):
-                    lines.append(f"  - [验收错误日志]({log})")
-    pending = next(((row["task_id"], arm, row["repeat"]) for row in report["matrix"]
+        lines += failure_groups_markdown(verification_errors, prefix="V")
+    pending = next(((row["task_id"], arm, row["repeat"], result) for row in report["matrix"]
                     for arm, result in row["results"].items() if result["verdict"] == "pending"), None)
     if pending:
-        task_id, arm, repeat = pending
+        task_id, arm, repeat, result = pending
         command_dir = str(run_dir.resolve()) if run_dir is not None else "<run-dir>"
-        lines += ["", "## 待人工验收", "", "先检查交付物，将证据写入 review-notes.md（替换为实际证据路径），按真实结果选择 pass 或 fail：", "",
+        lines += ["", "## 待人工验收", "", f"以 {task_id}/{arm} 第 {repeat} 轮为例："]
+        if workspace := result.get("workspace"):
+            lines.append(f"- 交付物目录：[workspace]({workspace}/)")
+        else:
+            lines.append("- 未发现已归档的交付物目录，请先查看原始记录及其证据。")
+        if record := result.get("record"):
+            lines.append(f"- [原始记录]({record})")
+        lines += ["", "先检查交付物，将证据写入 review-notes.md（替换为实际证据路径），按真实结果选择 pass 或 fail：", "",
                   "```sh", f'cap-eval judge "{command_dir}" --task {task_id} --candidate {arm} --repeat {repeat} --verdict pass --evidence review-notes.md',
                   "```", "", "judge 会自动更新 report-latest.md，打开最新报告即可。" if run_dir is not None else "将 <run-dir> 替换为本次运行目录；judge 会自动更新 report-latest.md。"]
     if report["repeats"] > 1:
@@ -1006,17 +1129,15 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
         for row in candidates:
             stats = row["stability"]
             rate = stats["mean_pass_at_1"]
+            if row["missing_runs"] == row["planned_runs"]:
+                lines.append(f"| {row['id']} | 未执行 | — | — | — |")
+                continue
             lines.append(f"| {row['id']} | {stats['fully_judged_tasks']}/{row['task_count']} | "
                          f"{percent(rate * 100 if rate is not None else None)} | "
                          f"{stats['all_repeats_passed']} | {stats['flaky_tasks']} |")
     lines += timing_markdown(candidates)
 
-    local_pairs = bool(report["comparisons"]) and all(
-        pair["evidence_grade"] == "exploratory" and not pair.get("exploratory_assessment") and all("isolation_unverified" in task["limitations"] for task in pair["tasks"])
-        for pair in report["comparisons"])
-    if local_pairs:
-        lines += ["", "## 逐题配对证据", "", "本机运行缺少独立隔离证据，以上为直接观测；严格配对差值不展示。完整配对数据保存在 report.json。"]
-    elif report["comparisons"]:
+    if report["comparisons"] and not local_only_pairs(report["comparisons"]):
         lines += ["", "## 逐题配对", "",
                   "下表的差值仅在配对条件允许时展示。A 为参照、B 为对照；通过率和费用差值为 B−A，节省百分比为 (A−B)/A。正式统计以题目为单位，双方有效轮次取各题两组较小值的合计；不假设重复试验按轮次配对。耗时取正常交付且通过验收的各组中位数，再对可比题目求和。", "",
                   "| A（参照） | B（对照） | 双方有效轮次（逐题取小） | B 通过率较高题数 | B 通过率较低题数 | 平均逐题通过率差值（B−A） | 双方用量完整轮次（逐题取小） | token 节省 | 可比较耗时的题数 | 执行耗时节省 | API 等价费用差值（B−A） |",
@@ -1076,11 +1197,7 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
             if show_cache:
                 lines += ["", "已测命中率为缓存读取 token 除以缓存明细已测输入 token。"]
         lines += efficiency_markdown((c["id"], c["all_attempts"], c["passed_usage"]) for c in candidates)
-    metrics = [(row["task_id"], row["repeat"], arm, key, val) for row in report["matrix"] for arm, r in row["results"].items()
-               for key, val in r.get("metrics", {}).items() if type(val) in (int, float)]
-    if metrics:
-        lines += ["", "## 验收指标", "", "| 任务 | 轮次 | 候选 | 指标 | 实测值 |", "| --- | ---: | --- | --- | ---: |"]
-        lines.extend(f"| {t} | {i} | {a} | {table_value(k)} | {v:g} |" for t, i, a, k, v in metrics)
+    lines += metrics_markdown(report)
     if show_model:
         lines += pricing_markdown(report)
     lines += ["", "## 运行记录", "", f"运行清单指纹 `{report['manifest_fingerprint']}`。"]
@@ -1099,8 +1216,9 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
         report["source_manifest_uri"] = (run_dir / "manifest.json").resolve().as_uri()
         for row in report["matrix"]:
             for entry in row["results"].values():
-                if entry.get("record"):
-                    entry["record"] = (run_dir / entry["record"]).resolve().as_uri()
+                for key in ("record", "workspace"):
+                    if entry.get(key):
+                        entry[key] = (run_dir / entry[key]).resolve().as_uri()
                 entry["evidence"] = [(run_dir / p).resolve().as_uri() for p in entry.get("evidence", [])]
                 for item in (entry.get("failure") or {}).get("analysis", {}).get("evidence", []):
                     item["record_path"] = (run_dir / item["record_path"]).resolve().as_uri()

@@ -1,11 +1,13 @@
 """Compare manifest-bound candidate results without modifying archived runs."""
 
+from collections import defaultdict
 from decimal import Decimal
 from pathlib import Path
 
 from ..planning.config import SAFE_ID, load_manifest
 from .report import (amount_list, assessment_markdown, cache_fraction, compare_task_evidence, condition_text, cost_delta_text,
-                     efficiency_markdown, matrix_rows, number, observed_tokens, percent, seconds_text, skill_note,
+                     efficiency_markdown, matrix_rows, number, observed_model_display, observed_tokens, percent,
+                     requested_model_display, seconds_text, skill_note,
                      table_value, task_evidence)
 from ..storage import EvalError, json_digest
 from .task_stats import exploratory_merge_evidence, merge_evidence, pareto_outcome
@@ -131,15 +133,18 @@ def comparison_markdown(result):
     lines = ["# CapEval 跨运行对照", ""]
     for label, source in result["arms"].items():
         mode = " · ".join(v for v in (source["kind"], source["trigger_mode"], source["harness"]) if v)
+        model = requested_model_display(source["requested_model"], native=bool(source["harness"]))
         lines.append(f"- {label} · {table_value(source['candidate'])} · {table_value(source['artifact_ref'])}"
-                     + (f" · {mode}" if mode else "") + f" · 请求模型 {source['requested_model']} · `{source['run']}`")
+                     + (f" · {mode}" if mode else "") + f" · 请求模型：{table_value(model)} · `{source['run']}`")
     lines += _arm_summary_rows(result)
     for pair in result["comparisons"]:
         a, b = pair["baseline"], pair["candidate"]
         lines += ["", f"## {a} 与 {b}", "", *assessment_markdown(pair), "",
-                  "通过数的分母为有效验收次数，耗时取正常交付且通过的轮次中位数。总差值包含失败和重试。", "",
-                  "| 任务 | 通过次数 | 通过率变化 | 执行秒数 | token 差值 | API 等价费用差值 |",
+                  "按 A → B 展示实测值；通过数的分母为有效验收次数，耗时取正常交付且通过的轮次中位数。"
+                  "差值为 B−A，总资源差值包含失败和重试。缺少正式配对条件时，差值留空或标注为探索性。", "",
+                  "| 任务 | 通过次数（A → B） | 通过率差值 | 执行秒数（A → B） | token 差值 | API 等价费用差值 |",
                   "| --- | --- | ---: | --- | ---: | --- |"]
+        condition_groups = defaultdict(list)
         for row in pair["tasks"]:
             name = row["task_id"]
             if row["incompatible"]:
@@ -147,27 +152,27 @@ def comparison_markdown(result):
                 continue
             old, new = [result["evidence"][label][name]["outcomes"] for label in (a, b)]
             passes = " → ".join(f"{o['passed']}/{o['valid']}（计划 {o['planned']}）" for o in (old, new))
-            if row["limitations"]:
-                passes += " · 探索性（" + condition_text(row["limitations"]) + "）"
-            if row["meter_limitations"]:
-                passes += " · 计量条件（" + condition_text(row["meter_limitations"]) + "）"
+            if row["limitations"] or row["meter_limitations"]:
+                condition_groups[tuple(row["limitations"]), tuple(row["meter_limitations"])].append(name)
             seconds = " → ".join(seconds_text(o["median_seconds"]) for o in (old, new))
             cost = row["cost_delta"]
-            lines.append(f"| {name} | {passes} | {percent(row['pass_delta_pp'], ' 个百分点')} | {seconds} | "
+            delta = percent(row["pass_delta_pp"], " 个百分点")
+            if row["pass_delta_pp"] is not None and row["evidence_grade"] == "exploratory":
+                delta += "（探索性）"
+            lines.append(f"| {name} | {passes} | {delta} | {seconds} | "
                          f"{number(row['token_delta'])} | {cost_delta_text(cost)} |")
-        labels = {"candidate_dominates": "对照占优", "baseline_dominates": "基线占优", "tied": "持平",
-                  "tradeoff": "各有取舍", "insufficient_evidence": "证据不足"}
-        pareto_lines = []
-        for row in pair["tasks"]:
-            name = row["task_id"]
-            value = row["pareto"]
-            label_text = labels[value]
-            if value == "insufficient_evidence" and (exp_p := row.get("exploratory_pareto")):
-                if exp_p != "insufficient_evidence":
-                    label_text = f"{labels[exp_p]}（探索性）"
-            pareto_lines.append(f"- {name} · {label_text}")
-        lines += ["", "逐题比较通过率、正常交付率、每次通过的 API 等价费用和耗时，以及任务预先指定的验收指标。", "",
-                  *pareto_lines]
+        if condition_groups:
+            lines += ["", "**适用条件与计量限制（相同条件合并列出）**", ""]
+            for (limits, meters), names in condition_groups.items():
+                scope = f"全部 {len(names)} 题" if len(names) == len(pair["tasks"]) else (
+                    f"{len(names)} 题：" + "、".join(names[:12])
+                    + (f"（另 {len(names) - 12} 题）" if len(names) > 12 else ""))
+                details = []
+                if limits:
+                    details.append("正式配对条件：" + condition_text(limits))
+                if meters:
+                    details.append("计量条件：" + condition_text(meters))
+                lines.append(f"- {scope}；" + "；".join(details) + "。")
     lines += ["", "## 各候选的实测结果", "",
               "| 候选 | 任务 | 正常交付并通过 | 已观测 token | 用量完整轮次 | 已计价部分 | 完整 API 等价费用 | 计价条数 |",
               "| --- | --- | ---: | ---: | ---: | --- | --- | ---: |"]
@@ -179,13 +184,14 @@ def comparison_markdown(result):
                 notes.append(f"- {label} · {task} · " + skill_note(stats["skill_activity"]))
             price = evidence["pricing"]["estimated"] or {}
             conditions = evidence["conditions"]
-            routes = [f"{model}（{', '.join(sorted({r[1] or r[2] or '档位未知' for r in values}))}）"
+            routes = [f"{observed_model_display(model)}（{', '.join(sorted({r[1] or r[2] or '档位未知' for r in values}))}）"
                       for model, values in conditions["routes"].items()]
             if conditions["observed_models"]:
-                notes.append(f"- {label} · {task} · 实测模型 " + "、".join(routes or conditions["observed_models"]) + "。")
+                notes.append(f"- {label} · {task} · 实测模型 " + "、".join(
+                    routes or [observed_model_display(model) for model in conditions["observed_models"]]) + "。")
             if conditions["unconfirmed_models"]:
                 notes.append(f"- {label} · {task} · 部分请求缺少实际返回的模型标识，记录中的名称为 "
-                             + "、".join(conditions["unconfirmed_models"]) + "。")
+                             + "、".join(requested_model_display(model) for model in conditions["unconfirmed_models"]) + "。")
             observed = observed_tokens(usage)
             priced = f"{price['priced_observations']}/{price['observations']}" if price.get("observations") else "—"
             lines.append(f"| {label} | {task} | {stats['clean_passes']}/{stats['passed']} | {observed} | "
@@ -198,14 +204,15 @@ def comparison_markdown(result):
         lines += ["", "## 验收指标", "", *notes]
     lines += efficiency_markdown((f"{arm} / {task}", e["all_attempts"], e["passed_usage"])
                                  for arm, tasks in result["evidence"].items() for task, e in tasks.items())
-    lines += ["", "## 重复试验", "", "区间为逐题通过率的 Wilson 95% 区间。至少两次有效验收时列出重复试验的结果。", "",
-              "| 候选 / 任务 | 通过率区间 | k | 至少一次通过 | 全部通过 |", "| --- | --- | ---: | ---: | ---: |"]
-    for arm, tasks in result["evidence"].items():
-        for task, e in tasks.items():
-            stats = e["outcomes"]
+    repeated = [(arm, task, e["outcomes"]) for arm, tasks in result["evidence"].items()
+                for task, e in tasks.items() if e["outcomes"]["valid"] >= 2]
+    if repeated:
+        lines += ["", "## 重复试验", "", "区间为逐题通过率的 Wilson 95% 区间。仅列出至少有两次有效验收的组合。", "",
+                  "| 候选 / 任务 | 通过率区间 | k | 至少一次通过 | 全部通过 |", "| --- | --- | ---: | ---: | ---: |"]
+        for arm, task, stats in repeated:
             bounds = " – ".join(percent(100*x) for x in stats["wilson_95"]) if stats["wilson_95"] else "—"
             k = str(min(3, stats["valid"]))
-            rep = stats["repeat_rates"].get(k) if stats["valid"] >= 2 else None
+            rep = stats["repeat_rates"].get(k)
             lines.append(f"| {arm} / {task} | {bounds} | {k if rep else '—'} | "
                          f"{percent(100*rep['pass_at_k']) if rep else '—'} | {percent(100*rep['pass_all_k']) if rep else '—'} |")
     return "\n".join(lines) + "\n"

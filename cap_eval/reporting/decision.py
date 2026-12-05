@@ -1,4 +1,4 @@
-"""Independent observed metric ranks; never select a candidate or combine metrics."""
+"""Observed metrics; never select a candidate or combine metrics."""
 from math import isfinite
 
 
@@ -11,9 +11,15 @@ def single_run_decision(candidates, comparisons, *, model_expected=False):
     for c in candidates:
         resources = c["all_attempts"]
         usage = resources["usage"]
+        tasks_planned = c.get("task_count", c["planned_runs"])
+        tasks_passed = c.get("passed_tasks", c["passed_runs"])
+        all_passed = c.get("stability", {}).get("all_repeats_passed")
+        if all_passed is None and c["planned_runs"] == tasks_planned:
+            all_passed = tasks_passed
         rows.append({"id": c["id"], "passed": c["passed_runs"], "valid": c["valid_runs"],
-                     "planned": c["planned_runs"], "tasks_passed": c.get("passed_tasks", c["passed_runs"]),
-                     "tasks_planned": c.get("task_count", c["planned_runs"]), "tokens": usage["total_tokens"],
+                     "planned": c["planned_runs"], "tasks_passed": tasks_passed,
+                     "tasks_planned": tasks_planned, "tasks_all_passed": all_passed,
+                     "tokens": usage["total_tokens"],
                      "observed_tokens": usage["observed_total_tokens"] if usage["by_model"] else None,
                      "models": sorted(usage["by_model"]), "unconfirmed_models": usage.get("unconfirmed_models", []),
                      "seconds": resources["seconds"], "observed_seconds": resources["observed_seconds"],
@@ -43,17 +49,21 @@ def single_run_decision(candidates, comparisons, *, model_expected=False):
         limits.append("unconfirmed_models")
     if comparable and not time_comparable:
         limits.append("incomplete_time")
-    # Competition ranks (1, 1, 3) in each independent metric. No composite score.
-    def rank(key, enabled, reverse=False):
-        if not enabled:
-            return {}
-        values = sorted((r[key] for r in rows), reverse=reverse)
-        return {r["id"]: values.index(r[key]) + 1 for r in rows}
+    # Retain the historical machine-readable rank fields. Raw resource totals
+    # for candidates without a successful delivery are not efficiency ranks.
+    passing = [r for r in rows if r["passed"] > 0]
 
-    ranks = {"passed_tasks": rank("tasks_passed", comparable, True),
-             "passed_runs": rank("passed", comparable, True),
-             "tokens": rank("tokens", token_comparable),
-             "seconds": rank("seconds", time_comparable)}
+    def rank(key, enabled, reverse=False, eligible=None):
+        eligible = rows if eligible is None else eligible
+        if not enabled or len(eligible) < 2:
+            return {}
+        values = sorted((r[key] for r in eligible), reverse=reverse)
+        return {r["id"]: values.index(r[key]) + 1 for r in eligible}
+
+    ranks = {"passed_tasks": rank("tasks_passed", comparable and bool(passing), True),
+             "passed_runs": rank("passed", comparable and bool(passing), True),
+             "tokens": rank("tokens", token_comparable, eligible=passing),
+             "seconds": rank("seconds", time_comparable, eligible=passing)}
     return {"rows": rows, "grade": grade, "model_expected": model_expected,
             "ranks": ranks, "limitations": limits,
             "status": "single_candidate" if len(rows) < 2 else "observed" if comparable else "limited",
@@ -64,11 +74,22 @@ def single_run_decision(candidates, comparisons, *, model_expected=False):
 
 
 def decision_text(result):
-    if result["rows"] and not any(r["passed"] for r in result["rows"]):
-        return "Observed metrics: no observed passing trials; resource totals are raw consumption, not successful-delivery efficiency"
     parts = []
-    for label, key in (("Most passed trials", "completion_leaders"), ("Lowest raw total tokens", "token_leaders"),
-                       ("Lowest raw total time", "time_leaders")):
-        if names := result[key]:
-            parts.append(f"{label}: {', '.join(names)}")
-    return "Observed metrics: " + "; ".join(parts) if parts else "Observed metrics: insufficient comparable data for ranks"
+    for row in result["rows"]:
+        if not row["attempts"]:
+            continue
+        facts = []
+        if row["seconds"] is not None:
+            facts.append(f"{row['seconds']:.3f}s")
+        elif row["observed_seconds"] is not None:
+            facts.append(f"{row['observed_seconds']:.3f}s observed (partial)")
+        if result["model_expected"]:
+            if row["tokens"] is not None:
+                facts.append(f"{row['tokens']:,} tokens")
+            elif row["observed_tokens"] is not None:
+                facts.append(f"{row['observed_tokens']:,} tokens observed (partial)")
+        parts.append(f"{row['id']}: " + (", ".join(facts) if facts else "not measured"))
+    if not any(r["passed"] for r in result["rows"]):
+        parts.append("no observed passing trials; successful-delivery efficiency is unavailable")
+    return "Observed resource totals (including failed attempts and retries): " + (
+        "; ".join(parts) if parts else "not measured")

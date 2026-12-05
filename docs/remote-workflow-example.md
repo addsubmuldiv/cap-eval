@@ -11,9 +11,9 @@ candidates:
     kind: workflow
     command: ["python", "./workflows/onboard.py"]
     usage: {provider: openai, metering: openai-relay}
-  - id: raw-codex
+  - id: raw-agent
     kind: agent
-reference: raw-codex
+reference: raw-agent
 harness: codex
 model: your-model-id
 tasks:

@@ -18,6 +18,7 @@ CONTAINER_OPTIONS = ("shm_size", "pids_limit", "tmpfs_exec", "init_shell", "env"
 STATIC_OPTIONS = ("host", "remote_root", "relay_port", "devices", "device_groups", "network")
 RUNTIME_FIELDS = {"image", "mounts", *CONTAINER_OPTIONS, *STATIC_OPTIONS}
 BUDGETS = {"cards": 0, "timeout_seconds": 600, "verifier_timeout_seconds": 60}
+DEFAULT_AGENT_ID = "raw-agent"
 COMMON_FIELDS = {"tasks", "verifier", "harness", "machines", "image", "mounts", "defaults", "model", "pricing", "repeats",
                  "infra_retries", "schedule", "pinned_files", "usage", "verifier_inputs", "cache_policy",
                  "trusted_local_subscription", "resource_wait_seconds", "metrics", "report_columns", "report_agent",

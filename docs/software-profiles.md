@@ -20,7 +20,7 @@ cap-eval config check             # 预检 CLI、凭证、机器、镜像和验�
 
 | Profile | 使用的模型 CLI | 凭证方式 | 运行环境 |
 | --- | --- | --- | --- |
-| `local-auto` | 自动探测可用 CLI | 优先用 API Key，没有则复用已登录订阅 | 本机进程（可信开发） |
+| `local-auto` | 自动探测可用 CLI | 在兼容 CLI 中优先选择可用 API 路由，否则复用已登录订阅 | 本机进程（可信开发） |
 | `local-codex` | Codex | 本机已登录订阅 | 本机进程（可信开发） |
 | `local-claude` | Claude Code | 本机已登录订阅 | 本机进程（可信开发） |
 | `docker-linux` | Codex | 宿主 API Key 中继 | Linux Docker（示例，需先准备镜像） |
@@ -96,9 +96,9 @@ cap-eval run
 
 当多个地方都配了参数时，按以下规则生效：
 1. **命令行最优先**：`cap-eval run --profile NAME`（或 `check --profile NAME`）会覆盖项目里写的 `profile: NAME`。
-2. **`default` 的含义**：如果全局文件存在，项目写 `profile: default` 或省略 Profile 都会继承 `default_profile`。如果文件尚不存在，显式写 `profile: default` 会启用内置默认环境；省略则不会隐式复用本机订阅。
+2. **`default` 的含义**：新版 YAML 与 `auto` 省略 Profile 或写 `profile: default` 都会继承 `default_profile`。全局文件尚不存在时自动使用内置 `local-auto`，不会创建文件。只有旧版目录简写保留无全局文件时省略 Profile 的历史行为。
 3. **项目与单项覆盖**：项目的 `defaults`、`usage` 和 `env` 按子字段合并；候选还可单独指定模型、CLI 或计量设置，题目可覆盖预算与验收方式。Agent 验收的基础设施默认值同样应用于单题验收对象。
 4. **关闭继承**：写 `profile: none` 或传 `--profile none` 可以禁用 Profile 继承。旧版显式执行计划仍保持原有行为，迁移后的项目统一使用上述规则。
 5. **归档可追溯**：每次运行的 `manifest.json` 都会锁死当时用到的 Profile 名称和实际参数。之后你改了全局 Profile，不会影响以前跑过的报告；但如果你用原来的 `-o` 目录续跑时环境已经不兼容，框架会拒绝续跑，提示你换一个新的输出目录。
 
-> **关于 `cap-eval auto`**：用 `auto` 免配置试跑时也支持 `--profile`。如果还没创建全局配置文件，本机可信任务建议加上 `--profile default`；如果不加，会沿用旧版凭证逻辑（不会自动复用本机订阅）。用 `--write-config` 导出项目配置时，不会把全局 Profile 的默认参数硬编码进去。
+> **关于 `cap-eval auto`**：与新版 YAML 使用同一默认 Profile；需要覆盖时才传 `--profile NAME`，纯离线运行可使用 `--profile none`。用 `--write-config` 导出项目配置时，不会把全局 Profile 的默认参数硬编码进去。

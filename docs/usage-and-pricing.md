@@ -80,7 +80,7 @@ cap-eval usage claude-code claude.jsonl \
   --prices official
 ```
 
-> 当使用订阅套餐（如 GLM Coding Plan）时，按量价算出的金额代表 **API 等价费用**，实际支出以订阅/平台扣费记录为准；客户端自身估算金额会单独列在回报金额栏，不与 API 价目表混淆。
+> 当使用订阅套餐（如 GLM Coding Plan）时，按量价算出的金额代表 **API 等价费用**，实际支出以订阅/平台扣费记录为准；客户端自身估算金额会单独列在回报金额栏，不与 API 价目表混淆。上述 `billing: subscription` 仅是第三方计费标记，实际凭证路由仍是 API 中继；应明确填写第三方 `provider`，配置相应宿主 API Key 和 Base URL，不复用本机 CLI 登录。没有明确第三方渠道时，订阅计费与 API 中继的矛盾组合会在预检时报错。
 
 参考文档：[智谱按量价](https://docs.bigmodel.cn/cn/guide/start/pricing) · [智谱 Claude Code 配置](https://docs.bigmodel.cn/cn/guide/develop/claude) · [Z.ai 价目](https://docs.z.ai/guides/overview/pricing)
 

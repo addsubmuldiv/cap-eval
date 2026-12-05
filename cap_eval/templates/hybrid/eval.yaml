@@ -1,5 +1,5 @@
-# 模型、凭证和验收 Agent 的运行环境由 cap-eval config 管理。
-profile: default
+# 模型、凭证和验收 Agent 的运行环境自动继承默认 Profile。
+# "{python}" 自动选择执行环境的 Python（本机为运行 CapEval 的解释器）。
 candidates:
   - id: workflow
     kind: workflow

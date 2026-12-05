@@ -273,7 +273,7 @@ def test_resume_keeps_frozen_native_credential_route(tmp_path, monkeypatch):
     assert not check.plan and any("OPENAI_API_KEY" in i["message"] for i in check.issues)
 
 
-def test_legacy_native_projects_and_unified_defaults_keep_same_manifest(tmp_path, monkeypatch):
+def test_legacy_native_projects_and_unified_defaults_resume_same_manifest(tmp_path, monkeypatch):
     config = fixture(tmp_path)
     skill = tmp_path / "skill"
     skill.mkdir()
@@ -284,7 +284,9 @@ def test_legacy_native_projects_and_unified_defaults_keep_same_manifest(tmp_path
     monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
     monkeypatch.setattr(quickstart, "relay_ready", lambda *args: False)
     monkeypatch.setattr(quickstart, "subscription_file", lambda *args: tmp_path / "fake-auth")
-    assert quickstart.preflight(config, tmp_path).require_plan().manifest == quickstart.preflight(legacy, tmp_path).require_plan().manifest
+    old = quickstart.preflight(legacy, tmp_path).require_plan().manifest
+    assert quickstart.preflight(config, tmp_path, existing=old).require_plan().manifest == old
+    assert quickstart.preflight(config, tmp_path).require_plan().manifest["candidates"][1]["id"] == "raw-agent"
 
 
 def test_verifier_kind_change_does_not_resurrect_shared_script(tmp_path):
@@ -445,3 +447,251 @@ def test_check_displays_workflow_model_and_static_resources(tmp_path, capsys):
     assert main(["check", str(path)]) == 0
     output = capsys.readouterr().out
     assert "wf | workflow | example-model |" in output and "one | gpu0, gpu1 |" in output
+
+
+def test_implicit_unified_profile_matches_auto_and_explicit_default(tmp_path, monkeypatch, capsys):
+    config = fixture(tmp_path)
+    config.pop("profile")
+    config["candidates"] = [{"kind": "agent"}]
+    monkeypatch.setattr(quickstart, "harness_executable", lambda kind, *args: kind == "claude-code")
+    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: False)
+    monkeypatch.setattr(quickstart, "subscription_file", lambda *args: tmp_path / "fake-auth")
+    plan = quickstart.preflight(config, tmp_path).require_plan().manifest
+    assert plan == quickstart.preflight({**config, "profile": "default"}, tmp_path).require_plan().manifest
+    assert plan["quickstart"]["profile"] == "local-auto"
+    assert plan["candidates"][0]["id"] == "raw-agent"
+    assert plan["candidates"][0]["usage"]["billing"] == "subscription"
+    assert not config_path().exists()
+    monkeypatch.chdir(tmp_path)
+    assert main(["auto", "--with-baseline", "--tasks", "tasks", "--verifier", "verify.py", "--dry-run"]) == 0
+    assert "raw-agent" in capsys.readouterr().out
+    assert not quickstart.preflight({**config, "profile": "none"}, tmp_path).plan
+
+
+def test_stable_raw_agent_id_and_reference_across_harnesses(tmp_path, monkeypatch):
+    from cap_eval.reporting.report import comparison_reference
+    config = fixture(tmp_path)
+    config["candidates"] = [{"kind": "agent"}]
+    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
+    for harness in ("codex", "claude-code"):
+        monkeypatch.setattr(quickstart, "harness_executable", lambda kind, *args: kind == harness)
+        m = quickstart.preflight(config, tmp_path).require_plan().manifest
+        assert m["candidates"][0]["id"] == "raw-agent"
+        assert m["candidates"][0]["harness"] == harness
+        assert comparison_reference(m) == "raw-agent"
+    config["candidates"] = [{"kind": "agent", "harness": "codex"}, {"kind": "agent", "harness": "claude-code"}]
+    monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
+    duplicate = quickstart.preflight(config, tmp_path)
+    assert not duplicate.plan and any("raw-agent" in issue["message"] for issue in duplicate.issues)
+
+
+def test_legacy_unprofiled_auto_resume_preserves_profile_and_raw_id(tmp_path, monkeypatch):
+    fixture(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
+    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
+    legacy = {"workflows": [{"name": "wf", "path": "workflow.py"}], "baseline": True,
+              "tasks": "tasks", "verifier": "verify.py"}
+    old = quickstart.preflight(legacy, tmp_path, config_path=tmp_path / "auto.yaml").require_plan()
+    assert "profile" not in old.manifest["quickstart"] and old.manifest["candidates"][1]["id"] == "raw-codex"
+    out = tmp_path / "old-run"
+    out.mkdir()
+    prepare_run(old, out)
+    args = ["auto", "--workflow", "wf=workflow.py", "--with-baseline", "--tasks", "tasks", "--verifier", "verify.py", "--prepare-only"]
+    assert main([*args, "-o", str(out)]) == 0
+    assert load_manifest(out) == old.manifest
+    fresh = tmp_path / "fresh"
+    assert main([*args, "-o", str(fresh)]) == 0
+    m = load_manifest(fresh)
+    assert m["quickstart"]["profile"] == "local-auto" and m["candidates"][1]["id"] == "raw-agent"
+    assert main([*args, "--profile", "default", "-o", str(out)]) != 0
+    (tmp_path / "workflow.py").write_text("print('different')\n", encoding="utf-8")
+    assert main([*args, "-o", str(out)]) != 0
+    assert load_manifest(out) == old.manifest
+
+
+@pytest.mark.parametrize("initial_api", [False, True])
+def test_resume_freezes_per_task_reviewer_route(tmp_path, monkeypatch, initial_api):
+    config = fixture(tmp_path)
+    (tmp_path / "rubric.md").write_text("Check output", encoding="utf-8")
+    config.update(profile="default", verifier={"kind": "agent", "rubric": "rubric.md"})
+    monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
+    monkeypatch.setattr(quickstart, "subscription_file", lambda kind: tmp_path / "fake-auth" if kind == "codex" else None)
+    monkeypatch.setattr(quickstart, "relay_ready", lambda meter, usage: initial_api and meter == "openai-relay")
+    first = quickstart.preflight(config, tmp_path).require_plan().manifest
+    expected = "api" if initial_api else "subscription"
+    assert first["tasks"][0]["reviewer"]["credential_mode"] == expected
+    # Environment changes: both the other CLI's API and the opposite credential route
+    # may now be available. A historical auto choice is still frozen.
+    monkeypatch.setattr(quickstart, "relay_ready", lambda meter, usage: not initial_api or meter == "anthropic-relay")
+    same = quickstart.preflight(config, tmp_path, existing=first, credentials=False).require_plan().manifest
+    assert same == first
+    if initial_api:
+        assert not quickstart.preflight(config, tmp_path, existing=first).plan
+    else:
+        monkeypatch.setattr(quickstart, "subscription_file", lambda *args: None)
+        missing = quickstart.preflight(config, tmp_path, existing=first)
+        assert not missing.plan and any("login" in i["message"] for i in missing.issues)
+    config["verifier"]["usage"] = {"metering": "anthropic-relay"}
+    changed = quickstart.preflight(config, tmp_path, existing=first, credentials=False).require_plan().manifest
+    assert changed["tasks"][0]["reviewer"]["agent"] == "claude-code"
+    assert changed["fingerprint"] != first["fingerprint"]
+
+
+def test_auto_credential_selection_prefers_api_across_available_harnesses(tmp_path, monkeypatch):
+    config = fixture(tmp_path)
+    (tmp_path / "rubric.md").write_text("Check output", encoding="utf-8")
+    config.update(profile="default", candidates=[{"kind": "agent"}], verifier={"kind": "agent", "rubric": "rubric.md"})
+    monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
+    monkeypatch.setattr(quickstart, "subscription_file", lambda kind: tmp_path / "fake-auth" if kind == "codex" else None)
+    monkeypatch.setattr(quickstart, "relay_ready", lambda meter, usage: meter == "anthropic-relay")
+    m = quickstart.preflight(config, tmp_path).require_plan().manifest
+    assert m["candidates"][0]["harness"] == "claude-code"
+    assert m["candidates"][0]["usage"]["metering"] == "anthropic-relay"
+    assert m["tasks"][0]["reviewer"]["agent"] == "claude-code"
+    config["candidates"][0]["harness"] = "codex"
+    m = quickstart.preflight(config, tmp_path).require_plan().manifest
+    assert m["candidates"][0]["usage"]["billing"] == "subscription"
+    assert m["tasks"][0]["reviewer"]["agent"] == "claude-code"
+
+
+@pytest.mark.parametrize("kind", ["agent", "skill"])
+def test_explicit_native_command_infers_auto_harness_and_rejects_conflict(tmp_path, monkeypatch, kind):
+    config = fixture(tmp_path)
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: sample-skill\n---\nUse this.\n", encoding="utf-8")
+    row = {"kind": kind, "command": ["claude", "-p", "--model", "mock-model"]}
+    if kind == "skill":
+        row["path"] = "skill"
+    config["candidates"] = [row]
+    monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
+    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
+    m = quickstart.preflight(config, tmp_path).require_plan().manifest
+    assert m["candidates"][0]["harness"] == "claude-code"
+    assert m["candidates"][0]["model"] == "mock-model"
+    row["harness"] = "codex"
+    assert not quickstart.preflight(config, tmp_path).plan
+    del row["harness"]
+    row["usage"] = {"metering": "openai-relay"}
+    assert not quickstart.preflight(config, tmp_path).plan
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_reject_subscription_with_api_metering_for_workflow(tmp_path, monkeypatch, inherited):
+    config = fixture(tmp_path)
+    config["candidates"][0]["usage"] = {"metering": "openai-relay"}
+    target = config if inherited else config["candidates"][0]
+    target.setdefault("usage", {})["billing"] = "subscription"
+    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
+    check = quickstart.preflight(config, tmp_path)
+    assert not check.plan and any("subscription billing or API relay" in i["message"] for i in check.issues)
+
+
+def test_explicit_third_party_subscription_gateway_uses_api_route(tmp_path, monkeypatch, capsys):
+    config = fixture(tmp_path)
+    (tmp_path / "rubric.md").write_text("Check output", encoding="utf-8")
+    gateway = {"provider": "zhipu", "metering": "anthropic-relay", "billing": "subscription"}
+    config.update(profile="local-api", verifier={"kind": "agent", "rubric": "rubric.md", "usage": gateway})
+    config["candidates"][0]["usage"] = gateway
+    config["candidates"].append({"kind": "agent", "usage": gateway})
+    monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
+    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
+    monkeypatch.setattr(quickstart, "subscription_file", lambda *args: None)
+    m = quickstart.preflight(config, tmp_path).require_plan().manifest
+    assert all(c["usage"]["billing"] == "subscription" and c["usage"]["metering"] == "anthropic-relay"
+               and c.get("credential_mode") != "subscription" for c in m["candidates"])
+    assert m["candidates"][1]["harness"] == "claude-code"
+    assert m["tasks"][0]["reviewer"]["credential_mode"] == "api"
+    assert main(["check", str(write(tmp_path, config))]) == 0
+    assert "subscription (API relay)" in capsys.readouterr().out
+    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: False)
+    assert quickstart.preflight(config, tmp_path, existing=m, credentials=False).require_plan().manifest == m
+    assert not quickstart.preflight(config, tmp_path).plan
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_benchflow_rejects_unsupported_relay_metering(tmp_path, monkeypatch, inherited):
+    config = fixture(tmp_path)
+    config["candidates"] = [{"id": "native", "kind": "benchflow", "agent": "codex", "model": "mock-model"}]
+    config["tasks"]["entries"] = {"one": {"backend": "benchflow", "benchflow_target": "tasks/one"}}
+    config["verifier"] = {"kind": "benchflow"}
+    target = config if inherited else config["candidates"][0]
+    target["usage"] = {"metering": "openai-relay"}
+    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
+    check = quickstart.preflight(config, tmp_path)
+    assert not check.plan and any("BenchFlow" in i["message"] and "metering" in i["message"] for i in check.issues)
+    target["usage"] = {"billing": "api"}
+    assert quickstart.preflight(config, tmp_path).plan
+
+
+@pytest.mark.parametrize("verifier", [{"path": "verify-other.py"}, {"command": ["python", "{root}/verify-other.py"]}])
+def test_auto_export_outside_project_preserves_task_override_paths(tmp_path, monkeypatch, verifier):
+    root = tmp_path / "project"
+    root.mkdir()
+    fixture(root)
+    (root / "other.md").write_text("Alternative prompt", encoding="utf-8")
+    initial = root / "initial"
+    initial.mkdir()
+    (initial / "seed.txt").write_text("seed", encoding="utf-8")
+    (root / "verify-other.py").write_text((root / "verify.py").read_text(encoding="utf-8"), encoding="utf-8")
+    (root / "tasks/one/task.yaml").write_text(yaml.safe_dump({"prompt": "other.md", "workspace": "initial",
+        "verifier": {"kind": "script", **verifier}, "metrics": {"quality": "higher"}}), encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    # A same-named grader at the export destination must never be substituted.
+    (elsewhere / "verify-other.py").write_text("raise RuntimeError('wrong grader')\n", encoding="utf-8")
+    exported = elsewhere / "eval.yaml"
+    monkeypatch.chdir(root)
+    assert main(["auto", "--workflow", "wf=workflow.py", "--tasks", "tasks", "--verifier", "verify.py", "--dry-run", "--write-config", str(exported)]) == 0
+    assert main(["check", str(exported)]) == 0
+    out = tmp_path / "run"
+    assert main(["run", str(exported), "-o", str(out)]) == 0
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert report["candidates"][0]["passed_runs"] == 1
+    task = load_manifest(out)["tasks"][0]
+    assert task["metrics"] == {"quality": "higher"}
+    assert task["verifier_files"][0]["path"].endswith("project/verify-other.py")
+
+
+def test_auto_export_rebases_agent_verifier_assets(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    fixture(root)
+    (root / "rubric.md").write_text("Check output", encoding="utf-8")
+    (root / "skill").mkdir()
+    (root / "skill/SKILL.md").write_text("---\nname: review-skill\n---\nReview.\n", encoding="utf-8")
+    (root / "tool.py").write_text("pass\n", encoding="utf-8")
+    (root / "tasks/one/task.yaml").write_text(yaml.safe_dump({"verifier": {"kind": "agent", "rubric": "rubric.md",
+        "skills": ["skill"], "tools": {"gate": "tool.py"}}}), encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    path = elsewhere / "eval.yaml"
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(quickstart, "harness_executable", lambda *args: True)
+    monkeypatch.setattr(quickstart, "relay_ready", lambda *args: True)
+    assert main(["auto", "--workflow", "wf=workflow.py", "--tasks", "tasks", "--verifier", "verify.py", "--dry-run", "--write-config", str(path)]) == 0
+    plan = load_plan(path)
+    reviewer = plan.manifest["tasks"][0]["reviewer"]
+    assert plan.sources[Path(reviewer["rubrics"][0]["path"])][0] == root / "rubric.md"
+    assert plan.sources[Path(reviewer["skills"][0]["artifact"]["path"])][0] == root / "skill"
+    assert plan.sources[Path(reviewer["tools"][0]["script"]["path"])][0] == root / "tool.py"
+
+
+@pytest.mark.parametrize("mode", ["docker", "adapter"])
+def test_auto_export_root_dependent_configs_are_not_relocated(tmp_path, monkeypatch, capsys, mode):
+    root = tmp_path / "project"
+    root.mkdir()
+    fixture(root)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    output = elsewhere / "eval.yaml"
+    monkeypatch.chdir(root)
+    args = ["auto", "--workflow", "wf=workflow.py", "--tasks", "tasks", "--verifier", "verify.py", "--dry-run", "--write-config", str(output)]
+    if mode == "docker":
+        args += ["--image", "placeholder:v1"]
+    else:
+        (root / "tasks/one/task.yaml").write_text("adapter: test-adapter\n", encoding="utf-8")
+    assert main(args) == 1
+    assert not output.exists()
+    assert "original project directory" in capsys.readouterr().err

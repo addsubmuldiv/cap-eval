@@ -60,8 +60,8 @@ repeats: 3
 内置默认值 → 选中的软件 Profile → 项目级字段 → 单候选/单题覆盖。题目的优先级为内置值、Profile、`defaults`、该题 `task.yaml`、`tasks.entries.<id>`。字段按明确覆盖处理，指标和报告列则合并并检查重复声明。
 
 - 每题每个候选默认执行 1 轮；候选超时 600 秒，验收超时 60 秒，基础设施故障额外重试 1 次。内置可信本机 Profile 为 Agent 验收预留 600 秒。
-- 已配置软件 Profile 后，普通项目不写 `profile` 也会继承全局默认值。`profile: default` 显式选择默认值；全局文件尚未创建时，可启用内置可信本机 Profile。
-- 如果没有全局配置且省略 `profile`，不会隐式复用 CLI 订阅；使用宿主 API 凭证。可信的本机任务可先执行 `cap-eval config use local-codex`（或 `local-claude`），后续项目不用重复写。
+- 新版项目 YAML 和 `auto` 省略 Profile 时都等价于 `profile: default`，自动继承软件默认环境；全局文件尚未创建时使用内置可信本机 Profile，无需先初始化文件。
+- 内置 `local-auto` 在所有兼容且可用的 CLI 中优先选择具有 API 凭证的 CLI，否则才复用本机登录订阅。可信本机模式不提供严格隔离；正式评测请选择 Docker 环境。
 - `profile: none` 不继承。命令行 `--profile NAME` 覆盖项目所选 Profile。
 
 预检把上述字段统一解析、校验并补齐，执行时冻结为 `manifest.json`：包含实际执行命令、任务输入、候选摘要、镜像 ID、模型请求参数、预算与价格快照。它是运行归档，而不是另外一种要手写的 YAML。
@@ -79,7 +79,7 @@ repeats: 3
 | `agent` | 无其他必填字段，自动使用选定原生 CLI | `id`、`model`、`harness` |
 | `benchflow` | `id`、`agent`；非 `oracle`/`nop` 还需明确 `model`（也可继承项目级模型） | `artifact_ref`、`usage`（见 BenchFlow 示例） |
 
-Skill 不写 ID 时使用 SKILL.md 的 name；裸 Agent 不写 ID 时生成 `raw-codex` 或 `raw-claude-code`。比较同一个 Skill 的两个版本时，明确填写不同的 ID。Skill 仍按原始名称安装和触发。
+Skill 不写 ID 时使用 SKILL.md 的 name；新版裸 Agent 不写 ID 时固定生成 `raw-agent`，不受 CLI 类型影响。比较多个裸 Agent 或同一个 Skill 的多个版本时，分别明确填写不同 ID。Skill 仍按原始名称安装和触发。
 
 `harness` 支持 `auto`、`codex`、`claude-code`；`model: auto` 沿用 CLI 默认模型。需要控制试验变量时，可以在单个候选中覆盖模型或 CLI。例如：
 
@@ -95,9 +95,9 @@ candidates:
     model: model-a
 ```
 
-普通用户不需要指定底层启动参数。高级用户可以为 Skill/Agent 显式提供 `command`（必须是所选 Codex/Claude CLI 的命令并接受 stdin；若请求指定模型，命令要包含对应的 `--model`）。如果模型配置为 `auto`，但命令明确包含 `--model MODEL` 或 `--model=MODEL`，清单会记录命令请求的实际模型；重复或无效的模型参数在预检时报错。Skill 默认显式触发；`trigger_mode: implicit` 时不会附加触发提示，并检查公共题目未包含触发标记。可选 `trigger` 和显式模式的 `prompt_suffix`。候选可声明 `artifact_ref`（展示版本）、`environment`（条件记录）与 `usage`（计量）；Workflow/裸 Agent 可用 `artifact` 冻结附加文件或目录。实际输入摘要始终由框架计算。
+普通用户不需要指定底层启动参数。高级用户可以为 Skill/Agent 显式提供 `command`（必须是 Codex/Claude CLI 的命令并接受 stdin；若请求指定模型，命令要包含对应的 `--model`）。`harness: auto` 时根据显式命令推断 CLI；若明确指定了不匹配的 CLI 或计量方式，预检会报错。如果模型配置为 `auto`，但命令明确包含 `--model MODEL` 或 `--model=MODEL`，清单会记录命令请求的实际模型；重复或无效的模型参数在预检时报错。Skill 默认显式触发；`trigger_mode: implicit` 时不会附加触发提示，并检查公共题目未包含触发标记。可选 `trigger` 和显式模式的 `prompt_suffix`。候选可声明 `artifact_ref`（展示版本）、`environment`（条件记录）与 `usage`（计量）；Workflow/裸 Agent 可用 `artifact` 冻结附加文件或目录。实际输入摘要始终由框架计算。
 
-对原生 Agent 和验收 Agent，`usage.format`、`usage.metering` 会约束 `harness: auto` / `agent: auto` 的选择。明确指定 API 中继后必须提供相应 API 凭证，不会在缺少 Key 时静默切换到本机订阅；订阅计费与 API 中继不能同时指定。
+对原生 Agent 和验收 Agent，`usage.format`、`usage.metering` 会约束 `harness: auto` / `agent: auto` 的选择。明确指定 API 中继后必须提供相应 API 凭证，不会在缺少 Key 时静默切换到本机登录订阅。所有候选（包括 Workflow）的最终计量设置都拒绝含义不明的 `billing: subscription` 与 API 中继组合；已有的显式第三方订阅网关（同时声明非原生供应商 `provider` 与中继）仍支持，通过 API 凭证连接，订阅仅用于计费说明，详见[用量与计价](usage-and-pricing.md)。续跑时，原生候选和逐题验收 Agent 的隐式 CLI/凭证选择沿用已有清单；若显式条件改变，仍按完整指纹校验拒绝不兼容的续跑。
 
 ### 题库 tasks
 
@@ -157,13 +157,13 @@ tasks:
 
 确需固定机器、镜像或设备时，同样的 `image`、`host`、`devices`、`device_groups`、`remote_root`、`relay_port` 和容器参数可以放在项目顶层或单题覆盖中（静态 Docker 配置；各任务需要一个可用镜像，不能与动态 `machines/cards` 混用）。`tasks.entries`、`task.yaml` 和 `tasks.file` 使用相同的合并及环境选择规则：项目或任何合并后的题目指定镜像时，本机 Profile 的默认运行环境切换为 Docker/API。静态 SSH 使用明确的地址、端口和密钥认证；需要 SSH 配置别名、交互登录或自动分卡时，使用 `machines`。网络由候选计量需求决定，不需要手填。模型订阅仅用于明确可信的本机模式，不会在 Docker 中复用。详见 [运行环境、多机与动态分卡](runtime-and-scheduling.md)。
 
-`adapter`、`adapter_overhead_seconds` 和 `pass_env` 用于现有受信任宿主适配器，需满足其固定控制文件与接口契约。BenchFlow 示例使用 `kind: benchflow` 的候选、`backend: benchflow` 的题目（含 `benchflow_target`）与 `verifier.kind: benchflow`，执行环境和验收超时由原生题包管理。CapEval 支持设置候选超时，但不允许为 BenchFlow 单题配置 `verifier_timeout_seconds`；预检中验收超时显示为 `native`。参考 [BenchFlow 示例](../examples/benchflow/eval.yaml)。
+`adapter`、`adapter_overhead_seconds` 和 `pass_env` 用于现有受信任宿主适配器，需满足其固定控制文件与接口契约。BenchFlow 示例使用 `kind: benchflow` 的候选、`backend: benchflow` 的题目（含 `benchflow_target`）与 `verifier.kind: benchflow`，执行环境、验收超时和用量采集由原生题包管理。CapEval 支持设置候选超时，但不允许为 BenchFlow 单题配置 `verifier_timeout_seconds`，也不接受 CapEval 的 `usage.metering` 中继选项；预检中验收超时显示为 `native`。参考 [BenchFlow 示例](../examples/benchflow/eval.yaml)。
 
 完整参数与默认值见 [统一参数参考](parameters.md)。
 
 ### 旧项目兼容
 
-旧版的目录简写和显式执行计划 YAML 仍可读取，保留旧默认值与已有归档的续跑规则，不需要修改历史记录。旧 `auto` 混合评测可能曾为离线 Workflow 继承了 Profile 的计费标记；用原命令续跑时，仅在完整恢复该历史清单指纹的情况下兼容此差异，新运行不再给未计量 Workflow 添加这种标记。新模板、`auto --write-config` 和示例只使用上述统一接口。迁移时把旧 `skills`、`workflows` 和 `baseline` 转成 candidates 条目；任务目录转成 tasks.directory、显式任务列表转成 tasks.entries；验收路径/命令转成 verifier 对象。通常不再需要手写 `schema_version`、内部 `entry` 或 `sandbox.image`。
+旧版的目录简写和显式执行计划 YAML 仍可读取，保留旧默认值与已有归档的续跑规则，不需要修改历史记录。旧目录简写在没有全局文件且省略 Profile 时保留历史凭证行为，旧版裸 Agent 默认 ID 也保持原样。续跑历史无 Profile 或使用 `raw-codex` / `raw-claude-code` 的归档时，可沿用历史有效条件；旧 `auto` 混合评测可能曾为离线 Workflow 继承 Profile 的计费标记，也仅在完整恢复该历史清单指纹时兼容。这些兼容规则不会改变旧报告，也不会放宽指纹核对。新模板、`auto --write-config` 和示例只使用上述统一接口。迁移时把旧 `skills`、`workflows` 和 `baseline` 转成 candidates 条目；任务目录转成 tasks.directory、显式任务列表转成 tasks.entries；验收路径/命令转成 verifier 对象。通常不再需要手写 `schema_version`、内部 `entry` 或 `sandbox.image`。
 
 ---
 

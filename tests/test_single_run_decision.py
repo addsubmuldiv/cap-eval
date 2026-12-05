@@ -29,9 +29,11 @@ def test_rank_by_each_metric_without_weighting():
     from cap_eval.reporting.report import decision_markdown
     from cap_eval.reporting.decision import decision_text
     rendered = "\n".join(decision_markdown(d))
-    assert "skill-a" in rendered and "第 2 名" in rendered
+    assert "skill-a" in rendered and "候选总耗时 40.000 秒" in rendered
+    assert "第 2 名" not in rendered and "第 1 名" not in rendered
     assert "胜出" not in rendered and "综合胜者" not in rendered
     assert "winner" not in decision_text(d).lower()
+    assert "Lowest" not in decision_text(d) and "Most passed" not in decision_text(d)
 
 
 def test_partial_or_incompatible_evidence():
@@ -55,8 +57,15 @@ def test_ties_and_model_free_comparison():
 
 
 def test_failed_control_reports_raw_consumption_only():
-    d = decision(arm("good", 10, 100, 100), arm("bad", 0, 1, 1))
+    good, bad = arm("good", 10, 100, 100), arm("bad", 0, 1, 1)
+    d = decision(good, bad)
     assert d["completion_leaders"] == ["good"]
-    assert d["token_leaders"] == ["bad"] and d["time_leaders"] == ["bad"]
+    assert not d["token_leaders"] and not d["time_leaders"]
     assert "overall_winners" not in d
     assert d["rows"][1]["tokens_per_pass"] is None
+    assert d["rows"][1]["tokens"] == d["rows"][1]["seconds"] == 1
+    second = arm("second", 7, 150, 70)
+    d = decision(good, bad, second)
+    assert d["ranks"]["tokens"] == {"good": 1, "second": 2}
+    assert d["ranks"]["seconds"] == {"good": 2, "second": 1}
+    assert not decision(bad, arm("other", 0, 5, 3))["completion_leaders"]

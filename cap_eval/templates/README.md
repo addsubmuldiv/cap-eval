@@ -1,23 +1,35 @@
-# V2 reusable evaluation templates
+# V2 评测项目模板
 
-Use `cap-eval init my-eval --template skill` for a Skill vs same native baseline, `script` for an offline two-Workflow comparison (or `agent`, `hybrid`, `manual`), or copy the corresponding directory. All templates use the same `candidates`, `tasks`, `verifier` YAML structure. The script template uses the real V2 verdict JSON protocol; agent and hybrid default to explicitly trusted local development with a logged-in Codex or Claude Code CLI. This is not container isolation. For strict review, use Docker and host API credentials. Manual uses `verifier.kind: manual` and `cap-eval judge`.
+所有模板使用同一套 `candidates`、`tasks`、`verifier` YAML 语法。可通过 `cap-eval init my-eval --template NAME` 生成，也可复制对应模板目录。
 
-Run `cap-eval check` then `cap-eval run` in the project directory. Read `report-latest.md` from the run output. Add tasks as `tasks/<id>/prompt.md` or customize them through `tasks.entries.<id>`. For native Skill comparisons add `kind: skill` (with `path`) and optional `kind: agent` entries to `candidates`, and switch `profile: none` to `profile: default`. Do not store API credentials in YAML. See [configuration](../../docs/configuration.md) and [verification](../../docs/verification.md) for details.
+示例中的 `{python}` 表示执行环境的 Python 解释器，由 CapEval 自动替换；本机即当前运行 CapEval 的 Python。也可以直接填写自己的 Workflow 启动命令。
 
-## Agent review on your laptop
+| 模板 | 适用场景 |
+| --- | --- |
+| `script`（默认） | 两个 Workflow 的离线对比，无需模型或 Docker |
+| `skill` | Skill 与同一个裸 Agent 的对比 |
+| `agent` | 独立 Agent 根据验收标准判断结果 |
+| `hybrid` | 先运行确定性检查，再由 Agent 验收 |
+| `manual` | 人工验收，按报告中的 `cap-eval judge` 命令录入 |
 
-Log in to Codex or Claude Code first, then `cap-eval init my-eval --template agent`, `cd my-eval`, `cap-eval check`, `cap-eval run`. The template uses the default software profile. Select `local-codex` or `local-claude` with `cap-eval config use NAME` (creates the software config if it does not exist); use `cap-eval config init` only if you want to create an editable config without changing the selection. Local copies and subprocesses do not isolate untrusted code or hidden criteria. Subscription token counts are client-observed, not provider-confirmed.
+进入项目目录执行 `cap-eval check`、`cap-eval run`，打开终端提示的 `report-latest.md`。添加题目请新建 `tasks/<id>/prompt.md`，单题扩展使用 `task.yaml` 或 `tasks.entries.<id>`。比较 Skill 时直接引用 `kind: skill` 的 `path`，可加 `kind: agent` 作为裸 Agent（默认 ID 为 `raw-agent`）。纯离线模板的 `profile: none` 禁止继承软件环境；引入模型后可删除它或改为 `profile: default`。详见[配置指南](../../docs/configuration.md)与[验收机制](../../docs/verification.md)。
 
-## Strict Docker review
+## 在本机进行 Agent 验收
 
-Use Linux/WSL or an SSH Docker machine: when CapEval itself runs on Windows, local Docker relay is not supported. From the copied agent/hybrid project, choose an explicit Codex CLI package version compatible with your evaluation and build the reference image:
+安装并登录 Codex 或 Claude Code 后，运行 `cap-eval init my-eval --template agent`、`cd my-eval`、`cap-eval check`、`cap-eval run`。新版项目自动继承软件默认环境；没有全局配置时，内置环境优先使用可用 API 凭证，否则复用已登录订阅。可选用 `cap-eval config use local-codex` 或 `local-claude` 固定 CLI 与订阅模式。
+
+本机工作区副本和独立进程不提供严格隔离，**仅适合可信候选和题目**，不适合不可信代码或隐藏验收标准。订阅 Token 为客户端观测值，不是供应商确认的计费量。
+
+## 使用严格 Docker 验收
+
+使用 Linux/WSL 或 SSH Linux Docker 执行机；Windows 上直接运行 CapEval 不支持本机 Docker 模型中继。进入已生成的 agent/hybrid 项目，选择与评测兼容的明确 Codex CLI 版本，并构建参考镜像：
 
 ```sh
 docker build --build-arg CODEX_VERSION=<installed-compatible-version> -t eval-review:v1 .
 ```
 
-Replace the placeholder version before running. In the software config (see `cap-eval config show` for its path), add a profile with `harness: codex`, `runtime: docker`, `credential_mode: api`, and `image: eval-review:v1`; select it with `cap-eval config use NAME`. Set the host API key in the launch shell, not in the YAML or image. For a remote machine build the image on that machine and set `machines: [ssh://your-host]` in that profile. Run `cap-eval check` before execution. The Dockerfile is a reference, not a prebuilt image; add dependencies as needed. Defaults reserve 600 seconds for the verifier.
+将命令中的版本占位符替换为实际版本。在软件配置中（`cap-eval config show` 可查看路径）添加 Profile，设置 `harness: codex`、`runtime: docker`、`credential_mode: api`、`image: eval-review:v1`，通过 `cap-eval config use NAME` 选中。API Key 只在宿主环境变量中设置，不写入 YAML 或镜像。远端评测需在目标机器上准备镜像，并在 Profile 中填写实际 SSH 地址。执行之前先跑 `cap-eval check`。Dockerfile 是参考配方，不是预构建镜像；按任务添加依赖。内置 Profile 默认为验收保留 600 秒。
 
-## Existing Workflow commands
+## 接入已有 Workflow
 
-Point to the real launch command, for example `command: ["python", "../existing-repo/run.py", "--task", "{prompt}", "--output", "{workspace}"]`. The candidate does not need to read any CapEval-specific variable. Use `stdin: prompt`, `prompt_file: task.md`, or `env: {TASK_FILE: "{prompt}"}` if the original workflow expects those interfaces. `path: ./script.py` still works as a shorthand.
+直接填写原有启动命令，例如 `command: ["python", "../existing-repo/run.py", "--task", "{prompt}", "--output", "{workspace}"]`，候选不需要读取 CapEval 专用环境变量。如果原 Workflow 接收 stdin、固定文件或环境变量，可分别使用 `stdin: prompt`、`prompt_file: task.md`、`env: {TASK_FILE: "{prompt}"}`；单个 Python 脚本也可使用 `path: ./script.py` 简写。

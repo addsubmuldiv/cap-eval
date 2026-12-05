@@ -1,11 +1,10 @@
 # 直接引用已有 Skill 目录或 SKILL.md，不需要复制文件。
-# 模型、凭证和运行环境由 cap-eval config 管理。
-profile: default
+# 模型、凭证和运行环境自动继承 cap-eval config 的默认 Profile。
 candidates:
   - id: word-count
     kind: skill
     path: ./skills/word-count
-  # 裸 Agent 的默认 ID 为 raw-codex 或 raw-claude-code。
+  # 裸 Agent 的默认 ID 固定为 raw-agent；比较多个裸 Agent 时分别指定 id。
   - kind: agent
   # 也可以增加 Workflow 候选，直接填写原始启动命令。
   # - id: workflow

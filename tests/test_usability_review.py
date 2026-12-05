@@ -118,6 +118,10 @@ def test_standard_verifier_baseline_direction_and_exploratory_hint(tmp_path, cap
     captured = capsys.readouterr()
     assert "--exploratory" in captured.err and captured.out
     assert main([*args, "--exploratory"]) == 0
+    comparison = capsys.readouterr().out
+    assert "## 重复试验" not in comparison and "Wilson" not in comparison
+    assert "对照占优" not in comparison and "基线占优" not in comparison
+    assert "100.00 个百分点（探索性）" in comparison
 
 
 def test_observed_pairs_do_not_turn_missing_or_failed_verification_into_failures():
@@ -190,3 +194,98 @@ def test_skill_measurement_unknown_is_not_zero():
     assert stats["unconfirmed_trials"] == 1 and stats["confirmed_invocations"] == 2
     note = skill_note(stats)
     assert "共确认 2 次" in note and "其余轮次未获调用确认" in note
+
+
+def test_only_marks_unexecuted_candidate_and_preserves_raw_slots(tmp_path, capsys):
+    config = demo(tmp_path / "demo")
+    out = tmp_path / "run"
+    capsys.readouterr()
+    assert main(["run", str(config), "-o", str(out), "--only", "workflow"]) == 0
+    streams = capsys.readouterr()
+    assert "line-count-control: not run (1 trials planned)" in streams.err
+    assert "line-count-control: 0/1 passed" not in streams.err
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    result = report["matrix"][0]["results"]["line-count-control"]
+    assert result["verdict"] == "missing" and result["attempts"] == 0
+    text = (out / "report-latest.md").read_text(encoding="utf-8")
+    assert "| line-count-control | 未执行（计划 1） |" in text
+    assert "**line-count-control**：尚未执行" in text
+    assert "| line-count-control | 0/1" not in text
+
+
+def test_multiple_repeats_distinguish_reliability_from_any_pass(tmp_path):
+    config_path = demo(tmp_path / "demo")
+    config = quickstart.load_mapping(config_path)
+    config["repeats"] = 4
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    (config_path.parent / "verify.py").write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        "passed = os.environ['CAP_EVAL_CANDIDATE_ID'] == 'workflow' or int(os.environ['CAP_EVAL_REPEAT']) % 2 == 0\n"
+        "Path(os.environ['CAP_EVAL_VERDICT_FILE']).write_text(json.dumps({'verdict': 'pass' if passed else 'fail'}))\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "run"
+    assert main(["run", str(config_path), "-o", str(out)]) == 0
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    good, flaky = report["single_run_decision"]["rows"]
+    assert (good["passed"], good["tasks_passed"], good["tasks_all_passed"]) == (4, 1, 1)
+    assert (flaky["passed"], flaky["tasks_passed"], flaky["tasks_all_passed"]) == (2, 1, 0)
+    text = (out / "report-latest.md").read_text(encoding="utf-8")
+    assert "**workflow**：通过试次 4/4，有效验收 4 次；每轮均通过的题目 1/1" in text
+    assert "**line-count-control**：通过试次 2/4，有效验收 4 次；每轮均通过的题目 0/1" in text
+    assert "第 1 名" not in text and "第 2 名" not in text
+
+
+def test_large_report_groups_repeated_failures_and_previews_metrics(tmp_path, capsys):
+    path = demo(tmp_path / "demo")
+    task = path.parent / "tasks" / "count-words"
+    for i in range(25):
+        shutil.copytree(task, task.parent / f"words-{i:02d}")
+    out = tmp_path / "run"
+    capsys.readouterr()
+    assert main(["run", str(path), "-o", str(out)]) == 0
+    streams = capsys.readouterr()
+    text = (out / "report-latest.md").read_text(encoding="utf-8")
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert len(report["matrix"]) == 26
+    assert all(row["results"]["line-count-control"]["verdict"] == "fail" for row in report["matrix"])
+    assert all(row["results"]["line-count-control"]["metrics"] == {"reported_count": 1} for row in report["matrix"])
+    assert not report["single_run_decision"]["time_leaders"]
+    assert "Lowest raw total time" not in streams.err and "第 1 名" not in text
+    assert text.count("Expected 3 words, got 1") == 1
+    assert "fail，26 个试次" in text and "另 14 个试次" in text
+    assert text.count("原因见 F1") == 26
+    assert "共 52 条实测值" in text and "| line-count-control | reported_count | 26 |" in text
+    assert text.count("指标：reported\\_count=1") == 26
+    assert "words-24/line-count-control/1/attempt-0001/record.json" in text
+    assert "candidate.stderr.log" in text
+    from cap_eval.reporting.crossrun import compare_runs, comparison_markdown
+    crossrun = comparison_markdown(compare_runs(
+        [f"a={out}:line-count-control", f"b={out}:workflow"], exploratory=True))
+    assert "全部 26 题；正式配对条件：" in crossrun
+    assert crossrun.count("计量条件：") <= 1
+    assert "Wilson" not in crossrun
+
+
+def test_missing_verdict_with_empty_stderr_gives_actionable_contract(tmp_path, capsys):
+    path = demo(tmp_path / "demo")
+    (path.parent / "verify.py").write_text("print('Verifier ran but wrote no verdict')\n", encoding="utf-8")
+    capsys.readouterr()
+    out = tmp_path / "run"
+    assert main(["run", str(path), "-o", str(out)]) == 2
+    stderr = capsys.readouterr().err
+    assert "CAP_EVAL_VERDICT_FILE" in stderr and "An exit code alone is not a verdict" in stderr
+    assert "stderr (empty)" in stderr and "verifier.stdout.log" in stderr
+    assert "original record" in stderr and "record.json" in stderr
+
+
+def test_mixed_legacy_and_unified_has_migration_hint(tmp_path, capsys):
+    path = demo(tmp_path / "demo")
+    config = quickstart.load_mapping(path)
+    config.update(skills=["./existing-skill"], baseline=True)
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    capsys.readouterr()
+    assert main(["check", str(path), "--json"]) == 1
+    messages = " ".join(i["message"] for i in json.loads(capsys.readouterr().out)["issues"])
+    assert "Do not mix legacy and unified YAML" in messages
+    assert "candidates" in messages and "kind: skill" in messages and "reference: raw-agent" in messages

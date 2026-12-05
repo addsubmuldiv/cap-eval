@@ -8,7 +8,7 @@ import re
 
 import yaml
 
-from ..accounting.usage import usage_settings
+from ..accounting.usage import subscription_gateway, usage_settings
 from ..storage import EvalError, write_text
 from .config import SAFE_ID, load_mapping
 
@@ -135,22 +135,22 @@ def apply_credential(target, mode):
             raise EvalError("Subscription profile conflicts with API metering/billing")
         usage["billing"] = "subscription"
     elif mode == "api":
-        if usage.get("billing") == "subscription":
+        if usage.get("billing") == "subscription" and not subscription_gateway(usage):
             raise EvalError("API profile conflicts with subscription billing")
         usage.setdefault("billing", "api")
     if usage:
         target["usage"] = usage
 
 
-def resolve_project_config(project, base, override=None, *, path=None):
+def resolve_project_config(project, base, override=None, *, path=None, existing=None):
     """Return infrastructure and the same task collection the planner will use."""
     from .project_config import is_unified, read_task_collection
     collection = read_task_collection(project, base, unified=True) if is_unified(project) else None
-    merged, name = merge_config(project, override, path=path, task_collection=collection, base=base)
+    merged, name = merge_config(project, override, path=path, task_collection=collection, base=base, existing=existing)
     return merged, name, collection
 
 
-def merge_config(project, override=None, *, path=None, task_collection=None, base=None):
+def merge_config(project, override=None, *, path=None, task_collection=None, base=None, existing=None):
     """Resolve infrastructure before planning; old explicit plans remain readable."""
     from .project_config import INTERNAL_PROFILE_FIELDS, has_native_candidates, is_authored_project, is_unified, read_task_collection
     if project.keys() & INTERNAL_PROFILE_FIELDS:
@@ -165,8 +165,14 @@ def merge_config(project, override=None, *, path=None, task_collection=None, bas
             raise EvalError("Profiles are supported for project YAML (including legacy compact YAML). Legacy full YAML already defines its execution conditions; use profile: none.")
         return business, None
     path = path or config_path()
-    if requested is None and not path.exists():
-        return business, None  # preserve legacy configs when no software settings exist
+    if requested is None:
+        # New authored projects and auto have one default, even before the first
+        # config init. An older unprofiled archive can resume its original route,
+        # but only if the recompiled manifest still matches in full.
+        if unified and existing is not None and not existing.get("quickstart", {}).get("profile"):
+            return business, None
+        if not unified and not path.exists():
+            return business, None
     data, _ = load_software(path)
     name, profile = selected_profile(data, requested)
     validate_profile(profile, name)
@@ -194,12 +200,14 @@ def merge_config(project, override=None, *, path=None, task_collection=None, bas
     defaults["trusted_local_subscription"] = runtime == "local" and (
         mode == "subscription" or (mode == "auto" and defaults.get("trusted_local_subscription", False))
         or ((unified or isinstance(business.get("verifier"), dict)) and reviewer_mode == "subscription"))
-    if unified and runtime == "docker" and explicit_docker and defaults.get("usage", {}).get("billing") == "subscription":
+    if (unified and runtime == "docker" and explicit_docker and defaults.get("usage", {}).get("billing") == "subscription"
+            and not subscription_gateway(defaults["usage"])):
         defaults["usage"].pop("billing")
     # Only native candidates are automatically authenticated by the native harness.
     native_defaults = deepcopy(defaults) if unified else defaults
     if has_native_candidates(business):
-        if runtime == "docker" and native_defaults.get("usage", {}).get("billing") == "subscription" and explicit_docker:
+        if (runtime == "docker" and native_defaults.get("usage", {}).get("billing") == "subscription" and explicit_docker
+                and not subscription_gateway(native_defaults["usage"])):
             native_defaults["usage"].pop("billing")
         apply_credential(native_defaults, mode)
     merged = {**defaults, **business}
@@ -209,7 +217,8 @@ def merge_config(project, override=None, *, path=None, task_collection=None, bas
     # Business rubric/tools/skills remain project owned; only reviewer infrastructure is inherited.
     if unified or isinstance(business.get("verifier"), dict):
         reviewer_defaults = {"agent": profile.get("harness", "auto"), "model": profile.get("model", "auto"), "runtime": runtime, **reviewer}
-        if runtime == "docker" and reviewer_defaults.get("usage", {}).get("billing") == "subscription" and explicit_docker:
+        if (runtime == "docker" and reviewer_defaults.get("usage", {}).get("billing") == "subscription" and explicit_docker
+                and not subscription_gateway(reviewer_defaults["usage"])):
             reviewer_defaults["usage"].pop("billing")
         apply_credential(reviewer_defaults, reviewer_mode)
         if unified:

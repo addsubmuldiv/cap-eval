@@ -222,6 +222,16 @@ def usage_settings(value, *, input_file: bool = False) -> dict:
     return value
 
 
+def subscription_gateway(settings):
+    """An explicitly named third-party API gateway can itself be subscription billed.
+
+    This is accounting metadata, not permission to reuse a native CLI login.
+    The relay still requires the configured gateway's API credentials and URL.
+    """
+    return bool(settings.get("metering") and settings.get("billing") == "subscription"
+                and settings.get("provider") not in (None, "openai", "anthropic", "google", "gemini"))
+
+
 def route_observation(sample: dict, settings: dict) -> dict:
     aliases = settings.get("model_aliases", {})
     model = sample["model"]
