@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **极简上手，平滑扩展**：支持一条 `cap-eval auto` 命令免写 YAML 试跑，也支持 5 行极简配置或完整 V2 配置。
+- **统一配置，按需扩展**：项目只需指定候选、题目和验收方式，复杂需求在同一套 YAML 中增加可选字段；`cap-eval auto` 也生成并使用这套配置。
 - **独立验收与两种运行模式**：可信本机开发使用独立进程及副本，正式评测使用 Docker 隔离、离线必过检查、私有标准及独立计量。
 - **多机与动态分卡**：原生支持本机进程、单机 Docker 与 SSH 多机 Docker，自动探测 NVIDIA GPU / Ascend NPU 并按任务卡数整组分配租约。
 - **精确的用量与计费**：内置 OpenAI / Anthropic / Gemini 宿主 API 中继与 11 种原生 CLI/SDK 日志解析，自带 `official` / `litellm` 价格快照与自定义价目表。
@@ -55,13 +55,34 @@ cd my-eval
 - `skills/word-count/`：这只是个示例。你可以在 `eval.yaml` 里直接填你现有 Skill 的目录或 `SKILL.md` 路径，不用把文件复制过来；Workflow 也一样，直接写现有脚本路径就行。
 - `tasks/<题号>/prompt.md`：每道题的题目描述（必填）；如果需要初始代码或数据文件，放在同级 `workspace/` 目录下。
 - `verify.py`：统一的验收脚本，按你的标准判断做没做对，并把 `pass`/`fail` 和原因写入框架指定的 JSON 文件。
-- `eval.yaml`：评测主配置文件。`baseline: true` 会自动加入一个不带任何 Skill 的“裸 Agent”作为对照组；想一起对比自定义 Workflow，把 `workflows:` 加上即可。因为配置了 `profile: default`，模型和凭证不用在这里重复写（但自定义 Workflow 如果自己调了模型，仍需按文档接入用量采集）。
+- `eval.yaml`：统一的评测主配置文件。所有评测对象都写在 `candidates` 列表；`kind: agent` 是不带 Skill 的裸 Agent。模型、凭证和执行环境由 `profile: default` 继承（自定义 Workflow 自己调用模型时，仍需接入可靠用量采集）。
+
+下面是一份可以按需增减候选的配置：
+
+```yaml
+profile: default
+candidates:
+  - id: my-skill
+    kind: skill
+    path: ../existing-skill
+  - id: raw-agent
+    kind: agent
+reference: raw-agent
+tasks:
+  directory: ./tasks
+verifier:
+  kind: script
+  path: ./verify.py
+```
+
+`reference` 只指定报告的参照方向。需要更多自定义时，直接在同一结构中增加字段，例如 `defaults` 或 `tasks.entries.<题号>`，不需要切换配置格式。
 
 如果你已经有现成的 Workflow 脚本，**不需要改它的源码**，直接在 `eval.yaml` 里按原本的启动方式写命令，CapEval 会自动替换题目和工作区占位符（也支持通过 `stdin`、固定文件或环境变量传参）：
 
 ```yaml
-workflows:
-  - name: existing-workflow
+candidates:
+  - id: existing-workflow
+    kind: workflow
     command: ["python", "../workflow-repo/main.py", "--task", "{prompt}", "--output", "{workspace}"]
 ```
 
@@ -112,7 +133,7 @@ cap-eval auto --skill ./my-skill --with-baseline --tasks ./tasks --verifier ./ve
 ```
 
 先用 `--dry-run` 看一遍预检结果，确认无误后把 `--dry-run` 去掉就会真正开始跑。
-> 小提示：为了兼容旧版配置的凭证行为，`cap-eval auto` 和手写 YAML 如果不写 `--profile default`（或 `profile: default`），默认不会自动复用你本机的 CLI 登录订阅。跑比较复杂的 Workflow 或 Agent 验收时，建议还是用 YAML 配置。
+> 小提示：执行一次 `cap-eval config use local-codex`（或 `local-claude`）后，手写 YAML 与 `auto` 默认继承同一个全局环境。只有在尚未配置全局文件且未显式选择 Profile 时，才不会自动复用本机订阅。`--write-config eval.yaml` 可导出同一套 YAML。
 
 如果需要通过密码连接远程 SSH 机器，请额外安装 `ssh` 依赖：
 
@@ -124,11 +145,11 @@ python -m pip install -e ".[ssh]"
 
 | 我想做什么 | 在哪里改 / 用什么命令 |
 | --- | --- |
-| 增加或更换 Skill | `eval.yaml` 的 `skills` 字段，直接填已有 `SKILL.md` 或目录路径 |
-| 增加或更换 Workflow | `eval.yaml` 的 `workflows` 字段，填原有的启动命令 |
-| 加上裸 Agent 做对照组 | `eval.yaml` 里写 `baseline: true` |
+| 增加或更换 Skill | `candidates` 中 `kind: skill` 的 `path`，直接引用已有目录或 SKILL.md |
+| 增加或更换 Workflow | `candidates` 中 `kind: workflow` 的 `command`，填原有启动命令 |
+| 加上裸 Agent 做对照组 | 增加 `kind: agent` 的候选，可用 `reference` 指定参照 ID |
 | 添加评测题目 | 在 `tasks/` 下新建子目录，放入 `prompt.md`（可选附带 `workspace/`） |
-| 修改验收标准 | 修改 `verifier`（指定 Python 验收脚本，或配置验收 Agent 与标准） |
+| 修改验收标准 | 修改 `verifier`；单题特例写在 `tasks.entries.<题号>.verifier` |
 | 统一切换模型、账号、镜像或机器 | 运行 `cap-eval config show` 查看，修改全局配置并切换 Profile |
 | 跑之前检查配置和环境 | `cap-eval check` |
 | 开始（或断点续跑）评测 | `cap-eval run` |
@@ -150,7 +171,7 @@ python -m pip install -e ".[ssh]"
 
 - [让 Agent 帮你创建和执行评测：CapEval 操作 Skill](skills/cap-eval/SKILL.md)。
 - [CLI 与报告](docs/cli-and-reports.md)：`auto --dry-run` 预检、`--write-config` 导出、人工验收和报告归档。
-- [极简与完整 YAML 配置](docs/configuration.md)、[参数说明](docs/parameters.md)。
+- [统一项目配置](docs/configuration.md)、[参数说明](docs/parameters.md)：从基础配置到逐题/逐候选覆盖。
 - [SSH 执行机上对比 Workflow 与裸 Agent、自定义报告](docs/remote-workflow-example.md)。
 
 ---
@@ -176,8 +197,8 @@ flowchart LR
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [V2 参数参考](docs/parameters.md) | 必填项、默认值、极简和完整 YAML 字段、CLI 参数 |
-| [配置指南](docs/configuration.md) | 极简配置与完整配置配置示例、题库目录约定、凭证模式、环境变量与占位符契约 |
+| [V2 参数参考](docs/parameters.md) | 同一套配置的必填项、可选字段、统一默认值、CLI 参数 |
+| [配置指南](docs/configuration.md) | 候选、题库与验收，逐题扩展、凭证模式、环境变量与占位符契约 |
 | [验收机制指南](docs/verification.md) | 确定性脚本验收、独立验收 Agent（rubric / 审查 Skill / 离线工具）、`judge` 人工复核与 `import` 导入 |
 | [运行环境、多机与动态分卡](docs/runtime-and-scheduling.md) | 本机进程 vs Docker 隔离、容器参数、SSH 多机认证、GPU/NPU 探测、动态分卡与断线租约回收 |
 | [Token 用量与费用核算](docs/usage-and-pricing.md) | 宿主 API 中继、11 种原生日志格式、Claude Code 接入 GLM 等第三方渠道、`official`/`litellm`/自定义价目表 |

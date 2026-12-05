@@ -1,5 +1,0 @@
-workflows:
-  - name: workflow
-    path: ./workflow.py
-tasks: ./tasks
-verifier: ./verify.py

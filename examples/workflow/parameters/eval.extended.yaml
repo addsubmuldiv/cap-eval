@@ -1,0 +1,31 @@
+profile: none
+model: local
+defaults:
+  timeout_seconds: 10
+  verifier_timeout_seconds: 10
+repeats: 1
+infra_retries: 0
+
+candidates:
+  - id: workflow
+    kind: workflow
+    artifact_ref: word-count-v1
+    command: ["{python}", "./workflow.py", words]
+  - id: baseline
+    kind: workflow
+    artifact_ref: line-count-v1
+    command: ["{python}", "./workflow.py", lines]
+
+reference: baseline
+tasks:
+  directory: ./tasks
+  entries:
+    count-words:
+      verifier_timeout_seconds: 12
+verifier:
+  kind: script
+  path: ./verify.py
+
+metrics:
+  reported_count:
+    label: 交付计数

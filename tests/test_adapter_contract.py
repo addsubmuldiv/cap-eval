@@ -62,6 +62,13 @@ def test_generic_third_party_adapter_plugs_in_without_core_changes(tmp_path):
     }
     plan = load_plan(write(suite / "eval.yaml", config))
     assert plan.manifest["tasks"][0]["adapter"] == "custom-domain"
+    unified = {"profile": "none", "adapter": "custom-domain", "model": "test-model",
+               "defaults": {"timeout_seconds": 30}, "pass_env": config["pass_env"],
+               "pinned_files": config["pinned_files"],
+               "candidates": [{"id": "arm", "kind": "workflow", "command": ["{python}", "{root}/controller.py", "candidate"]}],
+               "tasks": {"entries": {"case-1": {"prompt": "prompt.md", "workspace": "fixture"}}},
+               "verifier": {"kind": "script", "command": ["{python}", "{root}/controller.py", "verify"]}}
+    assert load_plan(write(suite / "unified.yaml", unified)).manifest["tasks"][0]["adapter"] == "custom-domain"
     script = (suite / "controller.py").resolve()
     argv = contract.trusted_adapter_argv("custom-domain", [sys.executable, str(script), "candidate"])
     assert argv[:3] == [sys.executable, "-I", str(Path(contract.__file__).resolve())]

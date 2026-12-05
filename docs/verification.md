@@ -21,10 +21,12 @@
 最简单、最可靠的验收方式是提供一个 Python 脚本：
 
 ```yaml
-verifier: ./verify.py
+verifier:
+  kind: script
+  path: ./verify.py
 ```
 
-多个题目可以共用同一个验收脚本，通过 `CAP_EVAL_TASK_ID` 区分当前题目。
+多个题目可以共用同一个验收脚本，通过 `CAP_EVAL_TASK_ID` 区分当前题目；特殊题目可以用 `tasks.entries.<id>.verifier` 配置同样结构的独立验收器。已有验收命令也可以用 `kind: script` 和 `command: [program, ...]` 接入，仍需输出结构化判决文件。
 
 ### 最小验收脚本示例
 
@@ -77,6 +79,7 @@ Path(os.environ["CAP_EVAL_VERDICT_FILE"]).write_text(
 ```yaml
 trusted_local_subscription: true
 verifier:
+  kind: agent
   agent: codex
   runtime: local
   rubric: ./acceptance.md
@@ -92,8 +95,10 @@ defaults: {verifier_timeout_seconds: 600}
 
 ```yaml
 image: eval-review:v1
-tasks: ./tasks
+tasks:
+  directory: ./tasks
 verifier:
+  kind: agent
   agent: codex                 # 支持 codex 或 claude-code
   model: auto                  # 可选，默认 auto；显式指定模型会随计划冻结
   rubric: ./acceptance.md      # 必填：题库共用验收标准
@@ -127,6 +132,8 @@ flowchart LR
 ---
 
 ## 三、人工录入与外部导入
+
+人工验收使用 `verifier: {kind: manual}`，运行后结果为 `pending`。
 
 ### 为 `pending` 试验录入人工判决
 

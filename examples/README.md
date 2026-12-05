@@ -16,10 +16,12 @@ cap-eval run examples/workflow/eval.yaml -o runs/example-workflow
 ```
 
 运行结束后查看生成的报告：
-- `runs/example-workflow/report.md`
+- `runs/example-workflow/report-latest.md`
 - `runs/example-workflow/report.json`
 
 相关文件：[eval.yaml](workflow/eval.yaml) · [workflow.py](workflow/workflow.py) · [verify.py](workflow/verify.py)
+
+还可以对照 [基础示例](workflow/parameters/eval.minimal.yaml) 和 [增加参数的扩展示例](workflow/parameters/eval.extended.yaml)：二者使用完全相同的项目配置结构。
 
 ---
 

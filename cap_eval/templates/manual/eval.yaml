@@ -1,14 +1,10 @@
-# Full V2 configuration: omit verifier for manual judgment.
-schema_version: 1
-model: local
-timeout_seconds: 600
+# 人工验收示例：执行后按照报告中的 judge 命令录入结果。
+profile: none
 candidates:
   - id: workflow
     kind: workflow
-    artifact_ref: example-v1
-    entry: ["{python}", "{root}/workflow.py"]
-  # Add a second candidate using the same task.
+    command: ["{python}", "./workflow.py"]
 tasks:
-  - id: count-words
-    prompt: tasks/count-words/prompt.md
-    workspace: tasks/count-words/workspace
+  directory: ./tasks
+verifier:
+  kind: manual

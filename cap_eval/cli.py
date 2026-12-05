@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import replace
 import json
 import subprocess
 import sys
@@ -21,9 +23,10 @@ from .storage import EvalError, json_digest, read_json, run_lock, write_json, wr
 from .reporting.crossrun import compare_runs, comparison_markdown
 from .accounting.litellm import import_catalog
 from .accounting.usage import NATIVE_FORMATS, usage_settings, validate_usage
-from .planning.quickstart import Check, is_compact, preflight
+from .planning.quickstart import Check, preflight
+from .planning.project_config import is_authored_project
 from .planning.templates import init_project
-from .planning.profiles import config_path as software_path, init_software, load_software, merge_config, selected_profile, use_profile
+from .planning.profiles import config_path as software_path, init_software, load_software, resolve_project_config, selected_profile, use_profile
 from .execution.progress import TerminalProgress
 from .sandbox.remote_docker import parse_remote_host
 from .sandbox.resource_pool import ResourcePool
@@ -144,14 +147,16 @@ def new_run_path(config: Path) -> Path:
 
 
 def auto_config(args):
-    workflows = []
+    candidates = [{"kind": "skill", "path": path} for path in args.skill]
     for item in args.workflow:
         name, separator, path = item.partition("=")
         if not separator or not name or not path:
             raise EvalError("Use --workflow NAME=PYTHON_PATH")
-        workflows.append({"name": name, "path": path})
-    config = {"skills": args.skill, "workflows": workflows, "tasks": args.tasks, "verifier": args.verifier,
-              "baseline": args.with_baseline}
+        candidates.append({"id": name, "kind": "workflow", "path": path})
+    if args.with_baseline:
+        candidates.append({"kind": "agent"})
+    config = {"candidates": candidates, "tasks": {"directory": args.tasks},
+              "verifier": {"kind": "script", "path": args.verifier}}
     if args.harness:
         config["harness"] = args.harness
     if args.profile:
@@ -168,7 +173,7 @@ def auto_config(args):
 def machine_connections(config, stack, *, include_report_agent=True):
     machines = config.get("machines", [])
     connections = {}
-    addresses = list(machines) if is_compact(config) and isinstance(machines, list) and config.get("image") else []
+    addresses = list(machines) if is_authored_project(config) and isinstance(machines, list) and config.get("image") else []
     author = config.get("report_agent")
     if include_report_agent and isinstance(author, dict) and author.get("host"):
         addresses.append(author["host"])
@@ -203,10 +208,10 @@ def load_evaluation_config(path):
 def check_command(args):
     try:
         path = args.config.resolve()
-        config, name = merge_config(load_evaluation_config(path), args.profile)
+        config, name, collection = resolve_project_config(load_evaluation_config(path), path.parent, args.profile)
         with ExitStack() as stack:
             result = preflight(config, path.parent, probe_standard=True, config_path=path,
-                               connections=machine_connections(config, stack), profile_name=name)
+                               connections=machine_connections(config, stack), profile_name=name, task_collection=collection)
     except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
         result = Check()
         result.issue("config", error)
@@ -227,7 +232,8 @@ def display_check(result, *, json_output=False, only=()):
             usage = row.get("usage", {})
             meter = usage.get("metering") or usage.get("format") or "none"
             entry = " ".join(row.get("entry") or [])
-            modeled = bool(row.get("harness") or usage)
+            modeled = bool(row.get("harness") or row.get("model") or usage
+                           or row.get("benchflow_agent") not in (None, "oracle", "nop"))
             model = (row.get("model") or result.requested_model or "auto") if modeled else "-"
             billing = row.get("credential_mode") or usage.get("billing") or ("api" if usage.get("metering") else "unknown" if modeled else "-")
             print(f"{row['id']} | {row.get('kind', 'command')} | {model} | {billing} | {row['artifact_ref']} | {entry} | {meter}")
@@ -237,10 +243,13 @@ def display_check(result, *, json_output=False, only=()):
         if result.tasks:
             print("TASK | CARDS / RESOURCES | CANDIDATE TIMEOUT | VERIFIER TIMEOUT | VERIFIER")
         for row in result.tasks:
-            resources = row.get("cards", row.get("resources"))
-            resources = "—" if resources is None or resources == [] else resources
+            resources = row.get("cards") or ", ".join(row.get("resources") or []) or "—"
+            verifier = row.get("verifier") or "manual"
+            if not result.reviewer and (review := row.get("reviewer")):
+                verifier += f" (model: {review['model']}, billing: {review['credential_mode']})"
+            timeout = row["verifier_timeout_seconds"]
             print(f"{row['id']} | {resources} | {row['timeout_seconds']}s | "
-                  f"{row['verifier_timeout_seconds']}s | {row.get('verifier') or 'manual'}")
+                  f"{'native' if timeout is None else f'{timeout}s'} | {verifier}")
         if result.machines:
             print("MACHINE | STATUS | FREE / CAPACITY | IMAGE")
         for row in result.machines:
@@ -255,9 +264,10 @@ def display_check(result, *, json_output=False, only=()):
 def export_auto_config(args, config):
     destination = args.write_config.resolve()
     # Absolute references retain their meaning when the YAML is saved outside cwd.
-    exported = {**config, "skills": [str(Path(p).expanduser().resolve()) for p in config["skills"]],
-                "workflows": [{**row, "path": str(Path(row["path"]).expanduser().resolve())} for row in config["workflows"]],
-                "tasks": str(Path(config["tasks"]).expanduser().resolve()), "verifier": str(Path(config["verifier"]).expanduser().resolve())}
+    exported = {**config, "candidates": [{**row, **({"path": str(Path(row["path"]).expanduser().resolve())} if "path" in row else {})}
+                                         for row in config["candidates"]],
+                "tasks": {"directory": str(Path(config["tasks"]["directory"]).expanduser().resolve())},
+                "verifier": {"kind": "script", "path": str(Path(config["verifier"]["path"]).expanduser().resolve())}}
     import yaml
     try:
         with destination.open("x", encoding="utf-8") as stream:
@@ -273,14 +283,39 @@ def auto_dry_run(args):
     config = auto_config(args)
     if args.write_config:
         export_auto_config(args, config)
-    config, name = merge_config(config, args.profile)
     path = (Path.cwd() / "auto.yaml").resolve()
+    config, name, collection = resolve_project_config(config, path.parent, args.profile)
     with ExitStack() as stack:
         result = preflight(config, path.parent, only=set(args.only), credentials=True, probe_standard=True,
-                           config_path=path, connections=machine_connections(config, stack), profile_name=name)
+                           config_path=path, connections=machine_connections(config, stack), profile_name=name, task_collection=collection)
     if result.plan and (unknown := set(args.only) - {c["id"] for c in result.plan.manifest["candidates"]}):
         result.issue("only", f"Unknown --only candidate: {', '.join(sorted(unknown))}")
     return display_check(result, only=args.only)
+
+
+def resume_legacy_auto(plan, existing, config):
+    """Recognize the historical profile billing stamp on auto Workflows.
+
+    New plans leave offline Workflows unmetered. For old auto archives only,
+    reconstruct that historical field and require an exact manifest fingerprint.
+    Never copy arbitrary saved settings or waive changes to pinned inputs.
+    """
+    if not existing or plan.manifest["fingerprint"] == existing["fingerprint"]:
+        return plan
+    billing = config.get("_native_usage", {}).get("billing")
+    if billing not in ("api", "subscription"):
+        return plan
+    manifest = deepcopy(plan.manifest)
+    changed = False
+    for candidate in manifest["candidates"]:
+        if candidate.get("kind") == "workflow" and "billing" not in candidate.get("usage", {}):
+            candidate.setdefault("usage", {})["billing"] = billing
+            changed = True
+    if changed:
+        manifest["fingerprint"] = json_digest({k: v for k, v in manifest.items() if k != "fingerprint"})
+        if manifest["fingerprint"] == existing["fingerprint"]:
+            return replace(plan, manifest=manifest)
+    return plan
 
 
 def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
@@ -290,7 +325,7 @@ def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
     config = auto_config(args) if args.command == "auto" else load_evaluation_config(path)
     if args.command == "auto" and args.write_config:
         export_auto_config(args, config)
-    config, name = merge_config(config, args.profile)
+    config, name, collection = resolve_project_config(config, path.parent, args.profile)
     if name:
         print(f"Profile: {name}", file=sys.stderr)
     run_dir = (args.output or new_run_path(path)).resolve()
@@ -298,12 +333,15 @@ def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
     with ExitStack() as stack:
         connections = machine_connections(config, stack, include_report_agent=not args.prepare_only)
         check = preflight(config, path.parent, existing=existing, only=set(args.only), probe_report=True,
-                          credentials=not args.prepare_only, config_path=path, connections=connections, profile_name=name)
+                          credentials=not args.prepare_only, config_path=path, connections=connections, profile_name=name,
+                          task_collection=collection)
         if (existing and not args.prepare_only and (run_dir / "resource-leases.json").is_file()
                 and (check.plan is None or any(issue["severity"] == "error" for issue in check.issues))):
             with run_lock(run_dir):
                 ResourcePool((), check.recovery_hosts).bind(run_dir)
         plan = check.require_plan()
+        if args.command == "auto":
+            plan = resume_legacy_auto(plan, existing, config)
         for issue in check.issues:
             if issue["severity"] == "warning":
                 print(f"cap-eval: {issue['field']}: {issue['message']}", file=sys.stderr)
@@ -528,9 +566,11 @@ def software_config_command(args):
         task.mkdir(parents=True)
         (task / "prompt.md").write_text("Profile check only; do not execute.", encoding="utf-8")
         (base / "acceptance.md").write_text("Profile check only.", encoding="utf-8")
-        config, name = merge_config({"baseline": True, "tasks": "tasks", "verifier": {"rubric": "acceptance.md"}}, name, path=path)
+        config, name, collection = resolve_project_config({"candidates": [{"kind": "agent"}], "tasks": {"directory": "tasks"},
+                                                          "verifier": {"kind": "agent", "rubric": "acceptance.md"}}, base, name, path=path)
         with ExitStack() as stack:
-            result = preflight(config, base, probe_standard=True, connections=machine_connections(config, stack), profile_name=name)
+            result = preflight(config, base, probe_standard=True, connections=machine_connections(config, stack),
+                               profile_name=name, task_collection=collection)
         return display_check(result, json_output=args.json)
 
 

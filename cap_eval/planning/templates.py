@@ -1,4 +1,4 @@
-"""Distribute editable projects using the existing V2 configuration schema."""
+"""Distribute editable projects using the unified project configuration."""
 from pathlib import Path
 import shutil
 

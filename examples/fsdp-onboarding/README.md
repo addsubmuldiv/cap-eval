@@ -7,7 +7,7 @@ This is a reference from the actual Ascend A2 runs, not a runnable V2 NPU suite.
 - 8 tasks: MiniCPM5, LFM3, MiniCPM-V and LFM MoE, each full and LoRA.
 - 3 candidates: raw Codex, FSDPTraining integration Skill and MindSpeed-Agent Workflow.
 - Fixed source versions, weights, training data, held-out examples and recipes. Candidate delivery is followed by independent native short-training replay on a clean workspace. Internal workflow reviews are not final verdicts.
-- V2 equivalent components: `tasks/<id>/prompt.md`, `workspace/`, compact `skills` / `workflows` / `baseline` or full `candidates`, deterministic verifier emitting `CAP_EVAL_VERDICT_FILE`, resource budgets and an isolated runtime. Consult [runtime](../../docs/runtime-and-scheduling.md) and [verification](../../docs/verification.md). Keep private acceptance data separate from candidate inputs.
+- V2 equivalent components: `tasks/<id>/prompt.md`, `workspace/`, one `candidates` list (kind: skill, workflow, agent), a deterministic verifier emitting `CAP_EVAL_VERDICT_FILE`, and per-task budgets in `tasks.entries.<id>` or `task.yaml`. Consult [configuration](../../docs/configuration.md), [runtime](../../docs/runtime-and-scheduling.md) and [verification](../../docs/verification.md). Keep private acceptance data separate from candidate inputs.
 
 ## Recorded result (2026-12-03)
 

@@ -1,13 +1,13 @@
-# Runtime/model/reviewer settings are managed by cap-eval config.
+# 模型、凭证和验收 Agent 的运行环境由 cap-eval config 管理。
 profile: default
-# Use the original launch command; the script runs in the task workspace.
-workflows:
-  - name: workflow
+candidates:
+  - id: workflow
+    kind: workflow
     command: ["{python}", "./workflow.py"]
-# skills: [./skills/my-skill]
-# baseline: true
-tasks: ./tasks
+tasks:
+  directory: ./tasks
 verifier:
+  kind: agent
   rubric: ./acceptance.md
   tools:
     tests: ./verify.py

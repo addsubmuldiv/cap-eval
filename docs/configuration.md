@@ -1,215 +1,176 @@
-# 配置指南
+# 统一项目配置指南
 
-模型、凭证、容器和机器可以一次性设置为 [软件 Profile](software-profiles.md)，项目仅保留业务配置。旧的显式配置仍可直接使用。
+只想跑第一次评测？先看 [README 的快速上手](../README.md)。需要修改自己的业务题库、候选或验收规则时，再读本篇。
 
-CapEval 支持两种 YAML 配置形态：
+CapEval 对新项目只推荐一种 `eval.yaml` 语法。**候选（candidates）、题目（tasks）、验收（verifier）** 是业务层的三个概念；其余字段都是可选扩展。模型、凭证、机器和容器可以集中配置在 [软件 Profile](software-profiles.md)，无需在每个项目重复填写。
 
-| 配置形态 | 适用场景 | 核心特点 |
-| --- | --- | --- |
-| **极简配置（推荐）** | 绝大多数 Skill、Python Workflow、多机/分卡评测 | 只填候选、题库目录、验收入口和可选运行环境；CapEval 自动扫描题目、推导默认值、冻结镜像和输入摘要 |
-| **完整配置** | 自定义任意命令候选、复杂沙箱参数、BenchFlow 任务包、精细控制单题参数 | 显式声明 `schema_version: 1`、`candidates`、`tasks`/`suite`、`sandbox` 等全部字段 |
+## 一、最小配置与可选扩展
 
-> 两种配置共用同一套计划冻结、隔离执行、计量、报告和对比内核。极简配置在执行前会被自动编译为标准 V2 计划。
-
----
-
-## 一、极简配置（Compact Config）
-
-### 1. 最小示例（本机评测一个 Python Workflow）
+### 最小配置：比较 Skill、Workflow 和裸 Agent
 
 ```yaml
-workflows:
-  - name: review
-    path: ./workflows/review.py
-tasks: ./tasks
-verifier: ./verify.py
+profile: default
+candidates:
+  - id: my-skill
+    kind: skill
+    path: ../existing-repo/skills/my-skill
+  - id: workflow
+    kind: workflow
+    command: ["python", "../workflow-repo/run.py", "--task", "{prompt}", "--output", "{workspace}"]
+  - id: raw-agent
+    kind: agent
+reference: raw-agent
+tasks:
+  directory: ./tasks
+verifier:
+  kind: script
+  path: ./verify.py
 ```
 
-### 2. 完整场景示例（Skill + Workflow + 裸基线 + 多机动态分卡 + 独立验收 Agent）
+`reference` 只是指定比较的参照方向，不会选择综合胜出者。省略裸 Agent 条目就只评测自己的候选。离线 Workflow 评测可用 `profile: none`，不需要模型或账号。
+
+在项目目录执行 `cap-eval check` 和 `cap-eval run`，报告路径由终端输出。使用模板时只需要修改以上三个业务部分，默认值由框架补齐。
+
+### 在同一套语法上增加高级设置
+
+例如给某一道 70B 训练题设置独立验收与 8 张卡的预算：
 
 ```yaml
-skills:
-  - ./skills/model-integration
-  - ./skills/training-debug
-
-workflows:
-  - name: model-onboarding
-    path: ./workflows/onboard.py
-
-baseline: true
-harness: codex
-model: auto
-
-tasks: ./tasks
-verifier:
-  agent: codex
-  rubric: ./acceptance.md
-  skills: [./review-skills/code-review]
-  tools:
-    tests: ./verify.py
-
-machines: [local, "ssh://train-02"]
-image: eval-training:v1
-mounts:
-  - source: /srv/models
-    target: /models
+tasks:
+  directory: ./tasks
+  entries:
+    fsdp-70b:
+      cards: 8
+      timeout_seconds: 3600
+      verifier:
+        kind: agent
+        rubric: ./fsdp-acceptance.md
 
 defaults:
   cards: 2
-  timeout_seconds: 3600
-  verifier_timeout_seconds: 3000
-resource_wait_seconds: 300
+  timeout_seconds: 1800
+  verifier_timeout_seconds: 600
+repeats: 3
 ```
 
-### 3. 极简配置字段速查
+把这段合并到原配置即可，其余任务继续使用项目默认验收器和预算。卡数大于 0 时，需要选用有 Docker 镜像的 Linux 执行环境（见 [多机与动态分卡](runtime-and-scheduling.md)）。单题内的验收方式可以与项目默认方式不同，不需要更换配置格式。
 
-| 字段 | 必填 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `skills` | 否 | `[]` | Skill 目录或 SKILL.md 文件路径列表，或 `候选 ID -> 路径` 的映射。默认读取 SKILL.md 中的 name 作为候选 ID 与触发名 |
-| `workflows` | 否 | `[]` | 候选列表，每项含 name 和 command（原始启动 argv）或 path（Python 简写），可选 stdin / prompt_file / env 适配输入 |
-| `baseline` | 否 | `false` | 设为 `true` 时自动添加同宿主、同模型、同隔离条件的裸基线候选（ID 为 `raw-codex` 或 `raw-claude-code`） |
-| `harness` | 否 | `auto` | 原生宿主类型：`auto`、`codex` 或 `claude-code`。`auto` 在执行环境中自动探测，两者都可用时优先选 `codex` |
-| `model` | 否 | `auto` | 传递给原生宿主的模型 ID；`auto` 沿用 CLI 默认模型，报告以实测模型为准 |
-| `tasks` | **是** | — | 题库根目录路径，扫描直接子目录，缺 `prompt.md` 则报错；任务 ID 使用安全 ASCII 名称 |
-| `verifier` | **是** | — | Python 验收脚本路径（`.py`），或独立验收 Agent 对象（见 [验收指南](verification.md)） |
-| `defaults` | 否 | 见右 | 题目默认预算：`cards: 0`、`timeout_seconds: 600`、`verifier_timeout_seconds: 60` |
-| `machines` | 否 | `["local"]` | 执行机器列表，支持 `local` 和 `ssh://[user@]host[:port]`（可用本机 SSH 别名） |
-| `image` | 否 | 无（本机进程） | Docker 镜像标签或完整 ID；准备阶段冻结为不可变 `sha256:...` ID |
-| `mounts` | 否 | `[]` | 容器只读挂载列表，每项含 `source`（执行机路径）和 `target`（容器内路径） |
-| `resource_wait_seconds` | 否 | `300` | 动态分卡模式下单次试验等待空闲卡组的上限（秒） |
-| `repeats` | 否 | `1` | 每道题每个候选的重复运行次数 |
-| `infra_retries` | 否 | `1` | 基础设施故障（`infra_error`）时的自动重试次数 |
-| `schedule` | 否 | `balanced` | 调度顺序：`balanced`（按题和轮次交错轮换候选顺序）或 `listed`（按声明顺序） |
-| `pricing` | 否 | `official` | 价格快照：`official`、`litellm` 或自定义价格 JSON 路径 |
-| `usage` | 否 | `{}` | 公共用量与中继设置（`provider`、`metering`、`billing`、`model_aliases` 等） |
-| `trusted_local_subscription` | 否 | `false` | 仅本机进程模式可用：允许可信的本地原生候选复用已登录 CLI 订阅 |
-| `verifier_inputs` | 否 | `[]` | 仅验收阶段可见的私有输入文件/目录（需要 Docker 镜像） |
-| `pinned_files` | 否 | `[]` | 额外需要纳入清单摘要冻结的依赖文件 |
-| `cache_policy` | 否 | 无 | 设为 `trial_prefix` 时在每次试验提示开头附加唯一前缀，降低跨试次前缀缓存干扰 |
-| 容器运行参数 | 否 | 无 | 顶层支持 `shm_size`、`pids_limit`、`tmpfs_exec`、`init_shell`、`env`（需要配置 `image`） |
+### 默认值与继承
 
-> 至少需要指定一个 Skill 或 Workflow。YAML 中的相对路径以配置文件所在目录为基准；`cap-eval auto` 的相对路径以当前命令目录为基准。
+内置默认值 → 选中的软件 Profile → 项目级字段 → 单候选/单题覆盖。题目的优先级为内置值、Profile、`defaults`、该题 `task.yaml`、`tasks.entries.<id>`。字段按明确覆盖处理，指标和报告列则合并并检查重复声明。
 
-#### 对比同一 Skill 的两个版本
+- 每题每个候选默认执行 1 轮；候选超时 600 秒，验收超时 60 秒，基础设施故障额外重试 1 次。内置可信本机 Profile 为 Agent 验收预留 600 秒。
+- 已配置软件 Profile 后，普通项目不写 `profile` 也会继承全局默认值。`profile: default` 显式选择默认值；全局文件尚未创建时，可启用内置可信本机 Profile。
+- 如果没有全局配置且省略 `profile`，不会隐式复用 CLI 订阅；使用宿主 API 凭证。可信的本机任务可先执行 `cap-eval config use local-codex`（或 `local-claude`），后续项目不用重复写。
+- `profile: none` 不继承。命令行 `--profile NAME` 覆盖项目所选 Profile。
 
-如果两个 Skill 的 `SKILL.md` 中 `name` 相同，可用映射语法显式指定不同的候选 ID。安装与触发时仍使用原始 Skill 名称：
+预检把上述字段统一解析、校验并补齐，执行时冻结为 `manifest.json`：包含实际执行命令、任务输入、候选摘要、镜像 ID、模型请求参数、预算与价格快照。它是运行归档，而不是另外一种要手写的 YAML。
+
+## 二、配置各部分
+
+### 候选 candidates
+
+所有候选使用同一个列表，按 `kind` 区分如何执行：
+
+| kind | 最少需要的字段 | 常用可选字段 |
+| --- | --- | --- |
+| `skill` | `path`（目录或 SKILL.md） | `id`、`model`、`harness`、`trigger_mode` |
+| `workflow` | `id` 和 `command`（原始 argv）或 `path`（Python 脚本） | `stdin`、`prompt_file`、`env`、`usage` |
+| `agent` | 无其他必填字段，自动使用选定原生 CLI | `id`、`model`、`harness` |
+| `benchflow` | `id`、`agent`；非 `oracle`/`nop` 还需明确 `model`（也可继承项目级模型） | `artifact_ref`、`usage`（见 BenchFlow 示例） |
+
+Skill 不写 ID 时使用 SKILL.md 的 name；裸 Agent 不写 ID 时生成 `raw-codex` 或 `raw-claude-code`。比较同一个 Skill 的两个版本时，明确填写不同的 ID。Skill 仍按原始名称安装和触发。
+
+`harness` 支持 `auto`、`codex`、`claude-code`；`model: auto` 沿用 CLI 默认模型。需要控制试验变量时，可以在单个候选中覆盖模型或 CLI。例如：
 
 ```yaml
-skills:
-  code-review-v1: ./skills/review-v1
-  code-review-v2: ./skills/review-v2
+candidates:
+  - id: skill-v1
+    kind: skill
+    path: ../skills/review-v1
+    model: model-a
+  - id: skill-v2
+    kind: skill
+    path: ../skills/review-v2
+    model: model-a
 ```
 
-#### 题库目录结构约定
+普通用户不需要指定底层启动参数。高级用户可以为 Skill/Agent 显式提供 `command`（必须是所选 Codex/Claude CLI 的命令并接受 stdin；若请求指定模型，命令要包含对应的 `--model`）。如果模型配置为 `auto`，但命令明确包含 `--model MODEL` 或 `--model=MODEL`，清单会记录命令请求的实际模型；重复或无效的模型参数在预检时报错。Skill 默认显式触发；`trigger_mode: implicit` 时不会附加触发提示，并检查公共题目未包含触发标记。可选 `trigger` 和显式模式的 `prompt_suffix`。候选可声明 `artifact_ref`（展示版本）、`environment`（条件记录）与 `usage`（计量）；Workflow/裸 Agent 可用 `artifact` 冻结附加文件或目录。实际输入摘要始终由框架计算。
 
-极简配置扫描 `tasks` 下的直接子目录，**目录名即题目 ID**，包含 `prompt.md` 的子目录会自动加入题库：
+对原生 Agent 和验收 Agent，`usage.format`、`usage.metering` 会约束 `harness: auto` / `agent: auto` 的选择。明确指定 API 中继后必须提供相应 API 凭证，不会在缺少 Key 时静默切换到本机订阅；订阅计费与 API 中继不能同时指定。
+
+### 题库 tasks
+
+最常见的写法是 `tasks.directory: ./tasks`，自动扫描直接子目录：
 
 ```text
 tasks/
   task-a/
-    prompt.md          # 必填：交给候选的任务描述
-    workspace/         # 可选：初始工作区文件（省略时提供空目录）
-    task.yaml          # 可选：覆盖单题预算（cards / timeout_seconds / verifier_timeout_seconds）
-    acceptance.md      # 可选：独立验收 Agent 的单题补充标准
+    prompt.md
+    workspace/          # 可选初始代码与数据
+    task.yaml           # 可选单题覆盖
+    acceptance.md       # 可选 Agent 追加验收标准
   task-b/
     prompt.md
-    task.yaml          # 例如：cards: 8
 ```
 
-`task.yaml` 示例：
+目录名就是题目 ID。缺少提示文件不会悄悄跳过，会在预检中报错。ID 使用 ASCII 字母/数字开头，可含 `-_.`，不要使用系统保留名。
+
+有特殊题目时使用 `tasks.entries`。它既可覆盖自动发现的题目，也能补充目录外的显式题目：
 
 ```yaml
-cards: 8
-timeout_seconds: 3600
-verifier_timeout_seconds: 1800
-```
-
-#### 凭证模式说明（API 中继 vs 本机订阅）
-
-- **默认（推荐）**：原生候选通过宿主 API 中继调用模型（Codex 使用 `openai-relay`，Claude Code 使用 `anthropic-relay`），真实 API Key 仅留在发起端宿主，不进入容器或清单。
-- **本机订阅复用**：仅当任务与候选完全可信、且运行在**本机进程模式**（未配置 `image`）时，可显式设置 `trusted_local_subscription: true`（或命令行加 `--trusted-local-subscription`）。运行时 CapEval 仅将认证文件复制到本次临时会话目录；可用环境变量 `CAP_EVAL_CODEX_AUTH_FILE` 或 `CAP_EVAL_CLAUDE_AUTH_FILE` 指定认证文件路径。
-- **Windows 本机 Codex**：极简配置在 Windows 本机进程模式下会自动启用 `features.prefer_mxc=true`，优先使用可用的 MXC 沙箱并允许候选编辑当前试验工作区。
-
-#### 版本号自动记录
-
-Skill 和 Workflow 的展示版本（`artifact_ref`）优先取 Git 提交号；若对应路径存在未提交修改，则同时附加内容短摘要（`git:<commit>+sha256:<12位>`）；无 Git 仓库时直接使用内容短摘要。清单底层始终以完整 SHA-256 核对一致性。
-
----
-
-## 二、完整配置（Standard V2 Config）
-
-当需要自定义任意命令行候选、逐题指定不同验收命令、使用 BenchFlow 任务包或精细配置静态 `resources` 时，使用完整配置：
-
-```yaml
-schema_version: 1
-model: claude-sonnet-4-6
-pricing: official
-repeats: 3
-infra_retries: 1
-schedule: balanced
-timeout_seconds: 600
-verifier_timeout_seconds: 60
-
-sandbox:
-  image: "sha256:<64位完整镜像ID>"
-  network: relay
-
-candidates:
-  - id: raw
-    kind: native
-    harness: claude-code
-    artifact_ref: claude-code
-    entry: ["claude", "-p", "--output-format", "stream-json", "--verbose"]
-    prompt_stdin: true
-    usage:
-      format: claude-code
-      metering: anthropic-relay
-
-  - id: with-skill
-    kind: skill
-    harness: claude-code
-    artifact_ref: review-skill@v2
-    artifact: ./skills/review
-    trigger_mode: explicit
-    trigger: /review
-    prompt_suffix: "Use /review to complete this task."
-    entry: ["claude", "-p", "--output-format", "stream-json", "--verbose"]
-    prompt_stdin: true
-    usage:
-      format: claude-code
-      metering: anthropic-relay
-
 tasks:
-  - id: fix-parser
-    prompt: ./tasks/fix-parser/prompt.md
-    workspace: ./tasks/fix-parser/workspace
-    verifier: ["{python}", "{root}/verify.py"]
-    verifier_inputs: [./private/expected.json]
-    resources: [gpu0]
-    metrics:
-      speedup: higher
-      max_abs_error: lower
+  directory: ./tasks
+  entries:
+    task-a:
+      timeout_seconds: 3600
+      verifier:
+        kind: script
+        path: ./verify-a.py
+    special-case:
+      prompt: ../dataset/special/prompt.md
+      workspace: ../dataset/special/input
+      verifier:
+        kind: manual
 ```
 
-### 完整配置关键特性
+显式新增题目必须提供 `prompt`，`workspace` 省略时创建空工作区。`directory` 也可以省略，仅使用 `entries`。需要拆分大型题库配置时，可用 `tasks: {file: ./taskset.yaml}`，该文件只包含同样的 `directory` 和/或 `entries` 字段；不要同时写 file 与这两个字段。
 
-- **`suite` 拆分**：可将 `tasks` 独立保存到 `suite.yaml`，在主配置中用 `suite: ./suite.yaml` 引用（`tasks` 与 `suite` 二选一）。
-- **候选类型与 Skill 触发检查**：
-  - `kind` 支持 `native`、`skill`、`workflow`（或省略表示普通命令）。
-  - 对 `codex` / `claude-code` 宿主，`kind: skill` 会把 `artifact` 指向的 Skill 目录安装到该轮独立技能目录。
-  - `trigger_mode` 支持 `explicit`（配合 `prompt_suffix` 显式调用）或 `implicit`（检查公共提示是否泄露触发标记）。
-  - `model` 字段可在单个候选上覆盖全局模型。
-- **静态资源互斥**：并发执行（`--jobs N`）时，可在任务上声明 `resources: [gpu0]`。共享同一资源名的任务自动互斥；`resources: []` 的任务可并行；未声明 `resources` 的任务独占当前运行。
-- **业务指标方向（`metrics`）**：验收器返回数值指标时，预先声明 `higher`（越大越好）或 `lower`（越小越好），报告会据此判断是否发生质量回退。
-- **透传环境变量（`pass_env`）**：允许向候选传递额外环境变量，但归档仅记录变量名不记录值；跨运行对比时会提示这些变量值未经核实。建议将固定参数写入镜像或命令参数。
-- **BenchFlow 任务包**：在装有 Docker 和 BenchFlow（如 0.9.3）的 Linux 环境中，可为任务设置 `backend: benchflow` 与 `benchflow_target`，候选使用 `benchflow_agent`（例如 `oracle`、`nop`），详见 [examples/benchflow/eval.yaml](../examples/benchflow/eval.yaml)。可用环境变量 `CAP_EVAL_BENCHFLOW_BIN` 指定 `bench` 可执行路径。
+`task.yaml` 可填写与 `tasks.entries.<id>` 相同的逐题配置字段。所有这些路径统一以主 `eval.yaml` 所在目录为基准。共享 `resources` 名称的任务/试次互斥，在静态调度下默认为空列表（无命名资源锁）；需要 GPU/NPU 自动分配时使用 `cards`。可逐题声明 `environment`、`pinned_files`、`verifier_inputs`、`metrics` 和 `report_columns`。
+
+### 验收 verifier
+
+项目默认和单题覆盖使用相同对象结构。验收配置依次合并项目 `verifier`、题目的 `task.yaml`、`tasks.entries.<id>`；沿用同一类型时只写需要覆盖的字段（例如 `verifier: {rubric: ./case-rubric.md}`），重复写相同 `kind` 也不会丢失此前的字段。改变验收类型时丢弃原类型的字段，需要显式写新的 `kind` 及其必需字段：
+
+| kind | 配置 | 适用场景 |
+| --- | --- | --- |
+| `script` | `path: ./verify.py` 或 `command: [program, ...]` | 确定性脚本检查 |
+| `agent` | `rubric: ./acceptance.md`；可加 `tools` 和 `skills` | Agent 验收；先运行 tools 即混合验收 |
+| `manual` | 只写 kind | 等待人工 judge |
+| `benchflow` | 只写 kind | BenchFlow 自带验收 |
+
+验收 Agent 的 CLI、模型和计费从 Profile 继承，也可在同一个对象里显式写 `agent`、`model`、`runtime` 和 `usage`。验收器保持独立；不要用候选自己的退出码代替验收结果。详细契约和私有材料隔离见 [验收机制](verification.md)。
+
+### 可选运行环境
+
+日常使用优先在全局 Profile 配置 `harness`、`model`、`image`、`machines`、`usage`、`mounts`、`defaults`。没有镜像时使用可信本机进程，不是严格隔离；有镜像时解析标签或完整 ID 并冻结。多机或动态分卡使用 `machines` 与 `cards`。
+
+确需固定机器、镜像或设备时，同样的 `image`、`host`、`devices`、`device_groups`、`remote_root`、`relay_port` 和容器参数可以放在项目顶层或单题覆盖中（静态 Docker 配置；各任务需要一个可用镜像，不能与动态 `machines/cards` 混用）。`tasks.entries`、`task.yaml` 和 `tasks.file` 使用相同的合并及环境选择规则：项目或任何合并后的题目指定镜像时，本机 Profile 的默认运行环境切换为 Docker/API。静态 SSH 使用明确的地址、端口和密钥认证；需要 SSH 配置别名、交互登录或自动分卡时，使用 `machines`。网络由候选计量需求决定，不需要手填。模型订阅仅用于明确可信的本机模式，不会在 Docker 中复用。详见 [运行环境、多机与动态分卡](runtime-and-scheduling.md)。
+
+`adapter`、`adapter_overhead_seconds` 和 `pass_env` 用于现有受信任宿主适配器，需满足其固定控制文件与接口契约。BenchFlow 示例使用 `kind: benchflow` 的候选、`backend: benchflow` 的题目（含 `benchflow_target`）与 `verifier.kind: benchflow`，执行环境和验收超时由原生题包管理。CapEval 支持设置候选超时，但不允许为 BenchFlow 单题配置 `verifier_timeout_seconds`；预检中验收超时显示为 `native`。参考 [BenchFlow 示例](../examples/benchflow/eval.yaml)。
+
+完整参数与默认值见 [统一参数参考](parameters.md)。
+
+### 旧项目兼容
+
+旧版的目录简写和显式执行计划 YAML 仍可读取，保留旧默认值与已有归档的续跑规则，不需要修改历史记录。旧 `auto` 混合评测可能曾为离线 Workflow 继承了 Profile 的计费标记；用原命令续跑时，仅在完整恢复该历史清单指纹的情况下兼容此差异，新运行不再给未计量 Workflow 添加这种标记。新模板、`auto --write-config` 和示例只使用上述统一接口。迁移时把旧 `skills`、`workflows` 和 `baseline` 转成 candidates 条目；任务目录转成 tasks.directory、显式任务列表转成 tasks.entries；验收路径/命令转成 verifier 对象。通常不再需要手写 `schema_version`、内部 `entry` 或 `sandbox.image`。
 
 ---
 
 ### 任务指标与总表
 
-无论是极简配置还是完整配置，都支持用 `metrics` 和 `report_columns` 自定义指标展示：
-- **共享指标**写在 `eval.yaml` 顶层；**单题独有指标**可以在对应题目的 `task.yaml`（极简模式）或 `tasks` 条目（完整模式）里补充。
+使用 `metrics` 和 `report_columns` 自定义指标展示：
+- **共享指标**写在 `eval.yaml` 顶层；**单题独有指标**可以在对应题目的 `task.yaml` 或 `tasks.entries.<id>`里补充。
 - 如果同一道题在两个地方重复定义了同名指标，或者自定义列头和内置列头重名，`cap-eval check` 会直接报错提醒。
 - 多道题想在总表里共用同一列，前提是它们的指标键、数字格式和单位完全一致。
 
@@ -252,7 +213,7 @@ report_agent:
 
 ## 三、命令契约：占位符与环境变量
 
-无论极简配置还是完整配置，命令候选与验收脚本均通过以下约定与 CapEval 交互：
+候选可直接使用原始命令；验收器或专用集成也可使用以下约定：
 
 ### 命令参数占位符
 
@@ -277,15 +238,24 @@ report_agent:
 
 ```yaml
 profile: default
-skills:
-  - D:/code/my-skills/fsdp/SKILL.md
-  - ../another-repo/skills/training
-workflows:
-  - name: fsdp-workflow
-    path: D:/code/my-workflows/train.py
-baseline: true
-tasks: ./tasks
-verifier: ./verify.py
+candidates:
+  - id: fsdp
+    kind: skill
+    path: D:/code/my-skills/fsdp/SKILL.md
+  - id: training
+    kind: skill
+    path: ../another-repo/skills/training
+  - id: fsdp-workflow
+    kind: workflow
+    command: ["python", "D:/code/my-workflows/train.py"]
+  - id: raw-agent
+    kind: agent
+reference: raw-agent
+tasks:
+  directory: ./tasks
+verifier:
+  kind: script
+  path: ./verify.py
 ```
 
 其他仓库里现成的 Skill 目录、`SKILL.md` 文件或 Python 脚本都可以直接填路径引用，不需要把它们复制到当前评测目录：
@@ -298,16 +268,20 @@ verifier: ./verify.py
 如果你的 Workflow 脚本原本就有自己的命令行参数或输入习惯，**完全不需要改动它的代码**，也不必在脚本里读取 `CAP_EVAL_*` 环境变量。直接在 `eval.yaml` 里按它平时的启动方式配置即可：
 
 ```yaml
-workflows:
-  - name: original
+candidates:
+  - id: original
+    kind: workflow
     command: ["python", "../workflow-repo/run.py", "--task", "{prompt}", "--output", "{workspace}"]
-  - name: shell-agent
+  - id: shell-agent
+    kind: workflow
     command: ["bash", "../workflow-repo/run.sh"]
     stdin: prompt
-  - name: file-driven
+  - id: file-driven
+    kind: workflow
     command: ["node", "../workflow-repo/index.js"]
     prompt_file: inputs/task.md
-  - name: env-driven
+  - id: env-driven
+    kind: workflow
     command: ["python", "../workflow-repo/entry.py"]
     env:
       TASK_FILE: "{prompt}"
@@ -323,7 +297,7 @@ workflows:
 | `stdin: prompt` | 把题目内容通过标准输入（stdin）喂给命令 |
 | `prompt_file: task.md` | 运行前在工作区里生成原脚本期待的输入文件（注意不能和题目原本的初始文件重名） |
 | `env` | 自定义环境变量（比如把 `{prompt}` 或固定值映射成脚本认的变量名；仅在候选执行阶段可见，不能用来传凭证） |
-| `path` | 仅限单文件 Python 脚本的旧简写格式，仍保持兼容 |
+| `path` | 单文件 Python 脚本简写；其他程序使用 command |
 
 使用黑盒接入时有几个小细节需要注意：
 - **参数写法**：路径参数请拆成两项写（如 `"--config", "./cfg.yaml"`），不要连写成 `"--config=./cfg.yaml"`，这样框架才能准确识别出入口文件、计算摘要并在 Docker/SSH 模式下自动映射进去。

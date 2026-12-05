@@ -1,15 +1,19 @@
-# Point to an existing Skill directory or SKILL.md file; no copying needed.
-# Both absolute paths and paths relative to this YAML are supported.
-# Replace the tasks and acceptance script with your own.
-# Runtime/model/credentials are managed by cap-eval config.
+# 直接引用已有 Skill 目录或 SKILL.md，不需要复制文件。
+# 模型、凭证和运行环境由 cap-eval config 管理。
 profile: default
-skills:
-  - ./skills/word-count
-baseline: true
-# Workflows can also reference an existing external Python script.
-# workflows:
-#   - name: workflow
-#     command: ["python", "./workflow.py", "--task", "{prompt}", "--output", "{workspace}"]
-tasks: ./tasks
-verifier: ./verify.py
+candidates:
+  - id: word-count
+    kind: skill
+    path: ./skills/word-count
+  # 裸 Agent 的默认 ID 为 raw-codex 或 raw-claude-code。
+  - kind: agent
+  # 也可以增加 Workflow 候选，直接填写原始启动命令。
+  # - id: workflow
+  #   kind: workflow
+  #   command: ["python", "../workflow.py", "--task", "{prompt}", "--output", "{workspace}"]
+tasks:
+  directory: ./tasks
+verifier:
+  kind: script
+  path: ./verify.py
 repeats: 1

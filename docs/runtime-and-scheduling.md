@@ -16,27 +16,27 @@ CapEval 根据配置自动选择合适的执行模式，从本机快速试跑到
 
 ### 镜像冻结机制
 
-- **极简配置**：`image` 可直接写常规标签（如 `eval-training:v1`）。准备阶段 CapEval 会在执行机上执行 `docker image inspect` 解析出不可变的 `sha256:...` 镜像 ID 并写入 `manifest.json`。后续续跑或跨机调度均严格核对该 ID。
-- **完整配置**：`sandbox.image` 需直接填写完整 `sha256:` 镜像 ID（可通过 `docker image inspect --format '{{.Id}}' IMAGE` 获取）。
+`image` 可直接写常规标签（如 `eval-training:v1`）或完整镜像 ID。准备阶段 CapEval 在执行机上通过 `docker image inspect` 解析出不可变的 `sha256:...` 镜像 ID 并写入 `manifest.json`。后续续跑或跨机调度均严格核对该 ID。通常在软件 Profile 中设置镜像即可。
 
 ### 容器常用参数
 
-在极简配置顶层（或完整配置的 `sandbox` 下）可配置以下容器参数，设备探针与任务执行会共用同一套设置：
+在软件 Profile 或项目顶层可配置以下容器参数；需要静态单题覆盖时使用 `tasks.entries.<id>` 中的相同字段。设备探针与任务执行共用实际解析后的设置：
 
 | 参数 | 说明 |
 | --- | --- |
-| `mounts` | 只读挂载列表，例如 `{source: /srv/models, target: /models}`。`source` 为执行机路径，`target` 为容器内只读路径 |
+| `mounts` | 只读挂载列表，例如 `{source: /path/to/models, target: /models}`。`source` 为执行机路径，`target` 为容器内只读路径 |
 | `shm_size` | 共享内存大小（如 `16g`），适合 PyTorch / 分布式训练 |
 | `pids_limit` | 容器进程数上限 |
 | `tmpfs_exec` | 临时目录是否允许执行权限 |
-| `init_shell` | 启动探针或命令前执行的环境初始化脚本，例如 `". /usr/local/Ascend/ascend-toolkit/set_env.sh"`（要求镜像含 `/bin/bash`，且脚本退出码为 0） |
+| `init_shell` | 启动探针或命令前执行的环境初始化脚本，例如 `". /path/to/setup-env.sh"`（请换成镜像中的实际脚本路径；要求镜像含 `/bin/bash`，且脚本退出码为 0） |
 | `env` | 注入容器的静态环境变量字典 |
 
 ### 网络隔离模式
 
 - `none`：完全离线，适合不调用模型的纯本地脚本任务；验收容器默认关闭网络。
-- `relay`：容器内无法直连公网，仅通过受控模型中继通道访问模型网关，并由宿主完成请求级计量（极简配置在检测到模型计量时自动启用）。
-- `codex`：完整配置中为 Codex 提供的模型通道模式。
+- `relay`：容器内无法直连公网，仅通过受控模型中继通道访问模型网关，并由宿主完成请求级计量（检测到模型计量时自动启用）。
+
+网络模式由实际计量设置推导，不需要手写网络配置。旧归档中的 `codex` 通道继续兼容。
 
 > 在 Linux Docker 宿主上支持本机模型中继；如果发起端是 Windows / macOS，可通过 `ssh://` 连接 Linux Docker 执行机来运行容器与中继。
 
@@ -44,15 +44,15 @@ CapEval 根据配置自动选择合适的执行模式，从本机快速试跑到
 
 ## 二、多机 SSH 与连接认证
 
-在极简配置中列出所有参与调度的执行机：
+在软件 Profile 或项目 YAML 中列出所有参与自动调度的执行机。以下均为示例，请替换为自己的 SSH 别名、用户名和执行机地址；`example.com` 是文档示例域名：
 
 ```yaml
-machines: [local, "ssh://train-02", "ssh://user@10.0.0.12:2222"]
+machines: [local, "ssh://example-worker", "ssh://example-user@worker.example.com:2222"]
 image: eval-training:v1
 ```
 
 - `local` 代表发起命令的本机；只跑远端机器时可省略 `local`。
-- `ssh://train-02` 会自动读取本机 `~/.ssh/config` 中的别名、用户名、端口与跳板机（ProxyJump）配置。
+- `ssh://example-worker` 会自动读取本机 `~/.ssh/config` 中的别名、用户名、端口与跳板机（ProxyJump）配置。
 - 优先使用密钥和 `ssh-agent`。遇到密码登录的机器时，SSH 会在交互终端提示输入密码，并在本次运行中复用已认证连接，密码不会写入 YAML、命令行或归档，且始终校验主机密钥。
 - **Windows 客户端提示**：若 Windows 原生 OpenSSH 无法复用连接且需要密码登录（含经跳板机），安装可选 SSH 依赖即可启用内置复用会话：
   ```sh
@@ -66,7 +66,7 @@ image: eval-training:v1
 ### 配置示例
 
 ```yaml
-machines: [local, "ssh://train-02"]
+machines: [local, "ssh://example-worker"]
 image: eval-training:v1
 defaults:
   cards: 2
@@ -76,6 +76,8 @@ resource_wait_seconds: 300
 ```
 
 单题需要不同卡数时，在该题目录下放 `task.yaml` 覆盖，例如 `cards: 8`。
+
+或直接在项目中写 `tasks.entries.<id>.cards`。若需要固定每题的镜像/机器/静态设备，不使用动态 `machines/cards`，改为在项目顶层或单题条目填写相同的 `image`、`host`、`devices`、`device_groups` 等字段。静态模式每题需要可用 Docker 镜像；不要同时配置动态卡数或多机池。
 
 ### 调度与设备隔离规则
 

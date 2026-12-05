@@ -142,16 +142,27 @@ def apply_credential(target, mode):
         target["usage"] = usage
 
 
-def merge_config(project, override=None, *, path=None):
-    """Explicit compact project fields override defaults; full configs remain explicit."""
-    from .quickstart import is_compact
+def resolve_project_config(project, base, override=None, *, path=None):
+    """Return infrastructure and the same task collection the planner will use."""
+    from .project_config import is_unified, read_task_collection
+    collection = read_task_collection(project, base, unified=True) if is_unified(project) else None
+    merged, name = merge_config(project, override, path=path, task_collection=collection, base=base)
+    return merged, name, collection
+
+
+def merge_config(project, override=None, *, path=None, task_collection=None, base=None):
+    """Resolve infrastructure before planning; old explicit plans remain readable."""
+    from .project_config import INTERNAL_PROFILE_FIELDS, has_native_candidates, is_authored_project, is_unified, read_task_collection
+    if project.keys() & INTERNAL_PROFILE_FIELDS:
+        raise EvalError("Internal profile fields cannot be supplied in eval.yaml")
     requested = override if override is not None else project.get("profile")
     business = {k: deepcopy(v) for k, v in project.items() if k != "profile"}
+    unified = is_unified(business)
     if requested == "none":
         return business, None
-    if not is_compact(business):
+    if not is_authored_project(business):
         if requested is not None:
-            raise EvalError("Profiles are supported for compact YAML only. Full YAML already defines its execution conditions; use profile: none.")
+            raise EvalError("Profiles are supported for project YAML (including legacy compact YAML). Legacy full YAML already defines its execution conditions; use profile: none.")
         return business, None
     path = path or config_path()
     if requested is None and not path.exists():
@@ -165,7 +176,11 @@ def merge_config(project, override=None, *, path=None):
     reviewer_mode = reviewer.pop("credential_mode", mode)
     # An explicitly supplied image is a project-level switch to Docker, including
     # for legacy projects. Do not carry local subscription settings into it.
-    if business.get("image") and runtime == "local":
+    if unified and task_collection is None:
+        task_collection = read_task_collection(business, base or Path.cwd(), unified=True)
+    task_docker = task_collection is not None and any(row.overrides.get("image") for row in task_collection.rows)
+    explicit_docker = business.get("image") or task_docker
+    if explicit_docker and runtime == "local":
         runtime = "docker"
         mode = reviewer_mode = "api"
         reviewer.pop("runtime", None)
@@ -178,28 +193,38 @@ def merge_config(project, override=None, *, path=None):
         defaults["pricing"] = str((path.parent / defaults["pricing"]).resolve())
     defaults["trusted_local_subscription"] = runtime == "local" and (
         mode == "subscription" or (mode == "auto" and defaults.get("trusted_local_subscription", False))
-        or (isinstance(business.get("verifier"), dict) and reviewer_mode == "subscription"))
+        or ((unified or isinstance(business.get("verifier"), dict)) and reviewer_mode == "subscription"))
+    if unified and runtime == "docker" and explicit_docker and defaults.get("usage", {}).get("billing") == "subscription":
+        defaults["usage"].pop("billing")
     # Only native candidates are automatically authenticated by the native harness.
-    if business.get("skills") or business.get("baseline") is True:
-        if runtime == "docker" and defaults.get("usage", {}).get("billing") == "subscription" and business.get("image"):
-            defaults["usage"].pop("billing")
-        apply_credential(defaults, mode)
+    native_defaults = deepcopy(defaults) if unified else defaults
+    if has_native_candidates(business):
+        if runtime == "docker" and native_defaults.get("usage", {}).get("billing") == "subscription" and explicit_docker:
+            native_defaults["usage"].pop("billing")
+        apply_credential(native_defaults, mode)
     merged = {**defaults, **business}
     for field in ("defaults", "usage", "env"):
         if field in business and isinstance(business[field], dict) and isinstance(defaults.get(field), dict):
             merged[field] = {**defaults[field], **business[field]}
     # Business rubric/tools/skills remain project owned; only reviewer infrastructure is inherited.
-    if isinstance(business.get("verifier"), dict):
+    if unified or isinstance(business.get("verifier"), dict):
         reviewer_defaults = {"agent": profile.get("harness", "auto"), "model": profile.get("model", "auto"), "runtime": runtime, **reviewer}
-        if runtime == "docker" and reviewer_defaults.get("usage", {}).get("billing") == "subscription" and business.get("image"):
+        if runtime == "docker" and reviewer_defaults.get("usage", {}).get("billing") == "subscription" and explicit_docker:
             reviewer_defaults["usage"].pop("billing")
         apply_credential(reviewer_defaults, reviewer_mode)
-        supplied = business["verifier"]
-        merged["verifier"] = {**reviewer_defaults, **supplied}
-        if isinstance(supplied.get("usage"), dict) and isinstance(reviewer_defaults.get("usage"), dict):
-            merged["verifier"]["usage"] = {**reviewer_defaults["usage"], **supplied["usage"]}
+        if unified:
+            # Retain defaults for task.yaml and per-task Agent verifiers, without
+            # turning script/manual verifiers or black-box Workflows into model clients.
+            merged["_reviewer_defaults"] = reviewer_defaults
+            native_usage = native_defaults.get("usage", {})
+            merged["_native_usage"] = {**native_usage, **business.get("usage", {})} if isinstance(business.get("usage", {}), dict) else native_usage
+        else:
+            supplied = business["verifier"]
+            merged["verifier"] = {**reviewer_defaults, **supplied}
+            if isinstance(supplied.get("usage"), dict) and isinstance(reviewer_defaults.get("usage"), dict):
+                merged["verifier"]["usage"] = {**reviewer_defaults["usage"], **supplied["usage"]}
     # Never implicitly permit subscription in a container. Users may explicitly select a compatible profile.
-    if merged.get("image") and merged.get("trusted_local_subscription"):
+    if (merged.get("image") or task_docker) and merged.get("trusted_local_subscription"):
         raise EvalError("Effective config mixes Docker with trusted local subscription. Select an API/Docker profile or override trusted_local_subscription: false and API billing.")
     if not merged.get("image") and merged.get("machines", ["local"]) != ["local"]:
         raise EvalError("Remote execution requires a Docker image; choose a Docker profile.")

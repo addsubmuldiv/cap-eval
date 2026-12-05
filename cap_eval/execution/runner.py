@@ -449,7 +449,7 @@ def benchflow_trial(manifest: dict, task: dict, candidate: dict, context: Execut
     }
     result = run_benchflow(
         task=native_task, candidate=candidate, attempt_dir=context.attempt_dir, model=context.model,
-        timeout_seconds=manifest["timeout_seconds"], config_dir=context.config_dir,
+        timeout_seconds=task.get("timeout_seconds", manifest["timeout_seconds"]), config_dir=context.config_dir,
     )
     if not isinstance(result, dict) or result.get("verdict") not in VERDICTS:
         raise EvalError("BenchFlow returned an invalid result")

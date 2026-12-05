@@ -29,12 +29,12 @@ def test_missing_workflow_entry_is_preflight_failure(tmp_path, capsys, mode):
     if mode == "root-placeholder":
         value = "{root}/missing file.py"
     argv = ["python", *(["-u"] if mode == "python-flag" else []), value]
-    config["workflows"][0]["command"] = argv
+    config["candidates"][0]["command"] = argv
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     capsys.readouterr()
     assert main(["check", str(path), "--json"]) == 1
     info = json.loads(capsys.readouterr().out)
-    assert any(i["field"] == "workflows[0].command" and "missing file.py" in i["message"]
+    assert any(i["field"] == "candidates[0].command" and "missing file.py" in i["message"]
                for i in info["issues"])
     out = tmp_path / "out"
     assert main(["run", str(path), "-o", str(out)]) == 1
@@ -71,11 +71,19 @@ def test_config_use_initializes_missing_file_without_overwriting_existing(capsys
 
 
 def test_standard_verifier_baseline_direction_and_exploratory_hint(tmp_path, capsys):
-    # The shipped full YAML deliberately declares the passing workflow before baseline.
+    # Legacy full YAML remains readable; deliberately declare the passing arm first.
     source = Path(__file__).resolve().parents[1] / "examples" / "workflow"
     project = tmp_path / "full"
     shutil.copytree(source, project, ignore=shutil.ignore_patterns("__pycache__"))
     config = project / "eval.yaml"
+    config.write_text(yaml.safe_dump({
+        "schema_version": 1, "model": "local", "timeout_seconds": 10,
+        "candidates": [{"id": "workflow", "kind": "workflow", "artifact_ref": "example-workflow",
+                        "entry": ["{python}", "{root}/workflow.py", "words"]},
+                       {"id": "baseline", "artifact_ref": "example-baseline", "entry": ["{python}", "{root}/workflow.py", "lines"]}],
+        "tasks": [{"id": "count-words", "prompt": "prompt.md", "workspace": "input",
+                   "verifier": ["{python}", "{root}/verify.py"]}],
+    }, sort_keys=False), encoding="utf-8")
     assert main(["check", str(config), "--json"]) == 0
     info = json.loads(capsys.readouterr().out)
     assert info["tasks"][0]["verifier_kind"] == "script"

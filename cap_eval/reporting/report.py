@@ -383,6 +383,9 @@ def comparison_reference(manifest):
     Do not infer a baseline from declaration order or from an arbitrary candidate name.
     """
     candidates = manifest["candidates"]
+    explicit = manifest.get("quickstart", {}).get("reference")
+    if explicit is not None and any(c["id"] == explicit for c in candidates):
+        return explicit
     harness = manifest.get("quickstart", {}).get("harness")
     if harness and any(c["id"] == f"raw-{harness}" and c.get("kind") == "native" for c in candidates):
         return f"raw-{harness}"

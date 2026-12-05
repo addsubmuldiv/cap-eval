@@ -1,18 +1,25 @@
-schema_version: 1
+profile: none
 model: local
-timeout_seconds: 10
+defaults:
+  timeout_seconds: 10
+infra_retries: 0
 
 candidates:
   - id: workflow
     kind: workflow
     artifact_ref: example-workflow
-    entry: ['{python}', '{root}/workflow.py', words]
+    command: ['{python}', './workflow.py', words]
   - id: baseline
+    kind: workflow
     artifact_ref: example-baseline
-    entry: ['{python}', '{root}/workflow.py', lines]
+    command: ['{python}', './workflow.py', lines]
 
+reference: baseline
 tasks:
-  - id: count-words
-    prompt: prompt.md
-    workspace: input
-    verifier: ['{python}', '{root}/verify.py']
+  entries:
+    count-words:
+      prompt: prompt.md
+      workspace: input
+verifier:
+  kind: script
+  path: ./verify.py

@@ -1,14 +1,17 @@
-# Compact V2 configuration. Replace the example candidate and task.
-profile: none # Offline example; independent of machine-wide model settings.
-# Use the original launch command; the script runs in the task workspace.
-workflows:
-  - name: workflow
+# 离线示例：不使用模型或全局运行环境。
+profile: none
+candidates:
+  - id: workflow
+    kind: workflow
     command: ["{python}", "./workflow.py"]
-  - name: line-count-control
+  - id: line-count-control
+    kind: workflow
     command: ["{python}", "./baseline.py"]
-# skills: [./skills/my-skill]
-# baseline: true
+# 可以直接填写现有脚本的绝对路径或相对于本文件的路径。
 # repeats: 1
 # defaults: {cards: 0, timeout_seconds: 600, verifier_timeout_seconds: 60}
-tasks: ./tasks
-verifier: ./verify.py
+tasks:
+  directory: ./tasks
+verifier:
+  kind: script
+  path: ./verify.py

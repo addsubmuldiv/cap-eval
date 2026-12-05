@@ -72,10 +72,14 @@ profiles:
 
 ```yaml
 profile: default
-skills: [../existing-repo/skills/my-skill/SKILL.md]
-baseline: true
-tasks: ./tasks
+candidates:
+  - kind: skill
+    path: ../existing-repo/skills/my-skill/SKILL.md
+  - kind: agent
+tasks:
+  directory: ./tasks
 verifier:
+  kind: agent
   rubric: ./acceptance.md
 ```
 
@@ -86,15 +90,15 @@ cap-eval check
 cap-eval run
 ```
 
-想改用 Python 脚本验收时，把 `verifier` 换成 `verifier: ./verify.py` 即可。同一次评测里的所有候选会共享相同的题目和基础环境，结果查看 `report-latest.md`。
+想改用 Python 脚本验收时，把 `verifier` 换成 `verifier: {kind: script, path: ./verify.py}` 即可。单题也可以同样覆盖验收方式；结果查看 `report-latest.md`。
 
 ## 优先级与覆盖规则
 
 当多个地方都配了参数时，按以下规则生效：
 1. **命令行最优先**：`cap-eval run --profile NAME`（或 `check --profile NAME`）会覆盖项目里写的 `profile: NAME`。
-2. **`default` 的含义**：如果项目写了 `profile: default`（或未显式指定 Profile），会使用全局配置里的 `default_profile`；如果还没创建全局配置文件，显式写 `profile: default` 会启用内置默认环境，而没写 `profile` 的旧项目则保持原有行为不变。
-3. **项目字段可局部微调**：项目里显式填写的环境字段会覆盖 Profile 里的默认值；`defaults`、`usage`、`env` 和 `verifier` 这几个字典类字段会按子字段合并，不需要整块重写。
-4. **关闭继承**：写 `profile: none` 或传 `--profile none` 可以彻底禁用 Profile 继承；完整版 V2 YAML 因为本来就显式定义了所有环境参数，默认也不会继承 Profile。
+2. **`default` 的含义**：如果全局文件存在，项目写 `profile: default` 或省略 Profile 都会继承 `default_profile`。如果文件尚不存在，显式写 `profile: default` 会启用内置默认环境；省略则不会隐式复用本机订阅。
+3. **项目与单项覆盖**：项目的 `defaults`、`usage` 和 `env` 按子字段合并；候选还可单独指定模型、CLI 或计量设置，题目可覆盖预算与验收方式。Agent 验收的基础设施默认值同样应用于单题验收对象。
+4. **关闭继承**：写 `profile: none` 或传 `--profile none` 可以禁用 Profile 继承。旧版显式执行计划仍保持原有行为，迁移后的项目统一使用上述规则。
 5. **归档可追溯**：每次运行的 `manifest.json` 都会锁死当时用到的 Profile 名称和实际参数。之后你改了全局 Profile，不会影响以前跑过的报告；但如果你用原来的 `-o` 目录续跑时环境已经不兼容，框架会拒绝续跑，提示你换一个新的输出目录。
 
 > **关于 `cap-eval auto`**：用 `auto` 免配置试跑时也支持 `--profile`。如果还没创建全局配置文件，本机可信任务建议加上 `--profile default`；如果不加，会沿用旧版凭证逻辑（不会自动复用本机订阅）。用 `--write-config` 导出项目配置时，不会把全局 Profile 的默认参数硬编码进去。

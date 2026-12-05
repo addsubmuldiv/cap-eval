@@ -2,24 +2,31 @@
 
 ## SSH 执行机上对比 Workflow 和裸 Agent
 
-把每道任务的提示放在 `tasks/<id>/prompt.md`，准备一个独立验收脚本 `verify.py`。下面是通用 Docker 题库的 `eval.yaml` 示例，`baseline: true` 会自动加入裸 Codex 作为对照：
+把每道任务的提示放在 `tasks/<id>/prompt.md`，准备一个独立验收脚本 `verify.py`。下面是通用 Docker 题库的 `eval.yaml` 示例，裸 Codex 和 Workflow 使用统一的候选列表：
 
 ```yaml
-workflows:
-  - name: onboarding
-    path: ./workflows/onboard.py
-baseline: true
+profile: none
+candidates:
+  - id: onboarding
+    kind: workflow
+    command: ["python", "./workflows/onboard.py"]
+    usage: {provider: openai, metering: openai-relay}
+  - id: raw-codex
+    kind: agent
+reference: raw-codex
 harness: codex
 model: your-model-id
-tasks: ./tasks
-verifier: ./verify.py
+tasks:
+  directory: ./tasks
+verifier:
+  kind: script
+  path: ./verify.py
 image: eval-runtime:local
-usage: {provider: openai, metering: openai-relay}
 repeats: 1
 infra_retries: 0
 ```
 
-使用前注意把 `model` 和 `image` 换成你自己的值。镜像需要提前在执行机上准备好，里面要预装 Python、Codex CLI 和任务依赖。本例走 OpenAI API 中继，所以在执行机的环境变量里配好 `OPENAI_API_KEY`；如果 Workflow 自己也要调模型，脚本里读取 `CAP_EVAL_MODEL` 并使用框架注入的网关地址即可。如果使用的是自带适配器的现成题库，也可以直接运行题库生成的完整 YAML。更多细节见 [配置指南](configuration.md) 和 [运行环境与多机调度](runtime-and-scheduling.md)。
+使用前注意把 `model` 和 `image` 换成你自己的值。镜像需要提前在执行机上准备好，里面要预装 Python、Codex CLI 和任务依赖。本例走 OpenAI API 中继，所以在启动 CapEval 的主机环境变量里配好 `OPENAI_API_KEY`；如果 Workflow 自己也要调用模型，请使原有调用方式使用中继地址，并按实际输入接口配置 command/stdin 等，不需要为框架重写 Workflow。如果使用的是自带适配器的现成题库，按其说明填写对应的 `adapter` 和固定依赖。更多细节见 [配置指南](configuration.md) 和 [运行环境与多机调度](runtime-and-scheduling.md)。
 
 ### 在执行机上安装和启动
 

@@ -402,8 +402,11 @@ def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False, 
                 raise EvalError(f"{prefix} sandbox requires backend: command")
             task["sandbox"] = normalize_sandbox(sandbox, prefix)
             task["verifier"] = checked_verifier_entry(verifier)
-        if compact and "reviewer" in config:
-            task["reviewer"] = freeze_reviewer(config["reviewer"], entry.get("reviewer_rubric"),
+        reviewer = entry.get("reviewer", config.get("reviewer")) if compact else None
+        if reviewer is not None:
+            if backend != "command" or verifier is not None:
+                raise EvalError(f"{prefix} needs exactly one independent verifier")
+            task["reviewer"] = freeze_reviewer(reviewer, entry.get("reviewer_rubric"),
                                                config_dir, prefix, sources)
         task_label = Path(entry['prompt']).with_name('task.yaml') if compact else f"{common[-1][0]}:{prefix.as_posix()}"
         task_metric_config(task, [*common, (str(task_label), entry)])
@@ -576,6 +579,15 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None, c
         manifest["adapter_overhead_seconds"] = bounded_int(config["adapter_overhead_seconds"], "adapter_overhead_seconds", 0)
     if "pinned_files" in config:
         manifest["pinned_files"] = pinned_files(config["pinned_files"], config_dir, sources)
+    trusted_controllers = {}
+    for task in tasks:
+        if adapter := task.get("adapter"):
+            from ..adapters.adapter_contract import validate_adapter
+            validate_adapter(adapter, candidates, {**task, "pass_env": manifest.get("pass_env", []),
+                             "pinned_files": [*manifest.get("pinned_files", []), *task.get("pinned_files", [])]}, config_dir)
+            # A validated host adapter intentionally uses one trusted controller
+            # for both phases. This exception never covers its private inputs.
+            trusted_controllers[task["id"]] = Path(expand_root(task["verifier"][1], config_dir)).resolve()
     private_entries = {(config_dir / f["path"]).resolve() for t in tasks for f in t["verifier_files"]}
     if any("reviewer" in task for task in tasks):
         for task in tasks:
@@ -593,21 +605,20 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None, c
                                             for item in private):
                 raise EvalError(f"Public input {location} contains a verifier file or a private control; keep it outside candidate inputs")
         for candidate in candidates:
-            if any(any((config_dir / f["path"]).resolve().is_relative_to(item) for item in private_entries) and
-                   (config_dir / f["path"]).resolve() != Path(sys.executable).resolve() for f in candidate["entry_files"]):
-                raise EvalError(f"Candidate {candidate['id']} exposes a private verifier file")
-        if compact is not None and (sandbox := task.get("sandbox")) and "local" in compact.get("machines", ["local"]):
+            for f in candidate["entry_files"]:
+                source = (config_dir / f["path"]).resolve()
+                if source != Path(sys.executable).resolve() and any(
+                        source.is_relative_to(item) and not source == item == trusted_controllers.get(task["id"])
+                        for item in private_entries):
+                    raise EvalError(f"Candidate {candidate['id']} exposes a private verifier file")
+        if (compact is not None and (sandbox := task.get("sandbox")) and sandbox.get("host", "local") == "local"
+                and "local" in compact.get("machines", ["local"])):
             for mount in sandbox.get("mounts", []):
                 mounted = Path(mount["source"]).resolve()
                 if any(item.is_relative_to(mounted) or mounted.is_relative_to(item) for item in private):
                     raise EvalError(f"Mount {mount['source']} contains a private verifier input. Use a separate directory.")
     if "pricing" in config:
         manifest["pricing"] = load_prices(nonempty(config["pricing"], "pricing"), config_dir)
-    for task in tasks:
-        if adapter := task.get("adapter"):
-            from ..adapters.adapter_contract import validate_adapter
-            validate_adapter(adapter, candidates, {**task, "pass_env": manifest.get("pass_env", []),
-                             "pinned_files": [*manifest.get("pinned_files", []), *task.get("pinned_files", [])]}, config_dir)
     if compact is not None:
         manifest["quickstart"] = compact
     manifest["fingerprint"] = json_digest(manifest)
