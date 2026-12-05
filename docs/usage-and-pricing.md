@@ -1,6 +1,20 @@
-# Token 用量、中继计量与费用核算
+[← 返回首页](../README.md) · [配置指南](configuration.md) · [CLI 与报告](cli-and-reports.md) · [参数参考](parameters.md)
 
-CapEval 将候选完成任务所消耗的全部推理资源（主 Agent、子 Agent、Workflow 额外调用、返工与重试）纳入统一账本，并将**独立验收耗时/用量**与**基础设施重跑开销**单独列出，避免口径混淆。
+# Token 用量、代理统计与费用核算
+
+CapEval 将候选完成任务所消耗的全部模型资源（主 Agent、子 Agent、Workflow 额外调用、返工与重试）纳入统一账本，并将**独立验收耗时/用量**与**环境故障重跑开销**单独列出，避免统计口径混淆。
+
+## 目录
+
+- [一、用量采集的三种途径](#一用量采集的三种途径)
+  - [本地 API 代理支持的协议](#本地-api-代理支持的协议)
+- [二、支持的 11 种原生日志格式](#二支持的-11-种原生日志格式)
+- [三、统计口径与覆盖度](#三统计口径与覆盖度)
+- [四、实战示例：Claude Code 接入第三方渠道（如智谱 GLM）](#四实战示例claude-code-接入第三方渠道如智谱-glm)
+- [五、价格表快照与自定义价目表](#五价格表快照与自定义价目表)
+  - [1. 内置与外部价目表](#1-内置与外部价目表)
+  - [2. 常用价格命令](#2-常用价格命令)
+  - [3. 自定义价格 JSON 格式](#3-自定义价格-json-格式)
 
 ---
 
@@ -8,11 +22,11 @@ CapEval 将候选完成任务所消耗的全部推理资源（主 Agent、子 Ag
 
 | 途径 | `provenance` 标识 | 工作方式 | 适用场景 |
 | --- | --- | --- | --- |
-| **宿主 API 中继（推荐）** | `host_relay` | 容器或进程经本地中继访问上游网关，按请求记录完整 usage、耗时与首 token 延迟（TTFT） | 正式评测、Docker 隔离、多机调度、需要最精确账本 |
-| **原生 CLI / SDK 日志** | `native_cli` | 在配置中指定 `usage.format` 或用 `cap-eval usage` 解析候选标准输出 / 会话日志 | 本机订阅模式、导入外部运行日志 |
-| **候选自报文件** | `host_controller` / 自定义 | 候选向 `CAP_EVAL_USAGE_FILE` 写入标准用量 JSON；控制器确认未调模型时记录 `requests: 0` | 纯本地 Python Workflow 或自研 Agent 框架 |
+| **本地 API 代理（推荐）** | `host_relay` | 容器或进程经本地代理访问上游 API，逐条请求记录完整用量、耗时与首 token 延迟（TTFT） | 正式评测、Docker 隔离、多机调度、需要最精确账本 |
+| **原生 CLI / SDK 日志** | `native_cli` | 在配置中指定 `usage.format` 或用 `cap-eval usage` 解析候选输出 / 会话日志 | 本机订阅模式、导入外部运行日志 |
+| **候选自报文件** | `host_controller` / 自定义 | 候选向 `CAP_EVAL_USAGE_FILE` 写入标准用量 JSON；未调模型时记录 `requests: 0` | 纯本地 Python Workflow 或自研 Agent 框架 |
 
-### 宿主 API 中继支持的协议
+### 本地 API 代理支持的协议
 
 - `openai-relay`：支持 Chat Completions 与 Responses API（需配置 `OPENAI_API_KEY`）
 - `anthropic-relay`：支持 Messages API（需配置 `ANTHROPIC_API_KEY` 或 `ANTHROPIC_AUTH_TOKEN`）
@@ -80,17 +94,17 @@ cap-eval usage claude-code claude.jsonl \
   --prices official
 ```
 
-> 当使用订阅套餐（如 GLM Coding Plan）时，按量价算出的金额代表 **API 等价费用**，实际支出以订阅/平台扣费记录为准；客户端自身估算金额会单独列在回报金额栏，不与 API 价目表混淆。上述 `billing: subscription` 仅是第三方计费标记，实际凭证路由仍是 API 中继；应明确填写第三方 `provider`，配置相应宿主 API Key 和 Base URL，不复用本机 CLI 登录。没有明确第三方渠道时，订阅计费与 API 中继的矛盾组合会在预检时报错。
+> 当使用订阅套餐（如 GLM Coding Plan）时，按量价算出的金额代表 **API 等价费用**，实际支出以订阅/平台扣费记录为准；客户端自身估算金额会单独列在回报金额栏，不与 API 价目表混淆。上述 `billing: subscription` 仅是第三方计费标记，实际凭证路由仍是 API 代理；应明确填写第三方 `provider`，配置相应宿主机 API Key 和 Base URL，不复用本机 CLI 登录。
 
 参考文档：[智谱按量价](https://docs.bigmodel.cn/cn/guide/start/pricing) · [智谱 Claude Code 配置](https://docs.bigmodel.cn/cn/guide/develop/claude) · [Z.ai 价目](https://docs.z.ai/guides/overview/pricing)
 
 ---
 
-## 五、价格快照与自定义价目表
+## 五、价格表快照与自定义价目表
 
-CapEval 在创建运行时会将价格快照冻结进归档清单，确保日后随时可以离线复算一致的费用；也可以在不修改原归档的情况下用新快照重算报告。
+CapEval 在创建运行时会将价格表快照锁定写入归档，确保日后随时可以离线复算一致的费用；也可以在不修改原归档的情况下用新价目表重算报告。
 
-### 1. 内置与外部快照
+### 1. 内置与外部价目表
 
 | 配置值 | 说明 |
 | --- | --- |
@@ -104,7 +118,7 @@ CapEval 在创建运行时会将价格快照冻结进归档清单，确保日后
 # 用另一份价格快照离线重算报告（输出到新目录，不改原归档）
 cap-eval report runs/baseline --prices litellm -o runs/repriced
 
-# 从本地 LiteLLM 价目文件冻结指定模型生成轻量快照
+# 从本地 LiteLLM 价目文件提取指定模型生成轻量快照
 cap-eval freeze-prices model_prices_and_context_window.json \
   --model gpt-6-luna \
   --as-of 2026-12-01 \

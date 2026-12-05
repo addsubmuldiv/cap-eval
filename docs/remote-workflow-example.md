@@ -1,8 +1,18 @@
+[← 返回首页](../README.md) · [配置指南](configuration.md) · [运行环境与分卡](runtime-and-scheduling.md) · [CLI 与报告](cli-and-reports.md)
+
 # 进阶：远程 Workflow 对照与自定义 Agent 报告
 
-## SSH 执行机上对比 Workflow 和裸 Agent
+## 目录
 
-把每道任务的提示放在 `tasks/<id>/prompt.md`，准备一个独立验收脚本 `verify.py`。下面是通用 Docker 题库的 `eval.yaml` 示例，裸 Codex 和 Workflow 使用统一的候选列表：
+- [在 SSH 执行机上对比 Workflow 和裸 Agent](#在-ssh-执行机上对比-workflow-和裸-agent)
+- [在执行机上安装和启动](#在执行机上安装和启动)
+- [在本机用 Codex 出自定义报告](#在本机用-codex-出自定义报告)
+
+---
+
+## 在 SSH 执行机上对比 Workflow 和裸 Agent
+
+把每道题的提示词放在 `tasks/<id>/prompt.md`，准备一个独立验收脚本 `verify.py`。下面是通用 Docker 题库的 `eval.yaml` 示例，裸 Codex 和 Workflow 写在同一个 `candidates` 列表里：
 
 ```yaml
 profile: none
@@ -26,11 +36,13 @@ repeats: 1
 infra_retries: 0
 ```
 
-使用前注意把 `model` 和 `image` 换成你自己的值。镜像需要提前在执行机上准备好，里面要预装 Python、Codex CLI 和任务依赖。本例走 OpenAI API 中继，所以在启动 CapEval 的主机环境变量里配好 `OPENAI_API_KEY`；如果 Workflow 自己也要调用模型，请使原有调用方式使用中继地址，并按实际输入接口配置 command/stdin 等，不需要为框架重写 Workflow。如果使用的是自带适配器的现成题库，按其说明填写对应的 `adapter` 和固定依赖。更多细节见 [配置指南](configuration.md) 和 [运行环境与多机调度](runtime-and-scheduling.md)。
+使用前注意把 `model` 和 `image` 换成你自己的值。镜像需要提前在执行机上准备好，里面预装 Python、Codex CLI 和任务依赖。本例走 OpenAI API 代理，需要在启动 CapEval 的宿主机环境变量里配好 `OPENAI_API_KEY`；如果 Workflow 自己也要调用模型，直接沿用原有环境变量即可，不需要为框架重写 Workflow。更多细节见 [配置指南](configuration.md) 和 [运行环境、多机与动态分卡](runtime-and-scheduling.md)。
 
-### 在执行机上安装和启动
+---
 
-`eval-worker` 是你自己的 SSH 别名。先把 V2 源码和题库放到执行机上，在源码目录安装 CapEval，再到 `eval.yaml` 所在目录启动：
+## 在执行机上安装和启动
+
+`eval-worker` 是你自己的 SSH 别名。先把 CapEval 源码和题库放到执行机上，安装后到 `eval.yaml` 所在目录启动：
 
 ```sh
 ssh eval-worker
@@ -44,15 +56,16 @@ cap-eval check eval.yaml &&
   cap-eval run eval.yaml --jobs 1 -o runs/workflow-vs-raw
 ```
 
-同一道题的所有候选都会经过同一份 `verify.py` 验收，候选执行和独立验收分别计时。跑完后，输出目录里会生成 `report-latest.md` 和 `report.json`。（如果你用的是外部题库适配器，别忘了按题库说明检查权重和加速卡；部分适配器会在每轮容器启动时才实测硬件设备。）
+同一道题的所有候选都会经过同一份 `verify.py` 验收，候选执行和独立验收分别计时。跑完后，输出目录里会生成 `report-latest.md` 和 `report.json`。
 
-### 在本机用 Codex 出报告
+---
 
-把原始报告拉回本机。下面的命令适用于本机 Linux 或 WSL，需在本机的命令环境中登录 Codex CLI，并准备 `bwrap`。
+## 在本机用 Codex 出自定义报告
+
+把原始报告拉回本机。下面的命令适用于本机 Linux 或 WSL，需在本机登录 Codex CLI，并准备好 `bwrap`：
 
 ```sh
-mkdir -p reports
-mkdir reports/workflow-vs-raw
+mkdir -p reports/workflow-vs-raw
 cd reports/workflow-vs-raw
 scp eval-worker:eval-suite/runs/workflow-vs-raw/report.json .
 scp eval-worker:eval-suite/runs/workflow-vs-raw/report-latest.md .
@@ -80,7 +93,7 @@ bwrap --unshare-all --die-with-parent --ro-bind /usr /usr \
   /usr/bin/python3 -I -S /input/report-renderer.py /input/report.json > report-codex.md
 ```
 
-在 Windows 上已登录 Codex CLI 时，可在同一报告目录用 PowerShell 执行写脚本这一步，再用 WSL 执行上面的离线渲染命令。
+在 Windows 上已登录 Codex CLI 时，可在同一报告目录用 PowerShell 执行写脚本这一步，再用 WSL 执行上面的离线渲染命令：
 
 ```powershell
 Get-Content .\report-prompt.txt -Raw -Encoding UTF8 |
@@ -88,5 +101,3 @@ Get-Content .\report-prompt.txt -Raw -Encoding UTF8 |
 ```
 
 分享 `report-codex.md` 前，对照 `report.json` 核对实际候选行、判定、耗时、用量和重试数。生成失败或数值有出入时，把错误和要修的列交给 Codex 改脚本，再重新执行。保留 `report-latest.md` 和 `report.json` 供复核。
-
----

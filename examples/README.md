@@ -1,6 +1,8 @@
+[← 返回首页](../README.md) · [配置指南](../docs/configuration.md) · [模板指南](../cap_eval/templates/README.md)
+
 # 可运行示例
 
-本目录提供两个开箱即用的示例，帮助你快速验证 CapEval 的基本流程。
+本目录提供开箱即用的示例，帮助你快速验证 CapEval 的基本流程，并附带真实硬件评测参考案例。
 
 ## 1. Python Workflow 示例（本机直接运行）
 
@@ -38,6 +40,8 @@ cap-eval run examples/benchflow/eval.yaml -o runs/example-benchflow
 
 相关文件：[eval.yaml](benchflow/eval.yaml) · [order-totals/task.md](benchflow/order-totals/task.md)
 
-## 3. FSDPTraining historical case
+---
 
-[Real NPU evaluation reference](fsdp-onboarding/README.md): task design, historical source and verified replay results. The historical host adapter requires a V2 port.
+## 3. FSDPTraining 历史真实评测案例
+
+[Ascend NPU 真实评测参考](fsdp-onboarding/README.md)：记录了在昇腾 A2 卡上的任务设计、历史源码提交以及回放验证结果（该历史宿主适配器需移植后才可直接运行）。

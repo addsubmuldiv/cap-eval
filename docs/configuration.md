@@ -1,10 +1,34 @@
+[← 返回首页](../README.md) · [参数参考](parameters.md) · [全局 Profile](software-profiles.md) · [验收机制](verification.md)
+
 # 统一项目配置指南
 
 只想跑第一次评测？先看 [README 的快速上手](../README.md)。需要修改自己的业务题库、候选或验收规则时，再读本篇。
 
-CapEval 对新项目只推荐一种 `eval.yaml` 语法。**候选（candidates）、题目（tasks）、验收（verifier）** 是业务层的三个概念；其余字段都是可选扩展。模型、凭证、机器和容器可以集中配置在 [软件 Profile](software-profiles.md)，无需在每个项目重复填写。
+CapEval 对新项目统一使用一种 `eval.yaml` 语法。**候选（`candidates`）、题目（`tasks`）、验收（`verifier`）** 是最核心的三个部分，其余字段按需再加。模型、账号、机器和容器等环境参数可以集中写在 [全局环境配置（Profile）](software-profiles.md)，不用在每个项目里重复填。
 
-如需让 Agent 根据已有业务文件代写或迁移配置，可使用 [cap-eval-config Skill](../skills/cap-eval-config/SKILL.md)。它会核对候选、题目和验收，并在预检后停止，不自动运行评测。
+如需让 Agent 根据已有业务文件代写或迁移配置，可使用 [cap-eval-config Skill](../skills/cap-eval-config/SKILL.md)。它会核对候选、题目和验收，并在预检后停止，不会擅自开跑。
+
+## 目录
+
+- [一、最小配置与可选扩展](#一最小配置与可选扩展)
+  - [最小配置：比较 Skill、Workflow 和裸 Agent](#最小配置比较-skillworkflow-和裸-agent)
+  - [在同一份配置上增加高级设置](#在同一份配置上增加高级设置)
+  - [默认值与覆盖顺序](#默认值与覆盖顺序)
+- [二、配置各部分详解](#二配置各部分详解)
+  - [候选 candidates](#候选-candidates)
+  - [题库 tasks](#题库-tasks)
+  - [验收 verifier](#验收-verifier)
+  - [可选运行环境](#可选运行环境)
+  - [任务指标与总表](#任务指标与总表)
+  - [让 Agent 自动生成报表](#让-agent-自动生成报表)
+- [三、命令契约：占位符与环境变量](#三命令契约占位符与环境变量)
+  - [命令参数占位符](#命令参数占位符)
+  - [运行时环境变量](#运行时环境变量)
+  - [直接引用已有 Skill 或 Workflow（无需复制文件）](#直接引用已有-skill-或-workflow无需复制文件)
+  - [Workflow 黑盒接入（推荐）](#workflow-黑盒接入推荐)
+- [附录：旧项目兼容说明](#附录旧项目兼容说明)
+
+---
 
 ## 一、最小配置与可选扩展
 
@@ -29,13 +53,13 @@ verifier:
   path: ./verify.py
 ```
 
-`reference` 只是指定比较的参照方向，不会选择综合胜出者。省略裸 Agent 条目就只评测自己的候选。离线 Workflow 评测可用 `profile: none`，不需要模型或账号。
+`reference` 只用来指定报告里“以谁为参照做差值对比”，不会影响实际执行，也不会自动选出胜出者。不想对比裸 Agent 时，删掉 `raw-agent` 那一项即可。离线运行本地脚本时可用 `profile: none`，无需模型或账号。
 
-在项目目录执行 `cap-eval check` 和 `cap-eval run`，报告路径由终端输出。使用模板时只需要修改以上三个业务部分，默认值由框架补齐。
+在项目目录执行 `cap-eval check` 和 `cap-eval run`，终端最后会打印报告路径。
 
-### 在同一套语法上增加高级设置
+### 在同一份配置上增加高级设置
 
-例如给某一道 70B 训练题设置独立验收与 8 张卡的预算：
+例如给某一道 70B 训练题设置独立验收和 8 张卡的预算，只需在同一份 `eval.yaml` 里补充：
 
 ```yaml
 tasks:
@@ -55,35 +79,45 @@ defaults:
 repeats: 3
 ```
 
-把这段合并到原配置即可，其余任务继续使用项目默认验收器和预算。卡数大于 0 时，需要选用有 Docker 镜像的 Linux 执行环境（见 [多机与动态分卡](runtime-and-scheduling.md)）。单题内的验收方式可以与项目默认方式不同，不需要更换配置格式。
+把这段合并到原配置即可，其余题目继续使用项目默认验收器和预算。需要使用卡（`cards > 0`）时，请选用带 Docker 镜像的 Linux 环境（见 [运行环境、多机与动态分卡](runtime-and-scheduling.md)）。
 
-### 默认值与继承
+### 默认值与覆盖顺序
 
-内置默认值 → 选中的软件 Profile → 项目级字段 → 单候选/单题覆盖。题目的优先级为内置值、Profile、`defaults`、该题 `task.yaml`、`tasks.entries.<id>`。字段按明确覆盖处理，指标和报告列则合并并检查重复声明。
+参数按“**内置默认值 → 全局 Profile → 项目顶层（含 `defaults`）→ 单候选 / 单题设置**”逐级覆盖。其中单题字段的优先级顺序为：
 
-- 每题每个候选默认执行 1 轮；候选超时 600 秒，验收超时 60 秒，基础设施故障额外重试 1 次。内置可信本机 Profile 为 Agent 验收预留 600 秒。
-- 新版项目 YAML 和 `auto` 省略 Profile 时都等价于 `profile: default`，自动继承软件默认环境；全局文件尚未创建时使用内置可信本机 Profile，无需先初始化文件。
-- 内置 `local-auto` 在所有兼容且可用的 CLI 中优先选择具有 API 凭证的 CLI，否则才复用本机登录订阅。可信本机模式不提供严格隔离；正式评测请选择 Docker 环境。
-- `profile: none` 不继承。命令行 `--profile NAME` 覆盖项目所选 Profile。
+1. 内置默认值 / 全局 Profile
+2. 项目 `defaults`
+3. 题目目录下的 `task.yaml`
+4. 项目 `tasks.entries.<id>`
 
-预检把上述字段统一解析、校验并补齐，执行时冻结为 `manifest.json`：包含实际执行命令、任务输入、候选摘要、镜像 ID、模型请求参数、预算与价格快照。它是运行归档，而不是另外一种要手写的 YAML。
+大多数参数都是后覆盖前；只有自定义 `metrics` 和 `report_columns` 会合并展示，并在重名时报错提醒。
 
-## 二、配置各部分
+默认预算如下：
+- 每题每个候选默认跑 `1` 轮；候选超时 `600` 秒，脚本验收超时 `60` 秒，环境/网络故障自动重试 `1` 次（内置本机环境为 Agent 验收默认预留 `600` 秒）。
+- 新建项目和 `cap-eval auto` 省略 `profile` 时等价于 `profile: default`。如果还没创建全局配置文件，会自动使用内置的可信本机环境（优先选有 API Key 的 CLI，否则复用本机已登录订阅；注意本机模式没有严格容器隔离，正式评测请用 Docker）。
+- 写 `profile: none` 或传 `--profile none` 可完全关闭继承。
+
+预检通过并开始运行后，框架会把最终生效的配置、输入文件摘要、镜像 ID 和价格表一起锁定写入 `manifest.json`（运行归档文件，无需手写）。
+
+---
+
+## 二、配置各部分详解
 
 ### 候选 candidates
 
-所有候选使用同一个列表，按 `kind` 区分如何执行：
+所有被测方案写在同一个 `candidates` 列表里，通过 `kind` 区分类型：
 
-| kind | 最少需要的字段 | 常用可选字段 |
+| `kind` | 最少需要的字段 | 常用可选字段 |
 | --- | --- | --- |
-| `skill` | `path`（目录或 SKILL.md） | `id`、`model`、`harness`、`trigger_mode` |
-| `workflow` | `id` 和 `command`（原始 argv）或 `path`（Python 脚本） | `stdin`、`prompt_file`、`env`、`usage` |
-| `agent` | 无其他必填字段，自动使用选定原生 CLI | `id`、`model`、`harness` |
-| `benchflow` | `id`、`agent`；非 `oracle`/`nop` 还需明确 `model`（也可继承项目级模型） | `artifact_ref`、`usage`（见 BenchFlow 示例） |
+| `skill` | `path`（目录或 `SKILL.md`） | `id`、`model`、`harness`、`trigger_mode` |
+| `workflow` | `id`，以及 `command` 或 `path`（单文件 Python） | `stdin`、`prompt_file`、`env`、`usage` |
+| `agent` | 无其他必填字段，自动使用选定的原生 CLI | `id`、`model`、`harness` |
+| `benchflow` | `id`、`agent`；除 `oracle`/`nop` 外需指定 `model` | `artifact_ref`、`usage` |
 
-Skill 不写 ID 时使用 SKILL.md 的 name；新版裸 Agent 不写 ID 时固定生成 `raw-agent`，不受 CLI 类型影响。比较多个裸 Agent 或同一个 Skill 的多个版本时，分别明确填写不同 ID。Skill 仍按原始名称安装和触发。
+#### ID 与 CLI / 模型设置
 
-`harness` 支持 `auto`、`codex`、`claude-code`；`model: auto` 沿用 CLI 默认模型。需要控制试验变量时，可以在单个候选中覆盖模型或 CLI。例如：
+- **默认 ID**：`skill` 省略 `id` 时取 `SKILL.md` 中的 `name`；`agent` 省略 `id` 时默认叫 `raw-agent`。如果要同时对比多个裸 Agent 或同一个 Skill 的不同版本，请分别写明不同的 `id`。
+- **CLI 与模型覆盖**：`harness` 支持 `auto`、`codex`、`claude-code`；`model: auto` 沿用 CLI 默认模型。可以在单个候选中单独覆盖模型或 CLI，例如固定两个 Skill 版本使用同一个模型：
 
 ```yaml
 candidates:
@@ -97,28 +131,33 @@ candidates:
     model: model-a
 ```
 
-普通用户不需要指定底层启动参数。高级用户可以为 Skill/Agent 显式提供 `command`（必须是 Codex/Claude CLI 的命令并接受 stdin；若请求指定模型，命令要包含对应的 `--model`）。`harness: auto` 时根据显式命令推断 CLI；若明确指定了不匹配的 CLI 或计量方式，预检会报错。如果模型配置为 `auto`，但命令明确包含 `--model MODEL` 或 `--model=MODEL`，清单会记录命令请求的实际模型；重复或无效的模型参数在预检时报错。Skill 默认显式触发；`trigger_mode: implicit` 时不会附加触发提示，并检查公共题目未包含触发标记。可选 `trigger` 和显式模式的 `prompt_suffix`。候选可声明 `artifact_ref`（展示版本）、`environment`（条件记录）与 `usage`（计量）；Workflow/裸 Agent 可用 `artifact` 冻结附加文件或目录。实际输入摘要始终由框架计算。
+#### 进阶选项说明
 
-对原生 Agent 和验收 Agent，`usage.format`、`usage.metering` 会约束 `harness: auto` / `agent: auto` 的选择。明确指定 API 中继后必须提供相应 API 凭证，不会在缺少 Key 时静默切换到本机登录订阅。所有候选（包括 Workflow）的最终计量设置都拒绝含义不明的 `billing: subscription` 与 API 中继组合；已有的显式第三方订阅网关（同时声明非原生供应商 `provider` 与中继）仍支持，通过 API 凭证连接，订阅仅用于计费说明，详见[用量与计价](usage-and-pricing.md)。续跑时，原生候选和逐题验收 Agent 的隐式 CLI/凭证选择沿用已有清单；若显式条件改变，仍按完整指纹校验拒绝不兼容的续跑。
+- **显式 `command`**：普通用户不需要手写底层 CLI 启动命令。高级用户如果需要为 `skill`/`agent` 指定完整启动命令（需接受 stdin），`harness: auto` 会自动识别 CLI；若命令里带了 `--model`，清单会记录实际请求的模型，重复或冲突的参数会在 `check` 时报错。
+- **Skill 触发方式**：默认 `trigger_mode: explicit`（显式提示触发）；设为 `implicit` 时不附加触发提示，用来测试 Agent 能否自然触发该 Skill（预检会确保题目里没有泄露触发词）。
+- **版本快照与元数据**：可用 `artifact` 冻结 Workflow/裸 Agent 依赖的额外文件或目录，用 `artifact_ref` 标注展示版本号，用 `environment` 记录附加说明。
+- **用量与凭证约束**：当设置了 `usage.format` 或 `usage.metering` 时，`harness: auto` 会优先匹配兼容的 CLI。明确指定 API 代理后必须提供对应的 API Key，不会在缺 Key 时悄悄退回本机订阅；除明确声明第三方 `provider` 的订阅网关（见 [用量与计价](usage-and-pricing.md)）外，不允许同时写 `billing: subscription` 和 API 代理。
 
 ### 题库 tasks
 
-最常见的写法是 `tasks.directory: ./tasks`，自动扫描直接子目录：
+最常见的写法是 `tasks.directory: ./tasks`，框架会自动扫描直接子目录：
 
 ```text
 tasks/
   task-a/
-    prompt.md
-    workspace/          # 可选初始代码与数据
-    task.yaml           # 可选单题覆盖
-    acceptance.md       # 可选 Agent 追加验收标准
+    prompt.md           # 题目描述（必填）
+    workspace/          # 可选：初始代码与数据
+    task.yaml           # 可选：单题覆盖配置
+    acceptance.md       # 可选：单题追加验收标准（对候选不可见）
   task-b/
     prompt.md
 ```
 
-目录名就是题目 ID。缺少提示文件不会悄悄跳过，会在预检中报错。ID 使用 ASCII 字母/数字开头，可含 `-_.`，不要使用系统保留名。
+目录名就是题目 ID（建议以 ASCII 字母或数字开头，可包含 `-_.`）。如果某个子目录缺少 `prompt.md`，预检会直接报错，不会悄悄跳过。
 
-有特殊题目时使用 `tasks.entries`。它既可覆盖自动发现的题目，也能补充目录外的显式题目：
+#### 单题覆盖与目录外题目
+
+有特殊题目时使用 `tasks.entries`，既可以覆盖已发现题目的参数，也可以补充目录外的题目：
 
 ```yaml
 tasks:
@@ -136,45 +175,43 @@ tasks:
         kind: manual
 ```
 
-显式新增题目必须提供 `prompt`，`workspace` 省略时创建空工作区。`directory` 也可以省略，仅使用 `entries`。需要拆分大型题库配置时，可用 `tasks: {file: ./taskset.yaml}`，该文件只包含同样的 `directory` 和/或 `entries` 字段；不要同时写 file 与这两个字段。
-
-`task.yaml` 可填写与 `tasks.entries.<id>` 相同的逐题配置字段。所有这些路径统一以主 `eval.yaml` 所在目录为基准。共享 `resources` 名称的任务/试次互斥，在静态调度下默认为空列表（无命名资源锁）；需要 GPU/NPU 自动分配时使用 `cards`。可逐题声明 `environment`、`pinned_files`、`verifier_inputs`、`metrics` 和 `report_columns`。
+- 新增目录外题目时 `prompt` 必填；省略 `workspace` 会创建空工作区。
+- 也可以省略 `directory`，只用 `entries`。
+- 题库较大时，可以用 `tasks: {file: ./taskset.yaml}` 把题库拆到独立文件（与 `directory`/`entries` 互斥，内部相对路径仍以主 `eval.yaml` 为基准）。
+- 单题可配置 `resources`（共享同一个资源名的任务会互斥排队）、`cards`（GPU/NPU 卡数）、`environment`、`pinned_files`、`verifier_inputs`、`metrics` 和 `report_columns`。
 
 ### 验收 verifier
 
-项目默认和单题覆盖使用相同对象结构。验收配置依次合并项目 `verifier`、题目的 `task.yaml`、`tasks.entries.<id>`；沿用同一类型时只写需要覆盖的字段（例如 `verifier: {rubric: ./case-rubric.md}`），重复写相同 `kind` 也不会丢失此前的字段。改变验收类型时丢弃原类型的字段，需要显式写新的 `kind` 及其必需字段：
+项目默认验收和单题覆盖使用完全相同的格式。按“项目 `verifier` → `task.yaml` → `tasks.entries.<id>`”顺序合并：
+- 沿用同一种 `kind` 时，只需写要改动的字段（例如 `verifier: {rubric: ./case-rubric.md}`）；
+- 切换到另一种 `kind` 时，会清空原类型的专属字段，需写全新类型的必填字段。
 
-| kind | 配置 | 适用场景 |
+| `kind` | 必填 / 常用字段 | 适用场景 |
 | --- | --- | --- |
-| `script` | `path: ./verify.py` 或 `command: [program, ...]` | 确定性脚本检查 |
-| `agent` | `rubric: ./acceptance.md`；可加 `tools` 和 `skills` | Agent 验收；先运行 tools 即混合验收 |
-| `manual` | 只写 kind | 等待人工 judge |
-| `benchflow` | 只写 kind | BenchFlow 自带验收 |
+| `script` | `path: ./verify.py` 或 `command: [program, ...]` | 用脚本自动检查输出或跑单测 |
+| `agent` | `rubric: ./acceptance.md`；可选 `tools` 和 `skills` | 用独立 Agent 审查代码；配了 `tools` 即“先脚本后 Agent”混合验收 |
+| `manual` | 只写 `kind` | 等待人工运行 `cap-eval judge` 录入结果 |
+| `benchflow` | 只写 `kind` | 使用 BenchFlow 题包自带验收 |
 
-验收 Agent 的 CLI、模型和计费从 Profile 继承，也可在同一个对象里显式写 `agent`、`model`、`runtime` 和 `usage`。验收器保持独立；不要用候选自己的退出码代替验收结果。详细契约和私有材料隔离见 [验收机制](verification.md)。
+Agent 验收的 CLI、模型和计费默认继承 Profile，也可在 `verifier` 里直接写 `agent`、`model`、`runtime` 和 `usage`。详细规则见 [验收机制指南](verification.md)。
 
 ### 可选运行环境
 
-日常使用优先在全局 Profile 配置 `harness`、`model`、`image`、`machines`、`usage`、`mounts`、`defaults`。没有镜像时使用可信本机进程，不是严格隔离；有镜像时解析标签或完整 ID 并冻结。多机或动态分卡使用 `machines` 与 `cards`。
+日常使用建议把 `harness`、`model`、`image`、`machines`、`usage`、`mounts`、`defaults` 等集中放在 [全局 Profile](software-profiles.md) 里。不配置 `image` 时走本机进程（仅适合可信调试）；配置 `image` 后自动启用 Docker 隔离并锁定镜像 ID。
 
-确需固定机器、镜像或设备时，同样的 `image`、`host`、`devices`、`device_groups`、`remote_root`、`relay_port` 和容器参数可以放在项目顶层或单题覆盖中（静态 Docker 配置；各任务需要一个可用镜像，不能与动态 `machines/cards` 混用）。`tasks.entries`、`task.yaml` 和 `tasks.file` 使用相同的合并及环境选择规则：项目或任何合并后的题目指定镜像时，本机 Profile 的默认运行环境切换为 Docker/API。静态 SSH 使用明确的地址、端口和密钥认证；需要 SSH 配置别名、交互登录或自动分卡时，使用 `machines`。网络由候选计量需求决定，不需要手填。模型订阅仅用于明确可信的本机模式，不会在 Docker 中复用。详见 [运行环境、多机与动态分卡](runtime-and-scheduling.md)。
+如果某个项目或单题需要固定到特定机器、镜像或硬件设备，可以把以下字段直接写在项目顶层或单题 `task.yaml` / `tasks.entries.<id>` 中：
+- **静态 Docker 参数**：`image`、`host`、`devices`、`device_groups`、`remote_root`、`relay_port`、`mounts`、`env`、`init_shell`、`shm_size`、`pids_limit`、`tmpfs_exec`。注意：静态固定模式不能与自动调度的 `machines` 或 `cards > 0` 混用。
+- **网络策略**：根据是否需要采集模型用量自动决定离线（`none`）或本地代理（`relay`），通常不用手写。
+- **外部适配器与 BenchFlow**：使用受信任宿主适配器时可配 `adapter`、`adapter_overhead_seconds`、`pass_env`。使用 BenchFlow 时（见 [BenchFlow 示例](../examples/benchflow/eval.yaml)），在候选写 `kind: benchflow`、题目写 `backend: benchflow` 与 `benchflow_target`、验收写 `verifier.kind: benchflow`；BenchFlow 自己管理验收超时和用量，因此不支持单题覆盖 `verifier_timeout_seconds` 或 CapEval API 代理。
 
-`adapter`、`adapter_overhead_seconds` 和 `pass_env` 用于现有受信任宿主适配器，需满足其固定控制文件与接口契约。BenchFlow 示例使用 `kind: benchflow` 的候选、`backend: benchflow` 的题目（含 `benchflow_target`）与 `verifier.kind: benchflow`，执行环境、验收超时和用量采集由原生题包管理。CapEval 支持设置候选超时，但不允许为 BenchFlow 单题配置 `verifier_timeout_seconds`，也不接受 CapEval 的 `usage.metering` 中继选项；预检中验收超时显示为 `native`。参考 [BenchFlow 示例](../examples/benchflow/eval.yaml)。
-
-完整参数与默认值见 [统一参数参考](parameters.md)。
-
-### 旧项目兼容
-
-旧版的目录简写和显式执行计划 YAML 仍可读取，保留旧默认值与已有归档的续跑规则，不需要修改历史记录。旧目录简写在没有全局文件且省略 Profile 时保留历史凭证行为，旧版裸 Agent 默认 ID 也保持原样。续跑历史无 Profile 或使用 `raw-codex` / `raw-claude-code` 的归档时，可沿用历史有效条件；旧 `auto` 混合评测可能曾为离线 Workflow 继承 Profile 的计费标记，也仅在完整恢复该历史清单指纹时兼容。这些兼容规则不会改变旧报告，也不会放宽指纹核对。新模板、`auto --write-config` 和示例只使用上述统一接口。迁移时把旧 `skills`、`workflows` 和 `baseline` 转成 candidates 条目；任务目录转成 tasks.directory、显式任务列表转成 tasks.entries；验收路径/命令转成 verifier 对象。通常不再需要手写 `schema_version`、内部 `entry` 或 `sandbox.image`。
-
----
+完整字段表见 [参数参考](parameters.md)。
 
 ### 任务指标与总表
 
-使用 `metrics` 和 `report_columns` 自定义指标展示：
-- **共享指标**写在 `eval.yaml` 顶层；**单题独有指标**可以在对应题目的 `task.yaml` 或 `tasks.entries.<id>`里补充。
-- 如果同一道题在两个地方重复定义了同名指标，或者自定义列头和内置列头重名，`cap-eval check` 会直接报错提醒。
-- 多道题想在总表里共用同一列，前提是它们的指标键、数字格式和单位完全一致。
+使用 `metrics` 和 `report_columns` 可以在报告总表里展示业务指标（如 Loss、准确率、加速比）：
+- **共享指标**写在 `eval.yaml` 顶层；**单题独有指标**写在对应题目的 `task.yaml` 或 `tasks.entries.<id>` 里。
+- 同名指标或自定义列与内置列重名时，`cap-eval check` 会直接报错提醒。
+- 多道题想在总表里共用同一列，要求它们的指标键、数字格式和单位完全一致。
 
 ```yaml
 metrics:
@@ -190,15 +227,15 @@ report_columns:
     pair: [start, end]
 ```
 
-验收脚本只需要在 `verdict.json` 的 `metrics` 字段里写入原始数值即可：
-- 声明了优化方向（`higher` 或 `lower`）的指标会参与质量升降对比；只写名称不写方向则只做展示。
-- 可以通过 `label`（显示名称）、`unit`（单位）和 `format`（格式）控制表格呈现。
-- 使用独立验收 Agent 时，可以用 `source: {tool: tests, metric: accuracy}` 把某一列绑定到指定离线检查工具的输出指标。
-- 验收失败时用 `reason` 字段说明原因；如果是因为候选交付物本身打不开或无法解析导致失败，可以附带 `phase: read_delivery`，总表会自动标出卡在读取交付物这一步。
+验收脚本只需在输出 JSON 的 `metrics` 字段里写入原始数值即可：
+- 声明了优化方向（`higher` 越大越好，或 `lower` 越小越好）的指标会参与质量升降对比；只写名称不写方向则只做展示。
+- 可用 `label`（列名）、`unit`（单位）和 `format`（格式）控制展示效果。
+- 使用独立验收 Agent 时，可用 `source: {tool: tests, metric: accuracy}` 绑定指定检查工具输出的指标。
+- 失败时用 `reason` 说明原因；如果是候选交付物本身打不开或无法解析，可附带 `phase: read_delivery`，总表会单独标出。
 
 ### 让 Agent 自动生成报表
 
-如果你想让 AI 帮你把 `report.json` 整理成定制化的 Markdown 报表，可以在 `eval.yaml` 顶层配置 `report_agent`：
+如果想让 AI 把 `report.json` 整理成定制化的 Markdown 报表，可以在 `eval.yaml` 顶层配置 `report_agent`：
 
 ```yaml
 report_agent:
@@ -208,14 +245,16 @@ report_agent:
   # host: ssh://docker-worker
 ```
 
-工作流程如下：
-1. `cap-eval check` 会提前检查报表用的镜像、执行机和 API 中继凭证是否就绪。
-2. 评测跑完后，框架会先保存标准的 `report.json`，再把报表模板发给 `report_agent`，让它编写一个生成 Markdown 的 Python 脚本。
-3. 框架会在**断网的容器**里运行这个脚本并填入真实数据，同时自动校验生成结果的章节、表头、行列和数值是否准确；如果校验不通过，会打回给同一个 Agent 修改（最多重试 2 次）。
+工作流程：
+1. `cap-eval check` 会提前检查报表用的镜像、执行机和 API 凭证是否就绪。
+2. 评测跑完后，框架先保存标准 `report.json`，再让 `report_agent` 编写生成 Markdown 的 Python 脚本。
+3. 框架在**断网的容器**里运行该脚本并填入真实数据，同时自动校验章节、表头、行列和数值是否准确；算错会打回修改（最多重试 2 次）。
+
+---
 
 ## 三、命令契约：占位符与环境变量
 
-候选可直接使用原始命令；验收器或专用集成也可使用以下约定：
+Workflow 可以直接使用原有命令；验收脚本或自定义集成可使用以下占位符和环境变量。
 
 ### 命令参数占位符
 
@@ -260,14 +299,13 @@ verifier:
   path: ./verify.py
 ```
 
-其他仓库里现成的 Skill 目录、`SKILL.md` 文件或 Python 脚本都可以直接填路径引用，不需要把它们复制到当前评测目录：
 - **Skill** 会连同它所在目录下的配套资源一起被快照归档。
-- **Workflow** 会记录入口脚本的内容摘要（如果脚本还依赖同仓库的其他模块文件，需要确保运行环境或镜像里也能访问到这些依赖）。
+- **Workflow** 会记录入口脚本的内容摘要（如果还依赖同仓库其他模块，需确保运行环境或镜像里也能访问到这些依赖）。
 - 支持相对路径（以 `eval.yaml` 所在目录为准）、绝对路径和 `~`（用户主目录）；Windows 下路径建议统一使用正斜杠 `/`。
 
 ### Workflow 黑盒接入（推荐）
 
-如果你的 Workflow 脚本原本就有自己的命令行参数或输入习惯，**完全不需要改动它的代码**，也不必在脚本里读取 `CAP_EVAL_*` 环境变量。直接在 `eval.yaml` 里按它平时的启动方式配置即可：
+如果你的 Workflow 脚本原本就有自己的命令行参数或输入习惯，**完全不需要改动它的代码**，也不必读取 `CAP_EVAL_*` 环境变量，直接在 `eval.yaml` 里按平时的启动方式配置即可：
 
 ```yaml
 candidates:
@@ -292,17 +330,28 @@ candidates:
 
 | 适配项 | 含义 |
 | --- | --- |
-| `command` | 原始启动命令的参数数组（不经过额外的 shell 解析）。确保镜像或本机环境里装有对应程序（`python` / `python3` 会自动使用当前环境的 Python） |
+| `command` | 原始启动命令的参数数组（不经过额外的 shell 解析）。`python` / `python3` 会自动使用当前环境的 Python |
 | `{prompt}` | 当前题目 `prompt.md` 的路径（自动适配本机或容器内路径） |
-| `{prompt_text}` | 整段题目文本内容（作为单个命令行参数传入；题目很长时建议改用 `{prompt}` 文件或 `stdin`） |
+| `{prompt_text}` | 整段题目文本内容（作为单个命令行参数传入；题目很长时建议改用 `{prompt}` 或 `stdin`） |
 | `{workspace}` | 本次试验的可写工作区路径（候选启动时的默认工作目录也是这里） |
-| `stdin: prompt` | 把题目内容通过标准输入（stdin）喂给命令 |
-| `prompt_file: task.md` | 运行前在工作区里生成原脚本期待的输入文件（注意不能和题目原本的初始文件重名） |
-| `env` | 自定义环境变量（比如把 `{prompt}` 或固定值映射成脚本认的变量名；仅在候选执行阶段可见，不能用来传凭证） |
-| `path` | 单文件 Python 脚本简写；其他程序使用 command |
+| `stdin: prompt` | 把题目内容通过标准输入（stdin）传给命令 |
+| `prompt_file: task.md` | 运行前在工作区里生成原脚本期待的输入文件（不能和题目初始文件重名） |
+| `env` | 自定义环境变量（如把 `{prompt}` 映射成脚本认的变量名；仅在候选阶段可见，不能用来传密钥） |
+| `path` | 单文件 Python 脚本简写；其他程序使用 `command` |
 
-使用黑盒接入时有几个小细节需要注意：
-- **参数写法**：路径参数请拆成两项写（如 `"--config", "./cfg.yaml"`），不要连写成 `"--config=./cfg.yaml"`，这样框架才能准确识别出入口文件、计算摘要并在 Docker/SSH 模式下自动映射进去。
+使用黑盒接入时注意：
+- **参数拆分**：路径参数请拆成两项写（如 `"--config", "./cfg.yaml"`），不要连写成 `"--config=./cfg.yaml"`，这样框架才能准确识别文件并在 Docker/SSH 模式下自动映射。
 - **多文件依赖**：如果脚本依赖整个仓库或第三方包，请提前打包进 Docker 镜像或通过 `mounts` 挂载。
-- **验收与计量**：Workflow 脚本自己不用输出任何评测结果，交给独立验收器判定即可；模型用量会通过宿主 API 中继或原生日志自动采集（如果没有接入可靠计量，报告不会把未知 Token 算成 0）。
-- **本机模式提醒**：不配 `image` 时仍属于可信本机开发模式，不具备安全隔离能力。
+- **验收与计量**：Workflow 自己不用输出评测结果，交给独立验收器判定即可；模型用量会通过本地 API 代理或原生日志自动采集。
+
+---
+
+## 附录：旧项目兼容说明
+
+如果你手头有早期版本的旧目录简写或旧格式 YAML，框架仍可直接读取并按原有规则续跑，无需修改历史归档。
+
+如需将旧配置迁移到当前统一格式：
+- 把旧的 `skills`、`workflows` 和 `baseline` 合并为 `candidates` 列表条目；
+- 把任务目录转为 `tasks.directory`，显式任务列表转为 `tasks.entries`；
+- 把验收路径或命令转为 `verifier` 对象；
+- 不再需要手写 `schema_version`、内部 `entry` 或 `sandbox.image`。
