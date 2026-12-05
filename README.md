@@ -76,6 +76,12 @@ verifier:
 
 `reference` 只指定报告的参照方向。需要更多自定义时，直接在同一结构中增加字段，例如 `defaults` 或 `tasks.entries.<题号>`，不需要切换配置格式。
 
+**不想手写 YAML？** 加载 [`cap-eval-config` Skill](skills/cap-eval-config/SKILL.md) 的整个目录（包含 references），或直接让你的 Agent 阅读仓库中的 SKILL.md 与配置示例。例如告诉它：
+
+> 帮我比较已有的 ../my-skill、../workflow.py 和裸 Agent。题库在 ./tasks，按 ./acceptance.md 进行验收。生成 eval.yaml，只做预检，先不要运行。
+
+它会核对已有路径和 Workflow 原始启动命令，必要时询问缺失的业务信息，生成或修改同一套 YAML 并完成预检，不自动启动实际评测。
+
 如果你已经有现成的 Workflow 脚本，**不需要改它的源码**，直接在 `eval.yaml` 里按原本的启动方式写命令，CapEval 会自动替换题目和工作区占位符（也支持通过 `stdin`、固定文件或环境变量传参）：
 
 ```yaml
@@ -168,7 +174,8 @@ python -m pip install -e ".[ssh]"
 
 ## 进阶入口
 
-- [让 Agent 帮你创建和执行评测：CapEval 操作 Skill](skills/cap-eval/SKILL.md)。
+- [让 Agent 帮你写 eval.yaml：配置生成 Skill](skills/cap-eval-config/SKILL.md)（只写配置、迁移与预检）。
+- [让 Agent 帮你创建和执行评测：CapEval 操作 Skill](skills/cap-eval/SKILL.md)（完整评测流程）。
 - [CLI 与报告](docs/cli-and-reports.md)：`auto --dry-run` 预检、`--write-config` 导出、人工验收和报告归档。
 - [统一项目配置](docs/configuration.md)、[参数说明](docs/parameters.md)：从基础配置到逐题/逐候选覆盖。
 - [SSH 执行机上对比 Workflow 与裸 Agent、自定义报告](docs/remote-workflow-example.md)。

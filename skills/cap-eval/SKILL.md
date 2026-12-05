@@ -1,11 +1,13 @@
 ---
 name: cap-eval
-description: Create and run paired CapEval V2 evaluations for benign engineering tasks, comparing Agent, Skill and Workflow completion, token usage and time.
+description: Create and execute paired CapEval V2 evaluations for benign engineering tasks, comparing Agent, Skill and Workflow completion, token usage and time. Use cap-eval-config instead for configuration authoring or preflight only.
 ---
 
 # CapEval V2 workflow
 
 Use the V2 repository README, `docs/configuration.md`, and `docs/verification.md`. Check that the checkout is V2 (contains `cap_eval/planning/quickstart.py`) before making changes. Do not assume an older checkout has the same schema.
+
+For requests to write, edit, migrate or check only `eval.yaml`, use the sibling [cap-eval-config Skill](../cap-eval-config/SKILL.md) when available and stop after preflight. Do not start evaluation runs unless execution is requested.
 
 1. Identify the candidate versions, model, comparable execution environment, tasks and measurable completion criteria. Reuse frozen existing tasks where appropriate.
 2. Run `cap-eval init <directory> --template <skill|script|agent|hybrid|manual>`. Choose `skill` for a Skill vs native baseline, or `script` for deterministic Workflow comparison. Edit the copied template, not the framework. Place each prompt at `tasks/<id>/prompt.md` with optional `workspace/` and `task.yaml` for per-task overrides.

@@ -4,6 +4,8 @@
 
 CapEval 对新项目只推荐一种 `eval.yaml` 语法。**候选（candidates）、题目（tasks）、验收（verifier）** 是业务层的三个概念；其余字段都是可选扩展。模型、凭证、机器和容器可以集中配置在 [软件 Profile](software-profiles.md)，无需在每个项目重复填写。
 
+如需让 Agent 根据已有业务文件代写或迁移配置，可使用 [cap-eval-config Skill](../skills/cap-eval-config/SKILL.md)。它会核对候选、题目和验收，并在预检后停止，不自动运行评测。
+
 ## 一、最小配置与可选扩展
 
 ### 最小配置：比较 Skill、Workflow 和裸 Agent
