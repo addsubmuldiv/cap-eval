@@ -2,7 +2,7 @@
 
 ## SSH 执行机上对比 Workflow 和裸 Agent
 
-把每道任务的提示放在 `tasks/<id>/prompt.md`，准备一个独立验收脚本 `verify.py`。下面是通用 Docker 题库的 `eval.yaml`。`baseline: true` 会为同一批任务加入裸 Codex。
+把每道任务的提示放在 `tasks/<id>/prompt.md`，准备一个独立验收脚本 `verify.py`。下面是通用 Docker 题库的 `eval.yaml` 示例，`baseline: true` 会自动加入裸 Codex 作为对照：
 
 ```yaml
 workflows:
@@ -19,11 +19,11 @@ repeats: 1
 infra_retries: 0
 ```
 
-把模型 ID 和镜像标签换成本题库使用的值。镜像需要预先放在执行机上。它需要有 Python、Codex CLI 和题库依赖。本例使用 OpenAI API，在执行机的环境中配置 `OPENAI_API_KEY`。会调用模型的 Workflow 读取 `CAP_EVAL_MODEL`，并使用框架提供的模型入口。已有宿主适配器的训练题库可以直接使用题库生成的完整 YAML。[配置指南](configuration.md) · [运行环境](runtime-and-scheduling.md)
+使用前注意把 `model` 和 `image` 换成你自己的值。镜像需要提前在执行机上准备好，里面要预装 Python、Codex CLI 和任务依赖。本例走 OpenAI API 中继，所以在执行机的环境变量里配好 `OPENAI_API_KEY`；如果 Workflow 自己也要调模型，脚本里读取 `CAP_EVAL_MODEL` 并使用框架注入的网关地址即可。如果使用的是自带适配器的现成题库，也可以直接运行题库生成的完整 YAML。更多细节见 [配置指南](configuration.md) 和 [运行环境与多机调度](runtime-and-scheduling.md)。
 
 ### 在执行机上安装和启动
 
-`eval-worker` 是你自己的 SSH 别名。先将 V2 源码和题库放到执行机。在 CapEval 源码目录安装，随后到 `eval.yaml` 所在目录启动。
+`eval-worker` 是你自己的 SSH 别名。先把 V2 源码和题库放到执行机上，在源码目录安装 CapEval，再到 `eval.yaml` 所在目录启动：
 
 ```sh
 ssh eval-worker
@@ -37,7 +37,7 @@ cap-eval check eval.yaml &&
   cap-eval run eval.yaml --jobs 1 -o runs/workflow-vs-raw
 ```
 
-同一题的候选使用同一验收脚本，交付和验收分别计时。命令结束后，运行目录中有 `report-latest.md` 和 `report.json`。使用宿主适配器时，另按题库说明确认镜像、权重和设备可用。有些适配器在试次启动时才会在容器内实测设备。
+同一道题的所有候选都会经过同一份 `verify.py` 验收，候选执行和独立验收分别计时。跑完后，输出目录里会生成 `report-latest.md` 和 `report.json`。（如果你用的是外部题库适配器，别忘了按题库说明检查权重和加速卡；部分适配器会在每轮容器启动时才实测硬件设备。）
 
 ### 在本机用 Codex 出报告
 

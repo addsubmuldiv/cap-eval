@@ -208,7 +208,10 @@ tasks:
 
 ### 任务指标与总表
 
-极简配置和完整版都支持 `metrics` 与 `report_columns`。共享指标写在 `eval.yaml` 顶层。单题可以在极简配置的 `task.yaml` 或完整版的 `tasks` 条目追加不同名的指标。一个任务内重复声明同名指标时，预检会指出两处声明位置。自定义列头与内置列头或同一任务的其他列头重名时，预检也会报错。多道任务可以共用一列，前提是该列的指标键、格式和单位一致。
+无论是极简配置还是完整配置，都支持用 `metrics` 和 `report_columns` 自定义指标展示：
+- **共享指标**写在 `eval.yaml` 顶层；**单题独有指标**可以在对应题目的 `task.yaml`（极简模式）或 `tasks` 条目（完整模式）里补充。
+- 如果同一道题在两个地方重复定义了同名指标，或者自定义列头和内置列头重名，`cap-eval check` 会直接报错提醒。
+- 多道题想在总表里共用同一列，前提是它们的指标键、数字格式和单位完全一致。
 
 ```yaml
 metrics:
@@ -224,13 +227,15 @@ report_columns:
     pair: [start, end]
 ```
 
-验收器在 `verdict.json` 的 `metrics` 中写原始数值。带 `direction` 的指标参与质量对比，省略方向的指标只展示。可用 `label`、`unit` 和 `format` 控制显示。Agent Reviewer 的离线工具指标用 `source: {tool: tests, metric: accuracy}` 绑定到指定工具。
+验收脚本只需要在 `verdict.json` 的 `metrics` 字段里写入原始数值即可：
+- 声明了优化方向（`higher` 或 `lower`）的指标会参与质量升降对比；只写名称不写方向则只做展示。
+- 可以通过 `label`（显示名称）、`unit`（单位）和 `format`（格式）控制表格呈现。
+- 使用独立验收 Agent 时，可以用 `source: {tool: tests, metric: accuracy}` 把某一列绑定到指定离线检查工具的输出指标。
+- 验收失败时用 `reason` 字段说明原因；如果是因为候选交付物本身打不开或无法解析导致失败，可以附带 `phase: read_delivery`，总表会自动标出卡在读取交付物这一步。
 
-验收器用已有的 `reason` 字段描述最终验收失败。交付物无法打开或解析时可附 `phase: read_delivery`，总表会标明失败环节。
+### 让 Agent 自动生成报表
 
-### 让 Agent 生成最终报表
-
-在评测配置顶层指定一次报表 Agent。CapEval 按固定字段和本次自定义指标生成模板。Agent 根据模板和示例写 Python 脚本，CapEval 在关闭网络的容器中把真实报告数据交给脚本填表。
+如果你想让 AI 帮你把 `report.json` 整理成定制化的 Markdown 报表，可以在 `eval.yaml` 顶层配置 `report_agent`：
 
 ```yaml
 report_agent:
@@ -240,7 +245,10 @@ report_agent:
   # host: ssh://docker-worker
 ```
 
-`check` 会验证报表镜像、执行机和中继凭证。程序校验脚本输出的章节、表头、行列、判定和数值。错误会退给同一 Agent 修改脚本，最多打回两次。机器可读的 `report.json` 会先保存。
+工作流程如下：
+1. `cap-eval check` 会提前检查报表用的镜像、执行机和 API 中继凭证是否就绪。
+2. 评测跑完后，框架会先保存标准的 `report.json`，再把报表模板发给 `report_agent`，让它编写一个生成 Markdown 的 Python 脚本。
+3. 框架会在**断网的容器**里运行这个脚本并填入真实数据，同时自动校验生成结果的章节、表头、行列和数值是否准确；如果校验不通过，会打回给同一个 Agent 修改（最多重试 2 次）。
 
 ## 三、命令契约：占位符与环境变量
 
@@ -265,7 +273,7 @@ report_agent:
 | `CAP_EVAL_DIAGNOSTICS_FILE` | 候选 | 可选诊断 JSON，支持 `review_rejections` 和 `first_pass` |
 | `CAP_EVAL_VERDICT_FILE` | 验收 | 验收脚本写出判决 JSON 的目标文件路径（如 `{"verdict": "pass"}`） |
 
-### 直接引用已有候选（无需复制）
+### 直接引用已有 Skill 或 Workflow（无需复制文件）
 
 ```yaml
 profile: default
@@ -280,11 +288,14 @@ tasks: ./tasks
 verifier: ./verify.py
 ```
 
-任意已有仓库中的 Skill 目录或 SKILL.md 文件均可直接引用；Skill 会连同目录中的配套资源一起冻结归档。Workflow 可直接引用已有 Python 入口脚本，框架校验其内容摘要；多文件 Workflow 的额外依赖仍需要按运行环境配置。相对路径以 eval.yaml 所在目录为准，绝对路径和用户主目录缩写 `~` 也支持。Windows 建议使用正斜杠。
+其他仓库里现成的 Skill 目录、`SKILL.md` 文件或 Python 脚本都可以直接填路径引用，不需要把它们复制到当前评测目录：
+- **Skill** 会连同它所在目录下的配套资源一起被快照归档。
+- **Workflow** 会记录入口脚本的内容摘要（如果脚本还依赖同仓库的其他模块文件，需要确保运行环境或镜像里也能访问到这些依赖）。
+- 支持相对路径（以 `eval.yaml` 所在目录为准）、绝对路径和 `~`（用户主目录）；Windows 下路径建议统一使用正斜杠 `/`。
 
-### Workflow 黑盒执行协议（推荐）
+### Workflow 黑盒接入（推荐）
 
-Workflow 不需要引入 CapEval SDK，也不必读取 CAP_EVAL_* 环境变量。按其原始启动方式填写命令：
+如果你的 Workflow 脚本原本就有自己的命令行参数或输入习惯，**完全不需要改动它的代码**，也不必在脚本里读取 `CAP_EVAL_*` 环境变量。直接在 `eval.yaml` 里按它平时的启动方式配置即可：
 
 ```yaml
 workflows:
@@ -305,13 +316,17 @@ workflows:
 
 | 适配项 | 含义 |
 | --- | --- |
-| command | 原始命令的参数数组，不经过额外 shell 解释。可执行程序应安装在所选环境中；python/python3 使用当前 Python（Docker 内 python3）。 |
-| {prompt} | 当前题目 Markdown 文件路径（本机或容器内路径） |
-| {prompt_text} | 整个题目文本，作为单独一个命令参数（长题目优先用文件或 stdin） |
-| {workspace} | 当前试次可写工作区；候选启动时默认工作目录即为此目录 |
-| stdin: prompt | 将题目原文通过标准输入送入命令 |
-| prompt_file: task.md | 在工作区生成原脚本期望的输入文件；禁止覆盖题目已有 fixture |
-| env | 将自定义、非凭证且非运行时保留的环境变量映射到路径或常量；仅候选可见 |
-| path | 旧的 Python 脚本简写，保持兼容 |
+| `command` | 原始启动命令的参数数组（不经过额外的 shell 解析）。确保镜像或本机环境里装有对应程序（`python` / `python3` 会自动使用当前环境的 Python） |
+| `{prompt}` | 当前题目 `prompt.md` 的路径（自动适配本机或容器内路径） |
+| `{prompt_text}` | 整段题目文本内容（作为单个命令行参数传入；题目很长时建议改用 `{prompt}` 文件或 `stdin`） |
+| `{workspace}` | 本次试验的可写工作区路径（候选启动时的默认工作目录也是这里） |
+| `stdin: prompt` | 把题目内容通过标准输入（stdin）喂给命令 |
+| `prompt_file: task.md` | 运行前在工作区里生成原脚本期待的输入文件（注意不能和题目原本的初始文件重名） |
+| `env` | 自定义环境变量（比如把 `{prompt}` 或固定值映射成脚本认的变量名；仅在候选执行阶段可见，不能用来传凭证） |
+| `path` | 仅限单文件 Python 脚本的旧简写格式，仍保持兼容 |
 
-命令参数中存在的入口文件会按项目路径解析并记录内容摘要；Docker/SSH 执行时映射这些已识别的文件。将路径作为单独参数传入（例如 --config 后接路径），不要使用 --config=路径；多文件依赖需要预装到所选镜像或使用已配置的挂载。本机运行仍然是可信开发模式而非安全隔离。Workflow 无须自行输出 verdict，独立验收器判断交付是否达标。模型用量由支持的宿主 API 中继或可用的原生日志计量；没有可靠计量时不将 Token 当作零。
+使用黑盒接入时有几个小细节需要注意：
+- **参数写法**：路径参数请拆成两项写（如 `"--config", "./cfg.yaml"`），不要连写成 `"--config=./cfg.yaml"`，这样框架才能准确识别出入口文件、计算摘要并在 Docker/SSH 模式下自动映射进去。
+- **多文件依赖**：如果脚本依赖整个仓库或第三方包，请提前打包进 Docker 镜像或通过 `mounts` 挂载。
+- **验收与计量**：Workflow 脚本自己不用输出任何评测结果，交给独立验收器判定即可；模型用量会通过宿主 API 中继或原生日志自动采集（如果没有接入可靠计量，报告不会把未知 Token 算成 0）。
+- **本机模式提醒**：不配 `image` 时仍属于可信本机开发模式，不具备安全隔离能力。

@@ -28,11 +28,16 @@ CapEval 提供评测、报告和日志分析命令。
 - `--retry-infra`：修复环境问题后，仅重跑基础设施故障（`infra_error`）的试验，已有效验收的 `pass`/`fail` 结果保持不变。
 - `auto` 专属参数：`--skill <dir>`、`--workflow NAME=PATH`、`--with-baseline`、`--tasks <dir>`、`--verifier <py>`、`--harness {auto,codex,claude-code}`、`--machine <addr>`、`--image <tag>`、`--trusted-local-subscription`。
 
-### 单次评测入口（无需跨运行对比）
+### 单次评测怎么用（不用配 `compare`）
 
-`cap-eval init my-eval --template skill` 默认比较 Skill 和同一裸 Agent，可以在 YAML 中增加 Workflow。`cap-eval check` 和 `cap-eval run` 默认读取当前目录的 eval.yaml。`check` 和 `run` 会列出计划规模；单次报告逐候选描述完成数、用量、耗时及独立指标名次，不做综合排序或选择推荐，不需要额外 `compare`。
+如果你只是想评测几个候选（例如用 `cap-eval init my-eval --template skill` 对比 Skill 和裸 Agent，或者顺便加个 Workflow），直接进入项目目录运行 `cap-eval check` 和 `cap-eval run` 即可（默认会读取当前目录的 `eval.yaml`）。
 
-使用 `auto` 时，可在真实执行前使用 `--dry-run` 检查凭证及运行环境，不执行试次或创建运行目录；`--write-config PATH` 可选导出等价 YAML（不覆盖已有文件）。本机已登录 CLI 且任务可信时，可显式使用 `--profile default`（未创建软件配置时选择内置可信本机 Profile），或 `--trusted-local-subscription`。没有软件配置且省略 Profile 时保留旧的凭证行为。
+单次运行结束后，系统会自动在报告里把每个候选的**通过题数、有效验收次数、总 Token、总耗时**以及各项自定义指标并列展示出来，帮你一眼看清优劣和各自代价；报告本身不做“强行加权打总分”，也不需要你再额外跑一次 `compare`。
+
+如果想在写 YAML 之前先用 `cap-eval auto` 试跑：
+- 建议先加上 `--dry-run` 做一次免费预检，确认候选、题目和环境没问题再去掉它开跑；
+- 加上 `--write-config eval.yaml` 可以把命令行参数导出成一份等价的可编辑 YAML（不会覆盖已有文件）；
+- 在本机跑可信任务且已登录 Codex / Claude CLI 时，如果还没建全局配置，记得加上 `--profile default` 或 `--trusted-local-subscription`（否则会沿用旧版凭证规则，不会自动复用本机订阅）。
 
 ### 预检（`check`）与实时进度
 
@@ -63,13 +68,15 @@ runs/my-eval/
 
 ## 三、报告指标怎么看
 
-配置 `report_agent` 后，Markdown 报告的逐试验指标一览按任务、轮次和候选列出最终结果、耗时、用量、费用及已配置的任务指标。失败原因列来自最终交付、读取交付物或独立验收。最终通过时该列显示 `—`。
+**始终优先看 `report-latest.md`**，它永远指向最新一版报告。每次重新生成报告时，旧的 Markdown 报告会保留（按 `report.md`、`report-2.md`、`report-3.md`……顺延编号）。如果只想更新机器可读的 `report.json` 而不重绘 Markdown，加上 `--offline` 即可。
 
-已有归档也可以用 `cap-eval report runs/v1 --agent codex --image <sha256:ID> --model <模型ID>` 让 Agent 出报表。程序生成模板，Agent 写 Python 脚本，框架在关闭网络的容器里执行脚本并校验表格数值。校验出错会打回修改脚本。通过后保存 Markdown 和对应的 Python 脚本，报表 Agent 的运行信息另存 `report-author.json`。
+### 可选：让 Agent 写报告与分析失败日志
 
-始终从 `report-latest.md` 查看最新概览和确定性的单次观测总结。Markdown 历史快照默认保存为 `report.md`，同名时保留旧文件，新报告按 `report-2.md`、`report-3.md` 编号。Agent 生成的脚本使用相同编号，例如 `report-renderer-2.py`。输入和配置完全一致时，Agent 报表复用上一次校验通过的文件。只重新取数时，用 `cap-eval report runs/v1 --offline` 生成 `report.json`（不刷新 Markdown）。
+- **配置 `report_agent` 自动排版**：如果项目里配置了 `report_agent`，Markdown 报告会自动展开每一题每一轮的详细指标、耗时、用量、费用以及失败原因（若最终通过，失败原因显示 `—`）。
+- **事后补生成 Agent 报告**：已有归档也可以用 `cap-eval report runs/v1 --agent codex --image <sha256:ID> --model <模型ID>` 让 Agent 帮你写一份定制报表。框架会把模板交给 Agent 写 Python 渲染脚本，然后在断网容器里运行并校验所有数值和表格，如果算错最多会打回让它修改 2 次。校验通过的脚本会按相同编号保存（如 `report-renderer-2.py`），运行信息记在 `report-author.json`；如果后续输入和配置完全没变，再次运行会直接复用这份脚本。
+- **批量分析失败原因（`analyze-failures`）**：如果失败的题目较多，可以用 `cap-eval analyze-failures` 让 Agent 自动阅读归档里的相关日志片段并总结原因，分析结论会写回报告对应列（不会篡改原来的判定和评测费用）。注意本机启动中继需要 Linux Docker，Windows/macOS 请加 `--host ssh://...` 指定远程 Linux 执行机。
 
-可以单独运行 `analyze-failures`，让通用 Agent 分析归档中的相关日志。使用包含 Python 和对应 CLI 的 Docker 镜像，`--image` 填完整的 `sha256:` 镜像 ID。命令默认使用 Codex，也可指定 `--harness claude-code`。本机模型中继需要 Linux Docker，其他系统可用 `--host ssh://...` 指定执行机。分析只使用框架选出的日志片段，通过配置的模型中继发送。分析用量单独归档，结果写回同一列，判定和评测费用仍取原记录。
+### 核心指标说明
 
 1. **通过率与状态分类**：
    - 逐题通过率的分母为**有效验收次数**（`pass + fail`）。
@@ -87,15 +94,17 @@ runs/my-eval/
 
 ---
 
-### 单次评测的参照方向与失败明细
+### 单次评测里的“同题对比”怎么看
 
-默认报告包含同题同轮的实测对照：均通过、仅 A 通过、仅 B 通过、均失败、无双有效判决。缺失、等待验收、验收或基础设施异常均不等于候选失败。本机模式会展示实测对照，但仍不自动放宽严格配对条件。
+默认报告还会把两个候选在同一道题、同一轮次的实测结果两两对照：列出**均通过、仅 A 通过、仅 B 通过、均失败**，以及**有一方没得出有效结果**（例如缺失、待人工确认、验收或环境报错——这些情况都不会被当成候选失败）。
+> 说明：本机直接运行时虽然会展示这些实测对照，但因为没有容器隔离，报告不会把它当成严格受控的正式对比结论。
 
-极简配置的 `baseline: true` 生成的裸 Agent 固定作为参照 A；其他配置如候选 ID 为 `baseline`，则该候选用作参照 A。不存在明确参照时按声明顺序使用 A、B，差值方向始终为 B−A（节省率为 (A−B)/A）。原始日志和失败原因可直接从报告的逐题表及失败明细进入。
+关于谁是“参照基准 A”：
+- 如果极简配置里写了 `baseline: true`，自动生成的裸 Agent 就是参照 A；
+- 否则如果有一个候选 ID 叫 `baseline`，它就是参照 A；
+- 都没有的话，按配置里声明的先后顺序取前两个为 A 和 B。差值统一按 `B - A` 计算（节省率为 `(A - B) / A`）。原始日志和报错信息可以直接从报告里的逐题表或失败明细点进去查看。
 
 ## 四、复用已有基线与跨运行对比（`compare`）
-
-默认严格比较证据不足时，即使已生成对比报告，也返回退出码 2；终端会提示可以显式添加 `--exploratory` 查看允许的探索性差值。硬条件冲突不因该选项而解除。
 
 当基线已经跑完、你只想迭代新版 Workflow 或 Skill 时，无需重跑基线：
 
@@ -114,20 +123,19 @@ cap-eval compare \
 
 ### 严格的可比性核对
 
-`cap-eval compare` 会自动核对参与对比的各组归档是否满足公平比较前提：
-- 任务输入与提示摘要是否一致
-- 验收脚本/验收 Agent（含 rubric、审查 Skill、工具、验收模型）是否一致
-- 实际隔离环境（Docker 镜像、机器与加速卡条件）、请求档位和重试预算是否一致
+`cap-eval compare` 会自动检查参与对比的几次运行是不是在“公平条件下”进行的：
+- 题目内容与提示词摘要是否完全一致；
+- 验收脚本或验收 Agent（包括评分标准 `rubric`、审查 Skill、检查工具和验收模型）是否一致；
+- 实际隔离环境（Docker 镜像、机器和加速卡条件）、请求档位和重试预算是否一致。
 
-**退出码与探索模式**：
-- 若换用了轻量模型（例如只改了 reviewer 模型），仍可比较通过率、耗时及同币种、同价目表下的费用；直接比较 token 差值则要求实际模型组合一致。
-- 当存在条件冲突或隔离证据不足（如本机进程模式、外部手填结果、旧版归档）时，正式 `compare` 仍会输出报告但**返回退出码 `2`** 提醒注意。
-- 如需查看描述性差值（非正式结论），可对 `report` 或 `compare` 加上 `--exploratory`。
+**退出码与探索模式（`--exploratory`）**：
+- 如果只换了轻量参数（比如只换了验收模型），通过率、耗时以及同币种/同价目表下的费用仍可比较；但要直接对比 Token 差值，要求双方使用的模型组合一致。
+- 如果条件有冲突，或者隔离证据不足（例如本机直接运行、外部手填导入、旧版归档），`compare` 仍会生成报告，但会返回**退出码 `2`** 提醒你“严格证据不足”。如果想在报告里直接看到非正式的参考差值，可以加上 `--exploratory`（注：硬条件冲突时加了也不会强行放行）。
 
-### 评测退出码与验收异常
+### 退出码一览与验收异常（`verification_error`）
 
-- `0`：流程正常完成，候选 pass 或 fail 都是有效结果；人工 pending 也属正常。
-- `1`：配置或命令执行错误。
-- `2`：run/auto 的选定范围内全为 verification_error、infra_error 或缺失；没有有效判决。报告仍保留。
-- `verification_error` 是验收器崩溃、超时或判决文件无效等，不计为候选 fail，也不触发自动重跑；显式 infra_error 保持原有基础设施重试语义。CLI 提供验收错误日志尾部和完整路径。
-- 正常 Markdown 输出统一指向 report-latest.md；编号报告保留作归档。
+- **`0`**：流程正常结束。候选是 `pass` 还是 `fail`，或者处于人工待确认 `pending`，都属于正常评测结果。
+- **`1`**：配置文件写错、命令参数有误或系统执行出错。
+- **`2`**：`run` / `auto` 选定范围内的所有试验全是 `verification_error`、`infra_error` 或缺失，没有任何有效判决（已生成的报告仍会保留）；或者 `compare` 严格可比证据不足。
+- **什么是 `verification_error`**：指的是**验收器本身**崩溃、超时或没写出合法的判决文件。框架不会把它算成候选失败，也不会自动重跑候选，而是直接在终端打印错误日志尾部和完整路径，方便你先修验收脚本。只有在明确发生基础设施故障（`infra_error`）时，才会按策略自动重试。
+- 正常生成的 Markdown 报告永远同步更新到 `report-latest.md`，历史版本则按编号保留作归档。

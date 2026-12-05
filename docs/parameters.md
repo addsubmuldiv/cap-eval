@@ -1,26 +1,26 @@
 # V2 参数参考
 
-**先确定要跑哪套题、比较哪些候选、用哪个模型。** 已有题库把题目、验收器和运行入口放在模板里。机器、镜像和模型访问方式随执行环境准备。配置示例见 [配置指南](configuration.md)，第一次运行可以从 [README 的最小示例](../README.md#30-秒跑通第一个评测) 开始。
+开始前先想清楚三件事：**跑哪套题、比较哪些候选、用什么模型和环境**。如果你还没跑过评测，建议先看 [README 的 30 秒示例](../README.md#30-秒跑通第一个评测)，配置范例见 [配置指南](configuration.md)。
 
-## 复用题库时填哪些值
+## 常见场景：我需要准备什么？
 
-| 你要做的事 | 用户需要提供 | 题库或框架负责 |
+| 你想做的事 | 你只需要提供 | CapEval 或题库帮你做 |
 | --- | --- | --- |
-| 原样再跑一次 | 已生成的 `eval.yaml` 路径、新输出目录 | 沿用题目、候选、模型、预算和验收规则 |
-| 用同一题库换一批题或换候选 | 题目 ID、候选 ID，以及本次要更换的模型或预算 | 按题库的生成命令展开提示、工作区、固定配方、验收入口和依赖 |
-| 新建通用题库 | `tasks`、`verifier`，以及至少一个 `workflows` 或 `skills` | 扫描任务目录，识别候选版本，按配置补裸基线并冻结清单 |
-| 换执行环境 | 在执行机准备镜像、数据、设备和模型凭证。用内置远端调度时填 `machines` | `check` 检查框架能探测的环境，题库适配器可以在试次启动时再做容器内实测 |
+| **原样重跑一次** | 已有的 `eval.yaml` 路径、一个新的 `-o` 输出目录 | 沿用原有的题目、候选、模型、预算和验收规则 |
+| **用已有题库换题或换模型** | 要跑的题目 ID、候选 ID，以及本次想换的模型或超时预算 | 自动展开提示词、工作区、验收脚本和固定依赖 |
+| **新建自己的评测项目** | `tasks`（题库目录）、`verifier`（验收脚本/Agent），以及至少一个 `workflows` 或 `skills` | 扫描题目目录、识别候选版本、按需补齐裸 Agent 基线并锁定输入 |
+| **切换到其他机器或 Docker** | 在目标机器准备好镜像、数据和模型 API Key；多机时在配置里加上 `machines` | `cap-eval check` 提前检查机器连通性、镜像和空闲卡数 |
 
-已有完整配置时，用新的输出目录重新运行同一评测：
+复用已有配置时，用新的输出目录重跑一遍：
 
 ```sh
 cap-eval check eval.yaml &&
   cap-eval run eval.yaml --jobs 1 -o runs/replay
 ```
 
-训练适配题库通常先把候选组合、默认模型、独立验收和报告指标预设在题库模板。生成时再选择题目、用哪份候选源码、哪份冻结输入和哪个运行镜像。镜像 ID、工作流摘要、每题设备资源与清单路径可由题库脚本填入；CapEval 在准备阶段核对并将依赖摘要写入 `manifest.json`。模板中的 `pinned_files` 由题库维护者维护，运行者沿用即可。
-
-`--only` 可只执行指定候选，原清单里的其他候选仍在覆盖范围里，未运行时会显示缺失。要生成只有两个候选的完整计划，在题库生成配置时选好这两个候选。
+> **提示**：
+> - 如果配置使用了现成的领域题库（例如训练适配类题库），镜像 ID、硬件卡数、固定依赖文件（`pinned_files`）通常已经由题库模板预设好了，运行前不用自己手动改；`cap-eval check` 会在启动前核对一遍并把摘要记入 `manifest.json`。
+> - 跑的时候如果加了 `--only` 只跑某几个候选，没跑的候选在报告里会标为“缺失”（覆盖范围不变）；想做一份干净的“双候选对比”，直接在生成配置时只选这两个候选即可。
 
 ## 可以直接运行的配置示例
 
@@ -80,11 +80,11 @@ cap-eval check examples/workflow/parameters/eval.full.yaml
 cap-eval run examples/workflow/parameters/eval.full.yaml -o runs/parameters-full
 ```
 
-完整版有两行结果。词数候选通过，交付计数为 `3`。行数基线未通过，交付计数为 `1`。两个计数由验收器上报，CapEval 将它们写入 `report.json`。真实 Workflow 与裸 Codex 的 Docker 和 SSH 配置见 [README 的执行机示例](remote-workflow-example.md)。
+完整版有两行结果：词数候选通过（交付计数为 `3`），行数基线未通过（交付计数为 `1`），这两个数值由验收器写入并呈现在 `report.json` 中。真实 Workflow 与裸 Codex 在远程 Docker / SSH 机器上的配置示例见 [远程执行机与自定义报告示例](remote-workflow-example.md)。
 
 软件运行环境建议统一设置在 [软件 Profile](software-profiles.md)。极简项目可写 `profile: default`、指定名称或 `profile: none`；完整 V2 项目保持显式配置。
 
-Workflow 现在可通过 command 参数数组、stdin、prompt_file 或自定义 env 映射直接运行原脚本；详见 [Workflow 黑盒执行协议](configuration.md#workflow-黑盒执行协议推荐)。旧的 path 写法仍兼容。
+Workflow 现在可通过 command 参数数组、stdin、prompt_file 或自定义 env 映射直接运行原脚本；详见 [Workflow 黑盒接入](configuration.md#workflow-黑盒接入推荐)。旧的 path 写法仍兼容。
 
 ## YAML 参数
 
@@ -163,7 +163,7 @@ Workflow 现在可通过 command 参数数组、stdin、prompt_file 或自定义
 | `report_columns` | 默认按指标声明 | 可声明 `label`、`metric` 或 `pair`，可选 `format`。例如组合展示首步和末步的两个数字 |
 | `report_agent` | 默认省略 | 开启容器内的报告 Agent 时需要 `image` 和 `model`。可选 `agent`（默认 `codex`）、`host` 和 `timeout`（默认 180 秒，范围 1–600） |
 
-指标有 `direction`（`higher` 或 `lower`）才参与比较，省略方向时用于展示。详细示例见 [验收指南](verification.md)、[用量与价格](usage-and-pricing.md) 和 [任务指标与总表](configuration.md#任务指标与总表)。本机 Codex 出报告可直接从标准 `report.json` 开始，操作见 [README](../README.md#在本机用-codex-出报告)。
+指标有 `direction`（`higher` 或 `lower`）才参与比较，省略方向时用于展示。详细示例见 [验收指南](verification.md)、[用量与价格](usage-and-pricing.md) 和 [任务指标与总表](configuration.md#任务指标与总表)。如果想在本机直接用 Codex 根据 `report.json` 生成自定义报告，操作见 [在本机用 Codex 出报告](remote-workflow-example.md#在本机用-codex-出报告)。
 
 ## 命令行参数
 

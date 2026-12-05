@@ -24,7 +24,7 @@ python -m pip install -e .
 
 ## 30 秒跑通第一个评测
 
-**不需要模型、API Key、Docker，也不需要修改任何文件。**
+**不需要大模型、不需要 API Key、不需要 Docker，也不用改任何文件**，直接就能看到评测流程和报告长什么样：
 
 ```sh
 cap-eval init demo
@@ -33,31 +33,31 @@ cap-eval check
 cap-eval run
 ```
 
-默认模板是两个离线 Workflow 的对照。按终端最后给出的路径打开 `report-latest.md`，即可查看通过题数、耗时、逐题对照和失败原因。历史报告保留，最新报告路径始终不变。
+默认模板会自动对比两个本地 Python 脚本（Workflow）。运行结束后，按终端最后打印的路径打开 `report-latest.md`，就能看到各候选的通过题数、耗时、逐题对比和失败原因。每次运行的历史报告都会保留，而 `report-latest.md` 始终指向最新一份。
 
-如果 `cap-eval` 不在 PATH，在安装 CapEval 的同一 Python 环境中使用 `python -m cap_eval` 替代命令。
+> 如果终端提示找不到 `cap-eval`，可以用当前 Python 环境的 `python -m cap_eval` 代替。
 
 ---
 
-## 快速上手：一次评测中比较 Skill、Workflow 和裸 Agent
+## 快速上手：比较 Skill、Workflow 和裸 Agent
 
 ### 1. 创建 Skill 对照项目
 
-安装并登录 Codex 或 Claude Code 任选其一。对于你信任的本机项目，Skill 模板自带 `profile: default`，若软件配置还不存在，会选用内置可信本机 Profile（优先已有 API 凭证，否则使用已登录订阅）；已配置环境则直接继承。
+本机先安装并登录 Codex 或 Claude Code（任选其一）。`skill` 模板默认配置了 `profile: default`：如果你还没做过全局配置，它会自动使用本机默认环境（优先用宿主环境变量里的 API Key，没有的话就复用你本机已登录的 CLI 订阅）。
 
 ```sh
 cap-eval init my-eval --template skill
 cd my-eval
 ```
 
-### 2. 修改评测内容
+### 2. 换成你自己的题目和候选
 
-- `skills/word-count/`：仅是示例。直接在 `eval.yaml` 中填写现有 Skill 的目录或 SKILL.md 路径即可，无需复制；Workflow 同样可直接引用已有 Python 脚本。
-- `tasks/<id>/prompt.md`：每道题的提示，`workspace/` 是可选初始文件。缺少 prompt.md 会报错。
-- `verify.py`：统一验收脚本，将 pass/fail 和证据写入约定的 JSON 文件。根据实际题目修改它。
-- `eval.yaml`：`baseline: true` 添加裸 Agent，可取消注释 `workflows` 加入 Workflow；`profile: default` 自动继承软件配置，不必重复指定模型或凭证。自定义 Workflow 仍需按其实际情况提供模型用量。
+- `skills/word-count/`：这只是个示例。你可以在 `eval.yaml` 里直接填你现有 Skill 的目录或 `SKILL.md` 路径，不用把文件复制过来；Workflow 也一样，直接写现有脚本路径就行。
+- `tasks/<题号>/prompt.md`：每道题的题目描述（必填）；如果需要初始代码或数据文件，放在同级 `workspace/` 目录下。
+- `verify.py`：统一的验收脚本，按你的标准判断做没做对，并把 `pass`/`fail` 和原因写入框架指定的 JSON 文件。
+- `eval.yaml`：评测主配置文件。`baseline: true` 会自动加入一个不带任何 Skill 的“裸 Agent”作为对照组；想一起对比自定义 Workflow，把 `workflows:` 加上即可。因为配置了 `profile: default`，模型和凭证不用在这里重复写（但自定义 Workflow 如果自己调了模型，仍需按文档接入用量采集）。
 
-已有 Workflow 无需修改源代码：直接填写原有执行命令。CapEval 会替换任务与工作区占位符，支持命令行参数、stdin、固定输入文件以及自定义环境变量映射。
+如果你已经有现成的 Workflow 脚本，**不需要改它的源码**，直接在 `eval.yaml` 里按原本的启动方式写命令，CapEval 会自动替换题目和工作区占位符（也支持通过 `stdin`、固定文件或环境变量传参）：
 
 ```yaml
 workflows:
@@ -65,50 +65,56 @@ workflows:
     command: ["python", "../workflow-repo/main.py", "--task", "{prompt}", "--output", "{workspace}"]
 ```
 
-### 3. 预检并执行
+### 3. 预检并运行
 
 ```sh
 cap-eval check
 cap-eval run -o runs/my-eval
 ```
 
-预检展示候选、题目、请求模型（MODEL）、计费模式（BILLING）、计量方式（METERING）、运行环境和评测规模；使用登录订阅时选择可信本机 Profile。评测结束后直接打开 `runs/my-eval/report-latest.md`，不需要额外运行 `report`。
+`cap-eval check` 会在不花钱调模型的前提下，把候选、题目、模型、计费方式、运行环境和总试验数先列出来检查一遍。确认没问题后再执行 `run`。跑完直接看 `runs/my-eval/report-latest.md`，不用再手动运行 `report`。
 
-报告按候选逐一描述通过题数、有效验收数、总 Token 和候选总耗时，并列出同题同轮双方均通过、仅一方通过、均失败和无双有效判决的实测情况。失败原因及 stderr 链接直接出现在报告中，分别给出有可比证据的指标名次。不设指标权重、不提供综合胜者或选择建议；原始总消耗包含失败和重试，缺失用量不当作零。可信本机结果明确标为探索性观测。
+报告里会清楚列出：
+- 每个候选通过了几题、有效验收几次、一共花了多少 token 和时间（包含失败和重试的消耗）；
+- 同一道题同一轮里，哪些是双方都通过、只有一方通过、都失败，或者有一方没得出有效结果；
+- 失败原因以及对应的 `stderr` 日志链接，方便直接排查。
 
-### 其他可选模板
+> 说明：单次报告只客观展示各项实测数据与单项排名，不会强行打总分或替你下“谁绝对更好”的结论；没采集到用量的地方会标为未知，不会当成 0 来算。此外，本机直接运行缺少容器隔离，报告中会明确标注为“探索性观测”（仅作开发参考，正式对比请使用 Docker）。
 
-| 模板 | 适用场景 |
+### 其他可用模板
+
+| 模板 | 适合什么场景 |
 | --- | --- |
-| `skill` | Skill vs 同一裸 Agent（可加 Workflow） |
-| `script` | 两个 Python Workflow 的确定性对照，无模型 Key |
-| `agent` | 可信本机 Agent 验收 |
-| `hybrid` | 确定性门禁通过后 Agent 验收 |
-| `manual` | 人工验收，报告给出 judge 命令 |
+| `skill` | 对比 Skill 和同一个裸 Agent（也可顺便加 Workflow） |
+| `script` | 两个 Python 脚本的离线对照，不需要模型和 API Key（默认模板） |
+| `agent` | 本机用 Agent 自动做代码/质量验收 |
+| `hybrid` | 先跑自动化脚本检查，通过后再让 Agent 验收 |
+| `manual` | 人工验收，运行后报告里会给出 `judge` 录入命令 |
 
-也可以使用 `cap-eval init my-eval --template script` 创建离线对照项目（默认）。详见 [模板指南](cap_eval/templates/README.md)、[真实 FSDPTraining 历史案例](examples/fsdp-onboarding/README.md)。
+想无门槛体验的话，直接跑 `cap-eval init my-eval --template script`（默认就是它），不改任何文件就能看到一胜一负的对照报告。更多说明见 [模板指南](cap_eval/templates/README.md) 和 [真实 FSDPTraining 历史案例](examples/fsdp-onboarding/README.md)。
 
-## 可选：统一管理模型、凭证和执行环境
+## 可选：全局管理模型、凭证和运行环境
 
-只做离线示例或使用可信本机默认环境时，无需先设置全局配置。需要切换模型、CLI、机器或 Docker 环境时：
+如果只是跑离线示例，或者直接用本机默认环境，这一步可以跳过。当你需要统一切换模型、CLI 工具、远程机器或 Docker 环境时，可以使用全局 Profile：
 
 ```sh
-cap-eval config show
-cap-eval config use local-codex  # 也可选 local-claude / local-api / 自定义 Profile
-cap-eval config check
+cap-eval config show              # 查看当前全局配置和可用 Profile
+cap-eval config use local-codex   # 切换默认 Profile（也可选 local-claude / local-api 等）
+cap-eval config check             # 检查环境、CLI 和凭证是否就绪
 ```
 
-首次 `config use` 会自动创建软件配置文件 `~/.cap-eval/config.yaml`（Windows 为用户主目录下同名文件）。若只想生成可编辑配置，可手动运行 `cap-eval config init`。API Key 留在宿主环境，订阅凭证由 CLI 登录管理。可信本机模式不提供严格隔离；正式评测应配置 Linux Docker 和 API 凭证。详见 [软件 Profile 配置](docs/software-profiles.md)。
+首次执行 `config use` 会自动生成 `~/.cap-eval/config.yaml`（Windows 在用户主目录下）；如果只想先生成文件自己编辑，可以运行 `cap-eval config init`。出于安全考虑，API Key 请留在系统环境变量里，订阅凭证由 CLI 各自登录管理，不要写进 YAML 文件。正式评测需要严格隔离时，请使用 Linux Docker + API 凭证。详见 [全局环境配置（Profile）](docs/software-profiles.md)。
 
-如需免 YAML 快速试跑可信的 Skill，可显式选择默认 Profile：
+如果你想**不写任何 YAML** 直接快速试跑一个可信的本机 Skill，可以这样：
 
 ```sh
 cap-eval auto --skill ./my-skill --with-baseline --tasks ./tasks --verifier ./verify.py --profile default --dry-run
 ```
 
-确认预检后去掉 `--dry-run` 即可执行。为保持旧配置的凭证行为，在没有软件配置时，未显式选择 Profile 的 `auto` 和手写 YAML 不会自动复用登录订阅；可信本机任务可使用 `--profile default` 或在 YAML 中填写 `profile: default`。复杂 Workflow 或 Agent 验收建议用 YAML。
+先用 `--dry-run` 看一遍预检结果，确认无误后把 `--dry-run` 去掉就会真正开始跑。
+> 小提示：为了兼容旧版配置的凭证行为，`cap-eval auto` 和手写 YAML 如果不写 `--profile default`（或 `profile: default`），默认不会自动复用你本机的 CLI 登录订阅。跑比较复杂的 Workflow 或 Agent 验收时，建议还是用 YAML 配置。
 
-需要通过密码登录远程 SSH 执行机时，再额外安装 `ssh` 可选依赖：
+如果需要通过密码连接远程 SSH 机器，请额外安装 `ssh` 依赖：
 
 ```sh
 python -m pip install -e ".[ssh]"
@@ -116,19 +122,21 @@ python -m pip install -e ".[ssh]"
 
 ## 常用操作速查
 
-| 我想做什么 | 在哪里修改或执行 |
+| 我想做什么 | 在哪里改 / 用什么命令 |
 | --- | --- |
-| 增加或更换 Skill | eval.yaml 的 skills，直接填写已有 SKILL.md 路径 |
-| 更换 Workflow | eval.yaml 的 workflows，填写原始 command |
-| 加入裸 Agent 对照 | baseline: true |
-| 增加题目 | tasks/ 下新增题目目录和 prompt.md，可附 workspace/ |
-| 设置验收标准 | verifier（Python 脚本或独立 Agent rubric） |
-| 更换模型、订阅、镜像或机器 | cap-eval config show；修改软件配置并选择 Profile |
-| 查验评测环境 | cap-eval check |
-| 开始评测 | cap-eval run |
-| 查看最新报告 | report-latest.md（CLI 直接返回此路径） |
+| 增加或更换 Skill | `eval.yaml` 的 `skills` 字段，直接填已有 `SKILL.md` 或目录路径 |
+| 增加或更换 Workflow | `eval.yaml` 的 `workflows` 字段，填原有的启动命令 |
+| 加上裸 Agent 做对照组 | `eval.yaml` 里写 `baseline: true` |
+| 添加评测题目 | 在 `tasks/` 下新建子目录，放入 `prompt.md`（可选附带 `workspace/`） |
+| 修改验收标准 | 修改 `verifier`（指定 Python 验收脚本，或配置验收 Agent 与标准） |
+| 统一切换模型、账号、镜像或机器 | 运行 `cap-eval config show` 查看，修改全局配置并切换 Profile |
+| 跑之前检查配置和环境 | `cap-eval check` |
+| 开始（或断点续跑）评测 | `cap-eval run` |
+| 查看最新结果 | 打开终端最后打印的 `report-latest.md` |
 
-如果验收脚本报错，试次记为 verification_error，而不是候选失败；不会自动重跑候选。终端会给出错误原因和 stderr 日志路径。修复验收器后用新输出目录重新评测。若选定范围内所有试次都因异常或缺失而无法形成有效验收，run 返回退出码 2；已完成验收但候选全部 fail 不属于程序异常。人工待验收属于正常流程。
+**如果验收脚本自己报错了怎么办？**
+不用担心被误判成候选失败：当验收脚本崩溃、超时或没写出合法结果文件时，这一轮会记为 `verification_error`（验收异常），**不会**把候选判负，也不会白白重跑候选。终端会直接打印报错尾部和完整日志路径。修好验收脚本后，换一个新的 `-o` 输出目录重新跑即可。
+另外，如果这次运行的所有有效范围内全是异常或缺失（没有产生任何有效 `pass`/`fail`），`run` 会返回退出码 `2` 提醒你；只要正常完成验收（哪怕候选全部 `fail`）或处于人工待验收（`pending`），都算流程正常完成（退出码 `0`）。
 
 ## 功能与平台
 

@@ -34,7 +34,7 @@ flowchart LR
 
 | 目录 / 文件 | 职责 |
 | --- | --- |
-| [`cap_eval/cli.py`](../cap_eval/cli.py) | 命令行解析与 9 个子命令入口（`auto`、`check`、`run`、`report`、`compare`、`usage`、`freeze-prices`、`import`、`judge`） |
+| [`cap_eval/cli.py`](../cap_eval/cli.py) | 命令行解析与 12 个子命令入口（`run`、`auto`、`init`、`check`、`config`、`report`、`analyze-failures`、`compare`、`freeze-prices`、`usage`、`import`、`judge`） |
 | [`cap_eval/planning/`](../cap_eval/planning/) | 极简配置编译与预检（`quickstart.py`）、标准配置解析与清单冻结（`config.py`） |
 | [`cap_eval/execution/`](../cap_eval/execution/) | 试次调度（`runner.py`、`trials.py`、`dynamic.py`）、独立验收 Agent（`reviewer.py`）、终端进度渲染（`progress.py`）、外部导入与人工判分（`external.py`） |
 | [`cap_eval/sandbox/`](../cap_eval/sandbox/) | Docker 容器隔离（`command_sandbox.py`）、远端 SSH Docker 与密码复用（`remote_docker.py`、`ssh_password.py`）、设备探测与跨机动态分卡租约（`resource_pool.py`）、中继网络与 Windows 作业控制（`sandbox_network.py`、`windows_job.py`） |
