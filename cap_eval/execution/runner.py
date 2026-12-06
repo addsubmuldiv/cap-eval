@@ -25,7 +25,7 @@ from ..metrics import checked_verdict_metrics
 from ..storage import EvalError, copy_pinned, file_digest, now, read_json, write_json, write_text
 from .trials import (
     VERDICTS, Slot, attempt_path, candidate_usage, evidence_list, next_attempt, read_attempts, read_usage,
-    execution_order, incomplete_usage, interrupted_usage, record_identity, unstarted_usage,
+    execution_order, incomplete_usage, interrupted_usage, record_identity, unstarted_usage, update_resource_waits,
 )
 from ..accounting.usage import route_usage, validate_usage
 from ..sandbox.windows_job import WindowsJob
@@ -400,7 +400,8 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     elif session_usage is not None:
         usage = session_usage
     else:
-        usage = candidate_usage(context.attempt_dir, context.model, settings, partial=partial,
+        codex_error = candidate.get("harness") == "codex" and execution.get("returncode") != 0
+        usage = candidate_usage(context.attempt_dir, context.model, settings, partial=partial or codex_error,
                                 trusted_file=bool(task.get("adapter")), docker=bool(sandbox))
     if sandbox:
         isolation = {"engine": "docker", **execution.get("isolation", {})}
@@ -607,11 +608,12 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
 
 
 def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(), jobs=1, progress=None,
-               resource_pool=None, worker_connections=None) -> None:
+               resource_pool=None, worker_connections=None) -> list[dict]:
     manifest = plan.manifest
     tasks = {task["id"]: task for task in manifest["tasks"]}
     candidates = {candidate["id"]: candidate for candidate in manifest["candidates"]}
     blocked = []
+    rescheduled = set()
     distributed_tasks = any(task.get("distributed") for task in tasks.values())
     if distributed_tasks:
         from ..sandbox.distributed import recover, wait_for_group
@@ -635,6 +637,7 @@ def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(),
             group = None
             allocation_error = None
             if spec := task.get("distributed"):
+                rescheduled.add(slot)
                 logical_nodes = spec["backend"] == "local-docker"
                 unit = "simulated node(s)" if logical_nodes else "SSH training node(s)"
                 try:
@@ -669,16 +672,16 @@ def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(),
         progress("start", total=len(pending))
     if resource_pool is not None:
         from .dynamic import run_dynamic_trials
-        run_dynamic_trials(run_dir, plan, pending, tasks, candidates, run_attempt, resource_pool,
-                           retry_infra=retry_infra, jobs=jobs, progress=progress)
-        return
+        return run_dynamic_trials(run_dir, plan, pending, tasks, candidates, run_attempt, resource_pool,
+                                  retry_infra=retry_infra, jobs=jobs, progress=progress)
     if jobs == 1:
         for slot in pending:
             run_slot(slot)
     else:
         run_parallel_slots(pending, tasks, jobs, run_slot)
     if distributed_tasks:
-        write_json(run_dir / "resource-wait.json", {"blocked": blocked})
+        update_resource_waits(run_dir, rescheduled, blocked)
+    return blocked
 
 
 def run_parallel_slots(pending, tasks, jobs, run_slot):

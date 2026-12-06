@@ -227,6 +227,16 @@ print(json.dumps({'type':'turn.completed','usage':usage}))
     assert "Wilson" not in crossrun and "## 重复试验" not in crossrun
 
 
+    source = fake.read_text(encoding="utf-8")
+    fake.write_text(source + "\nraise SystemExit(1)\n", encoding="utf-8")
+    assert main(["run", "-o", "conflicting", "--only", "raw-agent"]) == 0
+    conflicting = json.loads(Path("conflicting/report.json").read_text(encoding="utf-8"))
+    measured = conflicting["matrix"][0]["results"]["raw-agent"]["usage"]
+    assert measured["coverage"] == "partial"
+    assert measured["by_model"]["unknown-model"]["input_tokens"] == 30
+    assert "gpt-6.2-sol" not in measured["by_model"]
+
+    fake.write_text(source, encoding="utf-8")
     # Interrupted native CLI: stdout has no final summary, but the bound rollout
     # still contains an observed request. Never present that as complete usage.
     fake.write_text(fake.read_text(encoding="utf-8").replace(

@@ -65,7 +65,7 @@ def test_ui_end_to_end_flow(tmp_path: Path) -> None:
         assert code == 200 and "startEvaluationRun" in js
 
         code, ws = _req(f"{base}/api/workspace")
-        assert code == 200 and ws["config_exists"] is True
+        assert code == 200 and ws["config_exists"] is True and ws["can_edit"] is True
 
         code, cfg = _req(f"{base}/api/project-config")
         assert code == 200 and len(cfg["task_editor"]["tasks"]) >= 1
@@ -130,6 +130,32 @@ def test_resource_wait_timeout_is_visible_without_a_verdict(tmp_path):
     assert progress["trials"][0]["verdict"] is None
     assert progress["counts"]["fail"] == 0
     assert _scan_trial_progress(tmp_path, running=True)["trials"][0]["status"] == "queued"
+
+
+def test_archive_report_status_handles_a_read_only_or_missing_lock(tmp_path):
+    import stat
+
+    run = tmp_path / "runs" / "archived"
+    run.mkdir(parents=True)
+    write_json(run / "report.json", {"matrix": [], "task_count": 0})
+    write_json(run / "report-agent-status.json", {"state": "running"})
+    (run / "report-standard.md").write_text("# Standard report", encoding="utf-8")
+    lock = run / ".lock"
+    with _ui_server(tmp_path) as base:
+        endpoint = base + "/api/runs/archived"
+        assert _req(endpoint + "/report-status")[1]["state"] == "fallback"
+        assert not lock.exists()
+
+        lock.write_bytes(b"\0")
+        lock.chmod(stat.S_IREAD)
+        try:
+            _, archive = _req(endpoint)
+            assert archive["report"]["task_count"] == 0
+            if os.name == "nt":
+                assert archive["progress"]["report_agent"]["state"] == "unknown"
+            assert "Standard report" in _req(endpoint + "/standard-report")[1]["html"]
+        finally:
+            lock.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
 def test_archive_detail_returns_all_metric_columns_in_markdown_order(tmp_path):

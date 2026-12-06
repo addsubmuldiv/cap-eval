@@ -6,8 +6,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import time
 
-from ..storage import write_json
-from .trials import next_attempt, read_attempts, slots
+from .trials import next_attempt, read_attempts, slots, update_resource_waits
 
 
 @dataclass
@@ -62,6 +61,7 @@ def run_dynamic_trials(run_dir, plan, pending, tasks, candidates, run_attempt, r
         if progress:
             progress("slot_finished", verdict=verdict, reused=False)
 
+    rescheduled = {item.slot for item in queue}
     active = {}
     blocked = []
     waiting = set()
@@ -138,4 +138,5 @@ def run_dynamic_trials(run_dir, plan, pending, tasks, candidates, run_attempt, r
                     pass
                 finally:
                     resources.release(lease, record)
-    write_json(run_dir / "resource-wait.json", {"blocked": blocked})
+    update_resource_waits(run_dir, rescheduled, blocked)
+    return blocked

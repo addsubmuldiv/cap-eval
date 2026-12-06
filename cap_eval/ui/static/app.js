@@ -1,6 +1,7 @@
 (() => {
   const state = {
     workspace: null,
+    canEdit: false,
     configData: null,
     formBase: {},
     formValues: {},
@@ -187,6 +188,9 @@
   async function loadWorkspace(refreshDetail = false) {
     const ws = await api("/api/workspace");
     state.workspace = ws;
+    state.canEdit = ws.can_edit === true;
+    $("#read-only-notice").classList.toggle("hidden", state.canEdit);
+    setEditActions();
     $("#ctx-workspace").textContent = ws.workspace;
     $("#ctx-config").textContent = ws.config_exists ? ws.config_path : `${ws.config_path} (未创建)`;
     state.runs = ws.runs || [];
@@ -713,8 +717,12 @@
     if (data.config_error) {
       showEditMode("yaml");
       renderPreflight({ ok: false, issues: [{ field: "eval.yaml", severity: "error", message: data.config_error }] });
-    } else if (data.exists) {
+    } else if (data.exists && state.canEdit) {
       await runPreflight();
+    }
+    if (!state.canEdit) {
+      $("#preflight-status-pill").textContent = "只读";
+      if (!data.config_error) $("#preflight-body").textContent = "实时预检可在 CapEval 启动端通过回环地址执行。";
     }
   }
 
@@ -1205,6 +1213,10 @@
 
   async function switchEditMode(mode) {
     if (state.editMode === mode) return;
+    if (!state.canEdit) {
+      showEditMode(mode);
+      return;
+    }
     const payload = draftPayload();
     if (mode === "yaml" && payload.yaml !== undefined) {
       showEditMode(mode);
@@ -1425,6 +1437,13 @@
     }
   }
 
+  function setEditActions() {
+    for (const selector of ["#profile-selector", "#btn-manage-profiles", "#btn-config-assistant", "#btn-save-config", "#btn-save-check"]) {
+      $(selector).disabled = !state.canEdit;
+    }
+    renderRunActions();
+  }
+
   // ---------- Live Run & Polling ----------
   function renderRunActions() {
     const running = Boolean(state.activeJobId);
@@ -1432,11 +1451,12 @@
     const button = $("#btn-global-run");
     const text = state.startingJob ? "正在启动…" : running ? (live ? "评测运行中" : "查看运行进展") : "开始评测";
     $("#global-run-label").textContent = text;
-    button.title = running || state.startingJob ? text : "使用当前配置启动一次新评测";
-    button.disabled = state.startingJob || (running && live);
+    button.title = !state.canEdit && !running ? "请通过本机回环地址启动评测"
+      : running || state.startingJob ? text : "使用当前配置启动一次新评测";
+    button.disabled = state.startingJob || (running && live) || (!running && !state.canEdit);
     const formButton = $("#btn-save-run");
     formButton.textContent = state.startingJob ? "正在启动…" : running ? "查看运行进展" : "保存并开跑";
-    formButton.disabled = state.startingJob;
+    formButton.disabled = state.startingJob || !state.canEdit;
   }
 
   async function startEvaluationRun() {
@@ -1444,6 +1464,7 @@
       switchTab("live");
       return;
     }
+    if (!state.canEdit) return;
     state.startingJob = true;
     renderRunActions();
     try {
@@ -1783,7 +1804,8 @@
     const hasReport = runId && runId !== MOCK_RUN_ID && runId === state.selectedRunId;
     const reportState = hasReport ? reportAgent?.state : null;
     const markdown = reportState === "done" ? reportAgent.markdown : null;
-    const message = reportState === "fallback" ? reportAgent.reason || "AI 报告生成失败。"
+    const message = reportState === "unknown" ? reportAgent.reason
+      : reportState === "fallback" ? reportAgent.reason || "AI 报告生成失败。"
       : reportState === "running" ? "正在生成 AI 报告" : "";
     if (hasReport && state.aiReportRequest?.runId === runId && state.aiReportRequest.markdown === markdown &&
         state.aiReportRequest.reportState === reportState && state.aiReportRequest.message === message) return;
@@ -1798,7 +1820,7 @@
     original.classList.add("hidden");
     if (hasReport) original.href = `/api/runs/${encodeURIComponent(runId)}/markdown`;
     else original.removeAttribute("href");
-    $("#btn-retry-report").classList.toggle("hidden", reportState !== "fallback");
+    $("#btn-retry-report").classList.toggle("hidden", reportState !== "fallback" || !state.canEdit);
     if (!request) return;
 
     const reportUrl = `/api/runs/${encodeURIComponent(runId)}`;
@@ -2398,12 +2420,17 @@
 
   async function boot() {
     initEvents();
-    const loadAndResume = async () => {
-      await loadWorkspace();
-      const job = state.workspace.latest_job;
-      if (job) followJob(job, job.status === "running");
-    };
-    await Promise.all([loadAndResume(), loadProfiles(), loadConfig()]);
+    setEditActions();
+    await loadWorkspace();
+    const job = state.workspace.latest_job;
+    if (job) followJob(job, job.status === "running");
+    await Promise.all([loadProfiles(), loadConfig()]);
+    if (!state.canEdit) {
+      $("#yaml-editor").readOnly = true;
+      for (const field of $$("#config-form-view input, #config-form-view select, #config-form-view button")) {
+        field.disabled = true;
+      }
+    }
   }
 
   boot().catch((err) => toast(`初始化失败: ${err.message}`, "err"));

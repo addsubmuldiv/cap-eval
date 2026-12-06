@@ -28,7 +28,7 @@ from markdown_it import MarkdownIt
 
 from ..accounting.evaluation_credentials import OPENAI_KEY_NAME, openai_key_path, read_saved_openai_key
 from ..execution.external import known_slot
-from ..execution.trials import ATTEMPT_NAME, read_attempts
+from ..execution.trials import ATTEMPT_NAME, Slot, read_attempts, resource_waits
 from ..planning.config import ConfigLoader, bounded_int, load_manifest, load_mapping, nonempty
 from ..planning.profiles import (
     BUILTIN, config_path as software_config_path, load_software, resolve_project_config,
@@ -312,13 +312,17 @@ def _archive_report_status(run_dir: Path) -> dict:
     # Every CLI writer holds the destination's run lock. An unlocked running
     # receipt means the writer ended without publishing a terminal state.
     try:
-        with run_lock(run_dir):
+        with run_lock(run_dir, create=False):
             status = _read_report_status(run_dir)
-            if status.get("state") == "running":
-                return {"state": "fallback", "reason": "上次 AI 报告生成已中断，可以重试。"}
-            return status
+    except FileNotFoundError:
+        status = _read_report_status(run_dir)
     except LockBusy:
         return _read_report_status(run_dir)
+    except (OSError, EvalError):
+        return {"state": "unknown", "reason": "无法确认 AI 报告的生成状态，当前显示标准报告。"}
+    if status.get("state") == "running":
+        return {"state": "fallback", "reason": "上次 AI 报告生成已中断，可以重试。"}
+    return status
 
 
 def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False, running: bool = False) -> dict:
@@ -338,14 +342,7 @@ def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False, running: 
     log_sources = []
     completed = 0
     counts = {"pass": 0, "fail": 0, "pending": 0, "infra_error": 0, "verification_error": 0, "running": 0}
-    blocked = {}
-    waits_file = run_dir / "resource-wait.json"
-    if not running and waits_file.is_file():
-        try:
-            waits = read_json(waits_file)
-            blocked = {(item["task"], item["candidate"], item["repeat"]): item["reason"] for item in waits["blocked"]}
-        except (OSError, EvalError, KeyError, TypeError):
-            pass  # A missing wait receipt must not hide the recorded attempts.
+    blocked = {} if running else resource_waits(run_dir)
 
     archived_manifest = None
     for task in tasks:
@@ -396,10 +393,10 @@ def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False, running: 
                     counts[status] += 1
                 elif status in ("running", "verifying"):
                     counts["running"] += 1
-                waiting = blocked.get((tid, cid, rep))
+                waiting = blocked.get(Slot(tid, cid, rep))
                 if waiting and status in ("queued", "infra_error"):
                     status = "resource_timeout"
-                    reason = waiting
+                    reason = waiting["reason"]
                 trials_state.append({
                     "task_id": tid,
                     "candidate_id": cid,
@@ -667,7 +664,7 @@ def make_handler(state: UIState):
             raw = self.rfile.read(length) if length > 0 else b"{}"
             return json.loads(raw.decode("utf-8"))
 
-        def _local_origin(self) -> bool:
+        def _local_address(self) -> bool:
             port = self.server.server_port
             names = {"127.0.0.1", "localhost", "[::1]"}
             bound = ip_address(self.server.server_address[0])
@@ -676,9 +673,10 @@ def make_handler(state: UIState):
             local_hosts = {f"{name}:{port}" for name in names}
             if port == 80:
                 local_hosts.update(names)
-            host = self.headers.get("Host")
-            return (ip_address(self.client_address[0]).is_loopback and host in local_hosts
-                    and self.headers.get("Origin") == f"http://{host}")
+            return ip_address(self.client_address[0]).is_loopback and self.headers.get("Host") in local_hosts
+
+        def _local_origin(self) -> bool:
+            return self._local_address() and self.headers.get("Origin") == f"http://{self.headers.get('Host')}"
 
         def _allow_local_action(self) -> bool:
             if self._local_origin():
@@ -744,6 +742,7 @@ def make_handler(state: UIState):
                 if path == "/api/workspace":
                     self._send_json({
                         "workspace": str(state.workspace),
+                        "can_edit": self._local_address(),
                         "config_path": str(state.config_path),
                         "config_exists": state.config_path.is_file(),
                         "runs_root": str(state.runs_root),

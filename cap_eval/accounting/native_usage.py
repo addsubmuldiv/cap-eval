@@ -209,7 +209,7 @@ def codex_session_usage(stdout: Path, codex_home: Path, settings: dict, *, parti
     if partial:
         if any(event.get("thread_id") != thread_id for event in events if event.get("type") == "thread.started"):
             return None
-        # An interrupted turn has no final total against which to check conflicting receipts.
+        # Reject conflicting copies of a request, including runs without a terminal total.
         seen = {}
         for request in requests:
             identifier = request.get("response_id")
@@ -223,7 +223,7 @@ def codex_session_usage(stdout: Path, codex_home: Path, settings: dict, *, parti
     counters = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "reasoning_tokens")
     if not measurement.observations or (not partial and not measurement.complete):
         return None
-    if not partial:
+    if session.complete and len(session.observations) == 1:
         for key in counters:
             total = session.observations[0].get(key)
             values = [sample.get(key) for sample in measurement.observations]

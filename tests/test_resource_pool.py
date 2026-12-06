@@ -238,6 +238,50 @@ def test_dynamic_runner_prioritizes_larger_trial_and_retries_with_fresh_lease(tm
     }
 
 
+@pytest.mark.parametrize("backend", ["dynamic", "distributed"])
+def test_resource_waits_survive_resuming_other_candidates(tmp_path, monkeypatch, backend):
+    from types import SimpleNamespace
+
+    from cap_eval.execution import runner
+    from cap_eval.execution.trials import Slot, resource_waits
+    from cap_eval.sandbox import distributed
+    from cap_eval.storage import write_json
+    from cap_eval.ui.server import _scan_trial_progress
+
+    task = {"id": "task", "distributed": {"backend": "local-docker", "nodes": 2}} if backend == "distributed" else {"id": "task"}
+    manifest = {
+        "tasks": [task], "candidates": [{"id": "a"}, {"id": "b"}], "repeats": 1,
+        "quickstart": {"resource_wait_seconds": 0}, "infra_retries": 0,
+    }
+    write_json(tmp_path / "manifest.json", manifest)
+    plan = SimpleNamespace(manifest=manifest)
+    lease = object()
+    ready = False
+
+    class Pool:
+        def acquire(self, *_args, **_kwargs):
+            return lease if ready else None
+
+        def release(self, *_args):
+            pass
+
+    monkeypatch.setattr(distributed, "recover", lambda *_args: None)
+    monkeypatch.setattr(distributed, "wait_for_group", lambda *_args, **_kwargs: lease if ready else None)
+    monkeypatch.setattr(runner, "run_attempt", lambda *_args, **_kwargs: {"verdict": "pass"})
+    if backend == "distributed":
+        lease = SimpleNamespace(path=tmp_path / "released")
+    pool = Pool() if backend == "dynamic" else None
+    slot = Slot("task", "a", 1)
+    assert runner.run_trials(tmp_path, plan, only={"a"}, resource_pool=pool)[0]["candidate"] == "a"
+    assert slot in resource_waits(tmp_path)
+    ready = True
+    assert runner.run_trials(tmp_path, plan, only={"b"}, resource_pool=pool) == []
+    assert slot in resource_waits(tmp_path)
+    assert _scan_trial_progress(tmp_path)["trials"][0]["status"] == "resource_timeout"
+    assert runner.run_trials(tmp_path, plan, only={"a"}, resource_pool=pool) == []
+    assert resource_waits(tmp_path) == {}
+
+
 def test_resource_pool_only_quarantines_confirmed_faults(monkeypatch):
     from dataclasses import replace
     from cap_eval.sandbox import resource_pool as resources

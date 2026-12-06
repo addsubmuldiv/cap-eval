@@ -111,16 +111,16 @@ def copy_pinned(source: Path, destination: Path, digest: str) -> None:
 
 
 @contextmanager
-def run_lock(run_dir: Path, *, lock_name: str = ".lock") -> Iterator[None]:
+def run_lock(run_dir: Path, *, lock_name: str = ".lock", create: bool = True) -> Iterator[None]:
     path = run_dir / lock_name
     locked_message = f"Run is locked: {run_dir}" if lock_name == ".lock" else f"Configuration is locked: {path}"
     try:
-        with path.open("a+b") as handle:
+        with path.open("a+b" if create else "r+b") as handle:
             if os.name == "nt":
                 import msvcrt
 
                 # A persistent one-byte file lets Windows lock a fixed region.
-                if path.stat().st_size == 0:
+                if create and path.stat().st_size == 0:
                     handle.write(b"\0")
                     handle.flush()
                 handle.seek(0)

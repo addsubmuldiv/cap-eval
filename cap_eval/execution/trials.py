@@ -21,6 +21,22 @@ class Slot(NamedTuple):
     repeat: int
 
 
+RESOURCE_WAIT_FILE = "resource-wait.json"
+
+
+def resource_waits(run_dir: Path) -> dict[Slot, dict]:
+    try:
+        blocked = read_json(run_dir / RESOURCE_WAIT_FILE)["blocked"]
+        return {Slot(row["task"], row["candidate"], row["repeat"]): row for row in blocked if row.get("reason")}
+    except (EvalError, OSError, AttributeError, KeyError, TypeError):
+        return {}
+
+
+def update_resource_waits(run_dir: Path, rescheduled: set[Slot], blocked: list[dict]) -> None:
+    preserved = [row for slot, row in resource_waits(run_dir).items() if slot not in rescheduled]
+    write_json(run_dir / RESOURCE_WAIT_FILE, {"blocked": [*preserved, *blocked]})
+
+
 @dataclass(frozen=True)
 class Attempt:
     path: Path

@@ -590,13 +590,13 @@ def execute_plan(args, plan, run_dir, jobs, resource_pool, *, worker_connections
                 selected.update(read_json(scope_path)["selected"])
             write_json(scope_path, {"manifest_fingerprint": plan.manifest["fingerprint"], "selected": sorted(selected)})
             progress = TerminalProgress(sys.stderr) if sys.stderr.isatty() else None
-            run_trials(run_dir, plan, retry_infra=args.retry_infra, only=set(args.only), jobs=jobs, progress=progress,
-                       resource_pool=resource_pool, worker_connections=worker_connections)
+            waits = run_trials(run_dir, plan, retry_infra=args.retry_infra, only=set(args.only), jobs=jobs,
+                               progress=progress, resource_pool=resource_pool, worker_connections=worker_connections)
+            for blocked in waits:
+                unit = blocked.get("resource_unit", "card(s)")
+                print(f"cap-eval: {blocked['task']}/{blocked['candidate']} #{blocked['repeat']} "
+                      f"waited for {blocked['cards']} {unit}: {blocked['reason']}", file=sys.stderr)
             if resource_pool is not None:
-                for blocked in read_json(run_dir / "resource-wait.json")["blocked"]:
-                    unit = blocked.get("resource_unit", "card(s)")
-                    print(f"cap-eval: {blocked['task']}/{blocked['candidate']} #{blocked['repeat']} "
-                          f"waited for {blocked['cards']} {unit}: {blocked['reason']}", file=sys.stderr)
                 if resource_pool.reservations:
                     print(f"cap-eval: {len(resource_pool.reservations)} lease(s) need host-side cleanup. "
                           "Resume this run when the hosts can confirm container cleanup.", file=sys.stderr)
