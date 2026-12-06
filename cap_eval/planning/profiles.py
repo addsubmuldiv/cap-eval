@@ -14,7 +14,7 @@ from .config import SAFE_ID, load_mapping
 
 PROFILE_FIELDS = {"harness", "model", "runtime", "credential_mode", "trusted_local_subscription", "machines", "image",
                   "mounts", "env", "init_shell", "shm_size", "pids_limit", "tmpfs_exec", "usage", "pricing", "defaults",
-                  "resource_wait_seconds", "cache_policy", "reviewer", "report_agent"}
+                  "resource_wait_seconds", "cache_policy", "reviewer", "report_agent", "multinode"}
 REVIEWER_FIELDS = {"agent", "model", "runtime", "usage", "credential_mode"}
 BUILTIN = {
     "default_profile": "local-auto",
@@ -105,6 +105,11 @@ def validate_profile(profile, name):
     if "report_agent" in p:
         from .report_metrics import windows_report_profile
         windows_report_profile(p["report_agent"])
+    if "multinode" in p:
+        from ..sandbox.distributed import validate_pool
+        validate_pool(p["multinode"])
+        if runtime != "docker":
+            raise EvalError(f"{name}.multinode requires a Docker agent runtime")
     return p
 
 

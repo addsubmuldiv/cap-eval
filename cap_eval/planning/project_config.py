@@ -26,9 +26,9 @@ COMMON_FIELDS = {"tasks", "verifier", "harness", "machines", "image", "mounts", 
 LEGACY_COMPACT_FIELDS = COMMON_FIELDS | {"skills", "workflows", "baseline"}
 PROJECT_FIELDS = COMMON_FIELDS | {"candidates", "reference", "environment", "pass_env", "adapter",
                                   "adapter_overhead_seconds", *STATIC_OPTIONS}
-TASK_FIELDS = set(BUDGETS) | {"prompt", "workspace", "verifier", "metrics", "report_columns", "resources", "environment",
+TASK_FIELDS = set(BUDGETS) | {"prompt", "workspace", "verifier", "metrics", "report_columns", "resources", "environment", "distributed",
                                "pinned_files", "verifier_inputs", "adapter", "backend", "benchflow_target", *RUNTIME_FIELDS}
-INTERNAL_PROFILE_FIELDS = {"_reviewer_defaults", "_native_usage"}
+INTERNAL_PROFILE_FIELDS = {"_reviewer_defaults", "_native_usage", "multinode"}
 
 
 def is_unified(config):
@@ -193,6 +193,7 @@ class TaskSource:
     id: str
     directory: Path | None
     overrides: dict
+    inherited_distributed: dict | None = None
 
 
 @dataclass
@@ -248,6 +249,7 @@ def read_task_collection(config, base, *, unified):
         try:
             task_file = path / "task.yaml" if path else None
             override = load_mapping(task_file) if task_file and task_file.exists() else {}
+            inherited_distributed = override.get("distributed")
             if unified:
                 reject_fields(override, TASK_FIELDS, f"{key}/task.yaml")
                 declared = mapping(inline.get(identifier, {}), f"tasks.entries.{identifier}")
@@ -257,7 +259,8 @@ def read_task_collection(config, base, *, unified):
                 override = merge_task_overrides(override, declared, key, shared_verifier=config.get("verifier"))
             elif override.keys() - (BUDGETS.keys() | {"metrics", "report_columns"}):
                 raise EvalError("Task overrides support budgets, metrics, and report_columns.")
-            collection.rows.append(TaskSource(identifier, path, override))
+            collection.rows.append(TaskSource(identifier, path, override,
+                                              inherited_distributed if isinstance(inherited_distributed, dict) else None))
         except (OSError, EvalError) as error:
             collection.issue(key, error)
     return collection

@@ -45,6 +45,32 @@ def test_ascend_inventory_maps_chip_to_logical_dev_and_excludes_processes():
     assert cards[0].identity == "0000:81:00.0"
 
 
+@pytest.mark.parametrize("name", ["910", "Ascend950DT"])
+def test_ascend_slot_inventory_uses_physical_ids_and_process_table(name):
+    from cap_eval.sandbox.resource_pool import ascend_cards
+
+    mapping = ("NPU ID  Slot ID  Chip ID  Chip Phy-ID  Chip Name\n"
+               f"0       0        0        4            {name}\n"
+               f"1       1        0        7            {name}\n"
+               f"2       2        0        2            {name}\n")
+    table = (
+        "| npu-smi 25.1.rc5 |\n"
+        f"| 0 | {name} | OK | 65 35 0 / 0 |\n"
+        "|   |        | NA | 0  0 / 0 3420 / 65536 |\n"
+        f"| 1 | {name} | OK | 65 35 0 / 0 |\n"
+        "|   |        | NA | 0  0 / 0 128 / 65536 |\n"
+        f"| 2 | {name} | OK | 65 35 0 / 0 |\n"
+        "|   |        | NA | 0  0 / 0 128 / 65536 |\n"
+        "| NPU ID | Process id | Process name |\n"
+        "| No running processes found in NPU 0 |\n"
+        "| 1 | 312 | python |\n"
+    )
+    cards = ascend_cards(table, mapping)
+    assert [(card.index, card.model, card.state) for card in cards] == [
+        (2, name, "unknown"), (4, name, "free"), (7, name, "busy"),
+    ]
+
+
 def test_ascend_maps_noncontiguous_cards_and_rechecks_the_final_environment():
     from cap_eval.sandbox.resource_pool import Card, Lease, selected_sandbox, verify_visible
 
@@ -59,13 +85,28 @@ def test_ascend_maps_noncontiguous_cards_and_rechecks_the_final_environment():
         address = "ssh://worker"
         remote = Remote()
 
-        def probe_container(self, image, options, entrypoint, command, *, lease):
+        def command(self, argv):
+            assert argv[:3] == ("python3", "-I", "-c")
+            assert "'/dev/ummu'" in argv[3] and "'/dev/uburma'" in argv[3]
+            assert [path for path in argv[4:] if path.removeprefix("/dev/davinci").isdecimal()] == [
+                "/dev/davinci7", "/dev/davinci2",
+            ]
+            return json.dumps([
+                "/dev/davinci7", "/dev/davinci2", "/dev/davinci_manager", "/dev/hisi_hdc",
+                "/dev/ummu/tid", "/dev/uburma/udmac1d1e2",
+            ])
+
+        def probe_container(self, image, options, entrypoint, command, *, timeout, lease):
+            assert timeout == 60
             assert entrypoint == "/bin/bash"
             assert command[:4] == ["-c", '. /opt/ascend/set_env.sh && exec "$@"', "capeval-init", "python3"]
             assert "LD_LIBRARY_PATH=/opt/ascend/lib" in options
             assert "/tmp:rw,exec,nosuid,nodev,mode=1777" in options
             assert "--pids-limit=4096" in options
             assert options[options.index("--shm-size") + 1] == "8g"
+            devices = [options[index + 1] for index, option in enumerate(options) if option == "--device"]
+            assert "/dev/uburma/udmac1d1e2" in devices and "/dev/ummu/tid" in devices
+            assert "/dev/devmm_svm" not in devices and "/dev/davinci0" not in devices
             assert command[-2] == "2"
             variables = [entry for entry in options if entry.startswith("ASCEND_RT_VISIBLE_DEVICES=")]
             if command[-1] == "mapping":

@@ -99,6 +99,86 @@ def test_ui_end_to_end_flow(tmp_path: Path) -> None:
         _, trial = _req(f"{base}/api/runs/{started['run_id']}/trial?task={first_task}&candidate={first_cand}&repeat=1")
         assert trial["record"] is not None and trial["record"]["verdict"] in ("pass", "fail")
 
+
+def test_ui_discovers_inherited_multinode_and_allows_a_single_node_override(tmp_path):
+    task = tmp_path / "tasks" / "model-adapt"
+    task.mkdir(parents=True)
+    (task / "prompt.md").write_text("Adapt the checkpoint", encoding="utf-8")
+    (task / "task.yaml").write_text(
+        "distributed: {nodes: 2, devices_per_node: 1, accelerator: simulated}\n", encoding="utf-8"
+    )
+    config = {"tasks": {"directory": "./tasks", "entries": {"model-adapt": {"distributed": None}}}}
+    with _ui_server(tmp_path) as base:
+        code, result = _req(f"{base}/api/project-config/tasks", "POST", {"config": config})
+    assert code == 200 and result["editable"]
+    assert result["tasks"] == [{"id": "model-adapt", "inherited_distributed": {
+        "nodes": 2, "devices_per_node": 1, "accelerator": "simulated",
+    }}]
+    assert not (tmp_path / "eval.yaml").exists()
+
+
+def test_ui_saves_multinode_as_a_profile_form_field(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAP_EVAL_CONFIG", str(tmp_path / "profiles.yaml"))
+    pool = {"backend": "local-docker", "worker_image": "training:cpu", "workers": ["sim-a", "sim-b"]}
+    with _ui_server(tmp_path) as base:
+        _, initial = _req(f"{base}/api/profiles")
+        _, saved = _req(f"{base}/api/profiles/simulation", "PUT", {
+            "create": True, "revision": initial["revision"], "extras_yaml": "cache_policy: trial_prefix\n",
+            "fields": {"runtime": "docker", "image": "agent:local", "multinode": pool},
+        })
+    assert saved["profiles"]["simulation"]["multinode"] == pool
+    assert "multinode" not in saved["profile_extras"]["simulation"]
+    assert "cache_policy" in saved["profile_extras"]["simulation"]
+
+
+def test_ui_saves_ssh_training_nodes_ports_and_mounts(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAP_EVAL_CONFIG", str(tmp_path / "profiles.yaml"))
+    pool = {"backend": "ssh-docker", "worker_image": "training:gpu", "rendezvous_port": 29500,
+            "workers": [{"ssh": "ssh://trainer-a", "train_address": "10.10.0.11"},
+                        {"ssh": "ssh://trainer-b", "train_address": "10.10.0.12"}],
+            "mounts": [{"source": "/shared/models", "target": "/models", "readonly": True}]}
+    with _ui_server(tmp_path) as base:
+        _, initial = _req(f"{base}/api/profiles")
+        _, saved = _req(f"{base}/api/profiles/ssh-training", "PUT", {
+            "create": True, "revision": initial["revision"], "extras_yaml": "",
+            "fields": {"runtime": "docker", "image": "agent:local", "multinode": pool},
+        })
+    assert saved["profiles"]["ssh-training"]["multinode"] == pool
+
+
+def test_worker_passwords_are_local_and_saved_outside_profiles(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAP_EVAL_CONFIG", str(tmp_path / "profiles.yaml"))
+    monkeypatch.setenv("CAP_EVAL_SECRETS_DIR", str(tmp_path / "secrets"))
+    workers = [{"ssh": f"ssh://tester@10.10.0.{i}", "train_address": f"10.10.0.{i}"} for i in (1, 2)]
+    passwords = {row["ssh"]: f" secret-test-marker-{i} " for i, row in enumerate(workers)}
+    (tmp_path / "eval.yaml").write_text("profile: password-training\n", encoding="utf-8")
+    with _ui_server(tmp_path) as base:
+        _, initial = _req(f"{base}/api/profiles")
+        endpoint = f"{base}/api/profiles/password-training"
+        pool = {"backend": "ssh-docker", "worker_image": "training:cpu", "workers": workers}
+        body = {"create": True, "revision": initial["revision"], "extras_yaml": "", "ssh_passwords": passwords,
+                "fields": {"runtime": "docker", "image": "agent:local", "multinode": pool}}
+        with pytest.raises(HTTPError) as remote:
+            _req(endpoint, "PUT", body, origin="http://foreign.example")
+        assert remote.value.code == 403 and not (tmp_path / "secrets").exists()
+        _, saved = _req(endpoint, "PUT", body, origin=base)
+        assert "secret-test-marker" not in json.dumps(saved)
+        assert "secret-test-marker" not in (tmp_path / "profiles.yaml").read_text(encoding="utf-8")
+        profile = saved["profiles"]["password-training"]
+        from cap_eval.sandbox.worker_ssh import password_path
+        for row in profile["multinode"]["workers"]:
+            path = password_path(row["ssh"], row["ssh_credential_ref"])
+            assert path.read_text(encoding="utf-8") == passwords[row["ssh"]]
+        _, updated = _req(endpoint, "PUT", {"create": False, "revision": saved["revision"],
+                         "extras_yaml": "", "fields": profile}, origin=base)
+        assert updated["profiles"]["password-training"] == profile
+        for path in ("/api/run", "/api/project-config/check"):
+            with pytest.raises(HTTPError) as rejected:
+                _req(base + path, "POST", {}, origin="http://foreign.example")
+            assert rejected.value.code == 403
+    assert not (tmp_path / "runs").exists()
+
+
 def test_ui_renders_completed_ai_markdown_from_the_selected_archive(tmp_path: Path) -> None:
     run = tmp_path / "runs" / "example"
     run.mkdir(parents=True)

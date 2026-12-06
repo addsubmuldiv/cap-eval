@@ -136,6 +136,49 @@
                     <input id="cfg-verifier-target" type="text" class="text-input mono" placeholder="./verify.py" />
                   </div>
                 </div>
+                <section class="stack-sm task-distributed" aria-labelledby="cfg-distributed-title">
+                  <div class="card-header">
+                    <div>
+                      <h3 id="cfg-distributed-title" class="card-title">单试次多机训练</h3>
+                      <p id="cfg-distributed-pool" class="card-desc" aria-live="polite"></p>
+                    </div>
+                    <button id="btn-refresh-distributed-tasks" type="button" class="btn btn-sm btn-secondary">刷新题目</button>
+                  </div>
+                  <div class="form-grid-2">
+                    <div class="field">
+                      <label for="cfg-project-profile">项目 Profile</label>
+                      <select id="cfg-project-profile" class="select-input"></select>
+                    </div>
+                    <div class="field">
+                      <label for="cfg-distributed-task">题目</label>
+                      <select id="cfg-distributed-task" class="select-input mono" disabled></select>
+                    </div>
+                    <div class="field">
+                      <label for="cfg-distributed-mode">训练方式</label>
+                      <select id="cfg-distributed-mode" class="select-input" disabled>
+                        <option value="inherit">沿用题目文件</option>
+                        <option value="single">单节点</option>
+                        <option value="simulated">本机多节点模拟</option>
+                        <option value="ssh">SSH 多机训练</option>
+                      </select>
+                    </div>
+                    <div id="cfg-distributed-node-field" class="field hidden">
+                      <label for="cfg-distributed-nodes">所需节点数</label>
+                      <input id="cfg-distributed-nodes" class="text-input mono" type="number" min="2" step="1" value="2" disabled>
+                    </div>
+                    <div id="cfg-distributed-device-field" class="field hidden">
+                      <label for="cfg-distributed-accelerator">训练卡类型</label>
+                      <select id="cfg-distributed-accelerator" class="select-input" disabled>
+                        <option value="cpu">仅 CPU</option>
+                        <option value="ascend">Ascend NPU</option>
+                        <option value="nvidia">NVIDIA GPU</option>
+                      </select>
+                      <label for="cfg-distributed-devices">每节点卡数</label>
+                      <input id="cfg-distributed-devices" class="text-input mono" type="number" min="1" step="1" value="8" disabled>
+                    </div>
+                  </div>
+                  <p id="cfg-distributed-status" class="muted-text" role="status"></p>
+                </section>
               </div>
 
               <!-- Execution & Budgets Card -->
@@ -409,9 +452,65 @@
             <input id="profile-image" class="text-input mono" placeholder="eval-review:v1">
           </div>
           <div class="field">
-            <label for="profile-machines">机器列表</label>
+            <label for="profile-machines">评测 Agent 机器列表</label>
             <textarea id="profile-machines" class="text-area mono" rows="2" placeholder="local&#10;ssh://eval-host" aria-describedby="profile-machines-help"></textarea>
             <span id="profile-machines-help" class="muted-text">每行一台，留空使用本机。</span>
+          </div>
+          <div class="field">
+            <label for="profile-distributed-backend">多机训练后端</label>
+            <select id="profile-distributed-backend" class="select-input">
+              <option value="">关闭</option>
+              <option value="local-docker">本机 Docker 多节点模拟</option>
+              <option value="ssh-docker">SSH 多机 Docker</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="profile-resource-wait">等资源超时（秒）</label>
+            <input id="profile-resource-wait" class="text-input mono" type="number" min="1" step="1" placeholder="300">
+          </div>
+          <div id="profile-distributed-options" class="profile-fields profile-full hidden">
+            <div class="field">
+              <label for="profile-worker-image">训练容器镜像</label>
+              <input id="profile-worker-image" class="text-input mono" placeholder="training-cpu:latest" disabled>
+            </div>
+            <div id="profile-simulated-workers" class="field">
+              <label for="profile-workers">训练节点池</label>
+              <textarea id="profile-workers" class="text-area mono" rows="2" placeholder="sim-a&#10;sim-b"
+                aria-describedby="profile-workers-help" disabled></textarea>
+              <span id="profile-workers-help" class="muted-text">每行一个逻辑节点，至少两个。每个节点对应一个本机容器和一个逻辑卡位。</span>
+            </div>
+            <div id="profile-ssh-workers-field" class="stack-sm profile-full hidden">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">SSH 训练机器</h3>
+                  <p class="muted-text">评测 Agent 机器列表留空或填写 local。训练网 IPv4 用于节点之间的通信。</p>
+                </div>
+                <button id="btn-add-ssh-worker" class="btn btn-sm btn-secondary" type="button">添加机器</button>
+              </div>
+              <div id="profile-ssh-workers" class="stack-sm"></div>
+            </div>
+            <div id="profile-rendezvous-field" class="field hidden">
+              <label for="profile-rendezvous">节点通信端口</label>
+              <input id="profile-rendezvous" class="text-input mono" type="number" min="1024" max="65535" step="1" placeholder="29400" disabled>
+            </div>
+            <details id="profile-ssh-worker-settings" class="profile-full hidden">
+              <summary>训练容器高级设置</summary>
+              <div class="profile-fields">
+                <div class="field">
+                  <label for="profile-worker-mounts">只读挂载</label>
+                  <textarea id="profile-worker-mounts" class="text-area mono" rows="2" placeholder="/shared/models → /models"></textarea>
+                  <span class="muted-text">每行一个挂载，填宿主路径 → 容器路径。</span>
+                </div>
+                <div class="field">
+                  <label for="profile-worker-shm">共享内存大小</label>
+                  <input id="profile-worker-shm" class="text-input mono" placeholder="例如 8g">
+                </div>
+                <div class="field profile-full">
+                  <label for="profile-worker-init">镜像初始化命令</label>
+                  <textarea id="profile-worker-init" class="text-area mono" rows="2" placeholder="例如 source /opt/ascend/set_env.sh"></textarea>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
         <div class="field">
@@ -512,6 +611,20 @@
       </div>
     </form>
   </dialog>
+  <template id="ssh-worker-template">
+    <fieldset class="ssh-worker stack-sm">
+      <legend>训练机器</legend>
+      <div class="profile-fields">
+        <div class="field"><label>SSH 地址<input data-worker="host" class="text-input mono" placeholder="10.20.0.11" autocomplete="off"></label></div>
+        <div class="field"><label>SSH 端口<input data-worker="port" class="text-input mono" type="number" min="1" max="65535" placeholder="22"></label></div>
+        <div class="field"><label>SSH 用户名<input data-worker="user" class="text-input mono" placeholder="root" autocomplete="off"></label></div>
+        <div class="field"><label>训练网 IPv4<input data-worker="training" class="text-input mono" placeholder="10.20.0.11"></label></div>
+        <div class="field"><label>登录方式<select data-worker="auth" class="select-input"><option value="password">密码</option><option value="key">使用本机 SSH 配置或密钥</option></select></label></div>
+        <div class="field" data-worker-password-field><label>SSH 密码<input data-worker="password" class="text-input" type="password" maxlength="1024" autocomplete="new-password" spellcheck="false"></label></div>
+      </div>
+      <div><button class="btn btn-sm btn-secondary" data-remove-worker type="button">移除机器</button></div>
+    </fieldset>
+  </template>
 
   <!-- Slide-over Trial Detail Drawer -->
   <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>

@@ -33,6 +33,7 @@ from ..planning.profiles import (
     save_software, software_lock, use_profile, validate_profile, validate_profile_name, validate_software,
 )
 from ..planning.quickstart import Check, preflight
+from ..planning.project_config import read_task_collection
 from ..storage import EvalError, read_json, write_text
 from ..planning.report_metrics import windows_report_profile
 from ..reporting.author import CONFIG as REPORT_AGENT_CONFIG, WINDOWS_AUTHOR_STATUS
@@ -55,8 +56,10 @@ OPENAI_KEY_NAME = "OPENAI_API_KEY"
 OPENAI_KEY_MAX_LENGTH = 512
 PROFILE_FORM_FIELDS = {
     "harness", "model", "runtime", "credential_mode", "trusted_local_subscription", "image", "machines", "defaults", "report_agent",
+    "multinode", "resource_wait_seconds",
 }
 TRIAL_LOG_STREAMS = (
+    ("distributed.log", "分布式训练"),
     ("candidate.stdout.log", "候选"),
     ("candidate.stderr.log", "候选 stderr"),
     ("model-requests.jsonl", "候选模型请求"),
@@ -441,6 +444,18 @@ def _config_draft(body: dict) -> tuple[str, dict]:
     raise EvalError("Provide 'yaml' or 'config'")
 
 
+def _task_editor_data(config: dict, base: Path) -> dict:
+    spec = config.get("tasks", {"directory": "./tasks"})
+    if not isinstance(spec, dict):
+        return {"editable": False, "tasks": [], "issues": []}
+    collection = read_task_collection({**config, "tasks": spec}, base, unified=True)
+    return {
+        "editable": "file" not in spec,
+        "tasks": [{"id": row.id, "inherited_distributed": row.inherited_distributed} for row in collection.rows],
+        "issues": collection.issues,
+    }
+
+
 def _software_snapshot(path: Path) -> tuple[dict, bool, str]:
     exists, text, revision = _config_snapshot(path)
     return (validate_software(_parse_config(text)) if exists else deepcopy(BUILTIN)), exists, revision
@@ -476,7 +491,48 @@ def _profile_draft(body: dict, name: str) -> dict:
             nonempty(machine, f"{name}.machines")
     for key, value in profile.get("defaults", {}).items():
         bounded_int(value, f"{name}.defaults.{key}", minimum=0 if key == "cards" else 1)
+    if "resource_wait_seconds" in profile:
+        bounded_int(profile["resource_wait_seconds"], f"{name}.resource_wait_seconds")
     return profile
+
+
+def _profile_uses_saved_ssh(profile: dict) -> bool:
+    return any(isinstance(worker, dict) and worker.get("ssh_credential_ref")
+               for worker in profile.get("multinode", {}).get("workers", ()))
+
+
+def _config_uses_saved_ssh(config: dict, override: str | None) -> bool:
+    requested = override or config.get("profile")
+    if requested == "none":
+        return False
+    software, _ = load_software()
+    name = requested if requested and requested != "default" else software["default_profile"]
+    return isinstance(name, str) and _profile_uses_saved_ssh(software["profiles"].get(name, {}))
+
+
+@contextmanager
+def _worker_password_updates(name, profile, previous, passwords):
+    from ..sandbox.worker_ssh import save_worker_password
+
+    if not isinstance(passwords, dict):
+        raise EvalError("SSH 密码必须对应到具体训练机器。")
+    workers = {row["ssh"]: row for row in profile.get("multinode", {}).get("workers", ()) if isinstance(row, dict)}
+    old_refs = {row["ssh"]: row.get("ssh_credential_ref") for row in previous.get("multinode", {}).get("workers", ())
+                if isinstance(row, dict)}
+    if passwords.keys() - workers.keys():
+        raise EvalError("SSH 密码必须对应到当前 Profile 中的训练机器。")
+    for address, worker in workers.items():
+        if address in passwords:
+            worker["ssh_credential_ref"] = uuid4().hex
+        elif worker.get("ssh_credential_ref") and worker["ssh_credential_ref"] != old_refs.get(address):
+            raise EvalError("已保存的 SSH 密码只能用于原 Profile 中的同一登录地址。")
+    validate_profile(profile, name)
+    with ExitStack() as rollback:
+        for address, password in passwords.items():
+            path = save_worker_password(address, workers[address]["ssh_credential_ref"], password)
+            rollback.callback(path.unlink, missing_ok=True)
+        yield
+        rollback.pop_all()
 
 
 @contextmanager
@@ -522,6 +578,12 @@ def make_handler(state: UIState):
             host = self.headers.get("Host")
             return (ip_address(self.client_address[0]).is_loopback and host in local_hosts
                     and self.headers.get("Origin") == f"http://{host}")
+
+        def _allow_saved_ssh(self, config: dict, profile: str | None = None) -> bool:
+            if self._local_origin() or not _config_uses_saved_ssh(config, profile):
+                return True
+            self._send_json({"error": "请从本机 CapEval 页面使用已保存的 SSH 密码。"}, HTTPStatus.FORBIDDEN)
+            return False
 
         def _save_local_credential(self) -> None:
             if not self._local_origin():
@@ -617,6 +679,7 @@ def make_handler(state: UIState):
                         "revision": revision,
                         "config_error": config_error,
                         "discovered_tasks": discovered_tasks,
+                        "task_editor": _task_editor_data(parsed_cfg, state.config_path.parent),
                     })
                     return
 
@@ -783,6 +846,8 @@ def make_handler(state: UIState):
                 body = self._read_json_body()
                 if path == "/api/project-config":
                     text, config = _config_draft(body)
+                    if not self._allow_saved_ssh(config):
+                        return
                     revision = body.get("revision")
                     with state.config_lock:
                         if revision is not None and _config_snapshot(state.config_path)[2] != revision:
@@ -800,6 +865,7 @@ def make_handler(state: UIState):
                     self._send_json({
                         "saved": check["ok"], "path": str(state.config_path), "check": check,
                         "yaml": saved_yaml, "config": config, "revision": saved_revision,
+                        "task_editor": _task_editor_data(config, state.config_path.parent),
                     })
                     return
 
@@ -818,6 +884,9 @@ def make_handler(state: UIState):
                     if type(create) is not bool:
                         raise EvalError("请选择新建或编辑 Profile。")
                     profile = _profile_draft(body, name)
+                    if ("ssh_passwords" in body or _profile_uses_saved_ssh(profile)) and not self._local_origin():
+                        self._send_json({"error": "请从本机 CapEval 页面配置 SSH 密码。"}, HTTPStatus.FORBIDDEN)
+                        return
                     if "report_key" in body and not self._local_origin():
                         self._send_json({"error": "请从本机 CapEval 页面配置报告密钥。"}, HTTPStatus.FORBIDDEN)
                         return
@@ -833,11 +902,13 @@ def make_handler(state: UIState):
                             error = f"Profile {name} 已存在。" if create else f"Profile {name} 已不存在。"
                             self._send_json({"error": error}, HTTPStatus.CONFLICT)
                             return
-                        if "report_key" in body:
-                            with state.credential_lock:
-                                save_report_key(profile["report_agent"]["provider"], body["report_key"])
-                        software["profiles"][name] = profile
-                        save_software(cfg_path, software, exists=exists)
+                        previous = software["profiles"].get(name, {})
+                        with _worker_password_updates(name, profile, previous, body.get("ssh_passwords", {})):
+                            if "report_key" in body:
+                                with state.credential_lock:
+                                    save_report_key(profile["report_agent"]["provider"], body["report_key"])
+                            software["profiles"][name] = profile
+                            save_software(cfg_path, software, exists=exists)
                         self._send_json(_profiles_payload(cfg_path, *_software_snapshot(cfg_path)))
                     return
 
@@ -872,15 +943,24 @@ def make_handler(state: UIState):
                         self._send_json({
                             "yaml": text, "config": config, "changes": changes,
                             "questions": questions, "check": check,
+                            "task_editor": _task_editor_data(config, state.config_path.parent),
                         })
                     finally:
                         state.config_assistant_lock.release()
                     return
                 if path == "/api/project-config/draft":
                     text, config = _config_draft(body)
-                    self._send_json({"yaml": text, "config": config})
+                    self._send_json({"yaml": text, "config": config,
+                                     "task_editor": _task_editor_data(config, state.config_path.parent)})
+                    return
+                if path == "/api/project-config/tasks":
+                    _, config = _config_draft(body)
+                    self._send_json(_task_editor_data(config, state.config_path.parent))
                     return
                 if path == "/api/project-config/check":
+                    if not self._local_origin() and state.config_path.is_file():
+                        if not self._allow_saved_ssh(load_mapping(state.config_path), body.get("profile")):
+                            return
                     result = _run_preflight(state.config_path, body.get("profile"))
                     self._send_json(result)
                     return
@@ -921,6 +1001,8 @@ def make_handler(state: UIState):
                             raise EvalError(f"Config file not found: {state.config_path}")
                         if body.get("revision", revision) != revision:
                             self._send_json({"error": "配置在启动评测前被修改，请重新加载后再试。"}, HTTPStatus.CONFLICT)
+                            return
+                        if not self._local_origin() and not self._allow_saved_ssh(_parse_config(text), body.get("profile")):
                             return
                         job = state.start_run(state.config_path, output_dir=out_dir, profile=body.get("profile"), config_yaml=text)
                     self._send_json(job.snapshot())

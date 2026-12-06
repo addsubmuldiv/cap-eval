@@ -422,6 +422,9 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     else:
         verifier_execution = execute(task["verifier"], task["verifier_files"], "verifier", timeout)
         verification = collect_verdict(verifier_execution, verdict_path)
+    if (sandbox or {}).get("_distributed") and verifier_execution["status"] == "start_error":
+        return {**result, "verdict": "infra_error", "reason": verifier_execution.get("reason"),
+                "verifier_execution": verifier_execution}
     if sandbox and execution.get("isolation") and verifier_execution.get("isolation"):
         isolation = {"engine": "docker", "image": sandbox["image"], "network": execution["isolation"]["network"],
                      "verifier": "separate-container", "home": "per-phase"}
@@ -469,6 +472,10 @@ def prepare_attempt(run_dir: Path, directory: Path, task: dict, plan: Plan, slot
     if suffix := candidate.get("prompt_suffix"):
         with prompt.open("a", encoding="utf-8") as stream:
             stream.write("\n" + suffix + "\n")
+    if task.get("distributed"):
+        with prompt.open("a", encoding="utf-8") as stream:
+            stream.write("\nFor this trial, use `capeval-job env` to inspect your training nodes. "
+                         "Submit a distributed command from the workspace with `capeval-job run -- COMMAND [ARGS...]`.\n")
     if name := candidate.get("workflow_input", {}).get("prompt_file"):
         target = paths["workspace"] / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -507,18 +514,26 @@ def benchflow_trial(manifest: dict, task: dict, candidate: dict, context: Execut
 
 
 def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, candidate: dict, jobs=1, progress=None,
-                *, lease=None) -> dict:
+                *, lease=None, distributed=None, allocation_error=None) -> dict:
     directory = attempt_path(run_dir, slot, number)
     directory.mkdir(parents=True)
     started_at = now()
     dispatching = False
     try:
+        if allocation_error is not None:
+            raise allocation_error
         if lease is not None:
             from ..sandbox.resource_pool import selected_sandbox, verify_visible
             sandbox = selected_sandbox(task["sandbox"], lease)
             verify_visible(lease, sandbox)
             task = {**task, "sandbox": sandbox}
+        if distributed is not None:
+            node_type = "simulated" if task["distributed"]["backend"] == "local-docker" else "SSH training"
+            task = {**task, "sandbox": {**task["sandbox"], "_distributed": distributed}}
+            write_text(directory / "distributed.log", f"[lease] Reserved {node_type} nodes: {', '.join(distributed.nodes)}\n")
         context = prepare_attempt(run_dir, directory, task, plan, slot, candidate, progress)
+        if distributed is not None and (prepare := getattr(distributed, "prepare", None)):
+            prepare(context)
         prompt_digest = file_digest(context.prompt)
         trial = benchflow_trial if task["backend"] == "benchflow" else command_trial
         dispatching = True
@@ -551,15 +566,33 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
     }
     if lease is not None:
         record["resource_allocation"] = lease.receipt()
+    if distributed is not None:
+        record["distributed_allocation"] = distributed.receipt()
+        try:
+            distributed.release()
+            status = f"Released all {node_type} nodes"
+        except (EvalError, OSError, subprocess.SubprocessError) as exc:
+            status = f"Distributed cleanup is pending: {exc}"
+            record.update(verdict="infra_error", reason=status)
+        with (directory / "distributed.log").open("a", encoding="utf-8") as stream:
+            stream.write(f"[lease] {status}\n")
+        if "distributed.log" not in record["evidence"]:
+            record["evidence"].append("distributed.log")
     write_json(directory / "record.json", record)
     return record
 
 
 def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(), jobs=1, progress=None,
-               resource_pool=None) -> None:
+               resource_pool=None, worker_connections=None) -> None:
     manifest = plan.manifest
     tasks = {task["id"]: task for task in manifest["tasks"]}
     candidates = {candidate["id"]: candidate for candidate in manifest["candidates"]}
+    blocked = []
+    distributed_tasks = any(task.get("distributed") for task in tasks.values())
+    if distributed_tasks:
+        from ..sandbox.distributed import recover, wait_for_group
+        recover(run_dir, worker_connections)
+
     def run_slot(slot):
         attempts = read_attempts(run_dir, manifest, slot, finalize_interrupted=True)
         if attempts and attempts[-1].verdict != "infra_error":
@@ -571,13 +604,38 @@ def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(),
         if retry_infra and attempts:
             allowance = max(allowance, 1)
         verdict = attempts[-1].verdict if attempts else "missing"
+        task = tasks[slot.task_id]
         for offset in range(allowance):
             if progress and number + offset > 1:
                 progress("retry", slot=slot)
-            result = run_attempt(run_dir, plan, slot, number + offset, tasks[slot.task_id],
-                                 candidates[slot.candidate_id], jobs, progress)
+            group = None
+            allocation_error = None
+            if spec := task.get("distributed"):
+                logical_nodes = spec["backend"] == "local-docker"
+                unit = "simulated node(s)" if logical_nodes else "SSH training node(s)"
+                try:
+                    group = wait_for_group(spec, run_dir, lambda: progress("waiting", slot=slot, cards=spec["nodes"],
+                                                                        resource_unit=unit) if progress else None,
+                                           connections=worker_connections)
+                except (EvalError, OSError, subprocess.SubprocessError) as exc:
+                    allocation_error = exc
+                if group is None and allocation_error is None:
+                    blocked.append({"task": slot.task_id, "candidate": slot.candidate_id, "repeat": slot.repeat,
+                                    "cards": spec["nodes"], "resource_unit": unit,
+                                    "reason": f"Could not reserve the complete training group before the deadline."})
+                    break
+            try:
+                result = run_attempt(run_dir, plan, slot, number + offset, task, candidates[slot.candidate_id],
+                                     jobs, progress, distributed=group, allocation_error=allocation_error)
+            except BaseException as error:
+                if group is not None and group.path.exists():
+                    try:
+                        group.release()
+                    except (EvalError, OSError, subprocess.SubprocessError) as cleanup_error:
+                        error.add_note(f"Distributed cleanup is pending: {cleanup_error}")
+                raise
             verdict = result["verdict"]
-            if verdict != "infra_error":
+            if verdict != "infra_error" or (group is not None and group.path.exists()):
                 break
         if progress:
             progress("slot_finished", verdict=verdict, reused=not allowance and bool(attempts))
@@ -593,7 +651,13 @@ def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(),
     if jobs == 1:
         for slot in pending:
             run_slot(slot)
-        return
+    else:
+        run_parallel_slots(pending, tasks, jobs, run_slot)
+    if distributed_tasks:
+        write_json(run_dir / "resource-wait.json", {"blocked": blocked})
+
+
+def run_parallel_slots(pending, tasks, jobs, run_slot):
     active = {}
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         while pending or active:

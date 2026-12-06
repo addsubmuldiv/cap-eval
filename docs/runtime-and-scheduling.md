@@ -110,3 +110,69 @@ resource_wait_seconds: 300
 - **只隔离真坏卡**：仅当设备探针确认硬件或驱动故障落在具体卡上时才隔离该卡；SSH 断网、缺镜像、验收报错等会按各自类型处理，不会误伤好卡。
 - **断线恢复与残留容器清理**：CapEval 会把每次分卡对应的机器和容器名记在 `resource-leases.json` 里。万一中途断线导致容器清理状态不明，终端会列出待确认的容器；恢复原 Docker 连接后，用同一配置和 `-o <run-dir>` 续跑，框架会自动核对宿主身份并回收残留容器。在确认容器彻底退出前，框架会保守保留占用状态，防止多任务抢卡冲突。
 - **跨运行可比性**：每次尝试都会记下实际执行的机器、卡号、驱动与镜像。如果两次运行换了机器或卡，`cap-eval compare` 会据此核对是否还满足正式对比条件。
+
+### SSH 多机训练
+
+在「管理 Profile」里选择 Docker 和「SSH 多机 Docker」，填写训练镜像和训练机器。每行一台，分别填 SSH 地址和用于训练通信的 IPv4。评测 Agent 容器使用本机 Linux/WSL 的 Docker，模型训练容器由 CapEval 在选中的远程执行机启动。各执行机需准备同一镜像及相应的 GPU/NPU 驱动。
+
+每台训练机器可直接填写 SSH 地址、端口、用户名和密码。Profile 保存机器信息和密码引用，CapEval 将密码单独保存在本机凭证目录。使用密码登录时，控制端需要安装 `cap-eval[ssh]`，并预先核对 SSH 主机密钥。可用 `CAP_EVAL_SSH_KNOWN_HOSTS` 指定控制端信任的 `known_hosts` 文件。已有 SSH 配置或密钥的机器可以选择对应的登录方式。
+
+```yaml
+runtime: docker
+machines: [local]
+image: evaluation-agent:v1
+resource_wait_seconds: 1800
+multinode:
+  backend: ssh-docker
+  worker_image: ascend-training:v1
+  rendezvous_port: 29400
+  workers:
+    - {ssh: "ssh://train-a", train_address: "10.20.0.11"}
+    - {ssh: "ssh://train-b", train_address: "10.20.0.12"}
+  mounts:
+    - {source: /shared/models, target: /models, readonly: true}
+  shm_size: 8g
+```
+
+在「编辑配置 → 题库与验收 → 单试次多机训练」选择「SSH 多机训练」，指定节点数、每节点卡数和卡型。等效的题目设置如下。
+
+```yaml
+distributed:
+  nodes: 2
+  devices_per_node: 8
+  accelerator: ascend  # NVIDIA GPU 使用 nvidia
+```
+
+只需要 CPU 的分布式任务可选择「仅 CPU」，对应 `accelerator: cpu` 和 `devices_per_node: 0`。这种试次仍整组申请远端节点和通信端口，训练容器不挂载加速卡。
+
+配置预检检查宿主机、镜像、设备类型和驱动。CapEval 整组租到卡和通信端口后，核对容器可见的设备并测试节点间的 TCP 双向连通。训练容器使用宿主网络，通信网卡和其他通信端口由集群配置提供。
+
+NVIDIA 多机训练容器通过 GPU UUID 接入已分配的卡。宿主机有 `/dev/infiniband/rdma_cm` 或 `/dev/infiniband/uverbs*` 字符设备时，CapEval 也将这些设备及其访问组传给训练容器，以供 InfiniBand 或 RoCE 使用。镜像需自带训练所需的 RDMA 用户态库。
+
+Workflow、Skill、裸 Agent 和脚本验收使用同一个 `capeval-job` 入口。运行时会提供 `MASTER_ADDR`、`MASTER_PORT`、`NODE_RANK` 以及 `CAP_EVAL_NODES` 和 `CAP_EVAL_DEVICES_PER_NODE`。各节点有独立的临时输出目录 `/output`，作业结束后归档节点日志并清理该目录。节点异常退出时，框架停止同一作业的其余训练容器。SSH 断开导致清理无法确认时，租约继续保留。恢复连接后用同一输出目录续跑，可核验远端 Docker 主机身份并回收旧容器和资源。
+
+### 单机模拟多节点试次
+
+在同一台 Linux 或 WSL Docker 宿主机上，可以用两个训练容器验证分布式作业的启动、日志和回收。每个逻辑节点有一个独占资源位。进程通过独立的 Docker 内部网络通信，模拟器不分配物理 GPU 或 NPU。
+
+网页上在「管理 Profile」中选择 Docker，打开「本机 Docker 多节点模拟」，填写训练容器镜像和训练节点池。候选 Agent 继续使用现有的 Docker 镜像，运行机使用 `local`。也可以直接写下面的 Profile 字段。镜像需已在本机准备好，使用相同 `workers` 名称的试次会竞争同一 Docker daemon 上的资源位。
+
+```yaml
+multinode:
+  backend: local-docker
+  worker_image: training-cpu:latest
+  workers: [sim-a, sim-b]
+```
+
+在「编辑配置 → 题库与验收 → 单试次多机训练」选择项目 Profile 和题目，再选择「本机多节点模拟」并填写节点数。界面将修改保存到 `eval.yaml` 的 `tasks.entries`，其中「单节点」会覆盖题目文件中的多机要求，「沿用题目文件」会移除项目中的覆盖。也可以在题目的 `task.yaml` 直接声明需要两个节点和每节点一个逻辑设备。
+
+```yaml
+distributed:
+  nodes: 2
+  devices_per_node: 1
+  accelerator: simulated
+```
+
+候选 Workflow、Skill、裸 Agent 和脚本验收均可以使用 `capeval-job env` 查看分配，或用 `capeval-job run -- python3 train.py` 提交作业。每个训练容器在 `/workspace` 读取同一份候选快照。入口脚本从 `CAP_EVAL_NODE_INDEX`、`CAP_EVAL_NODES` 和 `CAP_EVAL_RENDEZVOUS` 获取节点序号、规模和集合端点。训练输出按节点写入试次的 `distributed.log`，网页实时日志也会显示该文件。
+
+有节点异常退出时，框架会停止同一作业的其他容器。候选和独立验收结束后归还整组资源位。中断时，原输出目录保留租约日志，续跑先清理原作业。等不到整组节点的试次保留为等待资源，等齐以后可用同一输出目录继续运行。

@@ -110,7 +110,10 @@ def scan_tasks(config, base, check, *, unified=False, collection=None):
         try:
             if unified and override.get("backend") == "benchflow" and "verifier_timeout_seconds" in override:
                 raise EvalError(f"{key}.verifier_timeout_seconds is not supported by BenchFlow; configure the native task verifier timeout in its package.")
-            budget = {name: bounded_int(override.get(name, defaults.get(name, value)), name, int(name != "cards"))
+            if override.get("distributed") is not None and override.get("cards", 0):
+                raise EvalError(f"{key}: use distributed.devices_per_node to set the card count for a multinode task")
+            budget = {name: bounded_int(override.get(name, 0 if name == "cards" and override.get("distributed") is not None
+                                                    else defaults.get(name, value)), name, int(name != "cards"))
                       for name, value in BUDGETS.items()}
             if "prompt" in override:
                 prompt = existing_path(override["prompt"], base, f"{key}.prompt")
@@ -120,6 +123,8 @@ def scan_tasks(config, base, check, *, unified=False, collection=None):
                 raise EvalError(f"Missing {path / 'prompt.md' if path else 'prompt'}. Set {key}.prompt to an existing file or add prompt.md to the task directory.")
             check.tasks.append({"id": identifier, **budget})
             task = {"id": identifier, "prompt": str(prompt), "resources": override.get("resources", [])}
+            if override.get("distributed") is not None:
+                task["distributed"] = override["distributed"]
             if budget["cards"]:
                 task["cards"] = budget["cards"]
             workspace = path / "workspace" if path else None
@@ -270,6 +275,31 @@ def inspect_image(image, frozen):
     if (frozen is not None or target.startswith("sha256:")) and target != image_id:
         raise EvalError(f"Docker resolved the immutable image to a different ID: {target}")
     return image_id
+
+
+def resolve_distributed(config, tasks, sandbox, check, existing, *, dynamic, connections):
+    from ..sandbox.distributed import compile_group
+
+    previous = {row["id"]: row.get("distributed", {}) for row in (existing or {}).get("tasks", [])}
+    for task in tasks:
+        if "distributed" not in task:
+            continue
+        control = task.get("sandbox", sandbox)
+        try:
+            if not config.get("multinode"):
+                raise EvalError("Select a Profile with multinode configured")
+            if dynamic or sys.platform != "linux" or not control or control.get("host", "local") != "local" or control.get("devices"):
+                raise EvalError("Multinode training needs a local Linux/WSL Docker controller; use machines: [local] and put the training hosts in multinode.workers")
+            if task.get("backend") == "benchflow" or task.get("adapter") or config.get("adapter"):
+                raise EvalError("distributed requires CapEval's Docker command runtime")
+            frozen = previous.get(task["id"], {}).get("worker_image")
+            wait = bounded_int(config.get("resource_wait_seconds", 300), "resource_wait_seconds")
+            task["distributed"] = compile_group(config["multinode"], task["distributed"], wait,
+                                                 lambda image: inspect_image(image, frozen), frozen_image=frozen,
+                                                 connections=connections)
+            next(row for row in check.tasks if row["id"] == task["id"])["distributed"] = task["distributed"]
+        except (EvalError, OSError) as error:
+            check.issue(f"tasks/{task['id']}.distributed", error)
 
 
 def resolve_runtime(config, check, existing, *, connections, dynamic, tasks=()):
@@ -1105,7 +1135,7 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
             check.issue("config", error)
         return check
     unified = is_unified(config)
-    allowed = PROJECT_FIELDS | INTERNAL_PROFILE_FIELDS if unified else COMPACT_FIELDS
+    allowed = PROJECT_FIELDS | INTERNAL_PROFILE_FIELDS if unified else COMPACT_FIELDS | {"multinode"}
     unknown = sorted(config.keys() - allowed)
     if unknown:
         suggestions = [f"{key} -> {match[0]}" for key in unknown
@@ -1137,6 +1167,7 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
         sandbox, image_refs = resolve_static_runtime(config, tasks, check, existing)
     else:
         sandbox = resolve_runtime(config, check, existing, connections=connections or {}, dynamic=dynamic, tasks=tasks)
+    resolve_distributed(config, tasks, sandbox, check, existing, dynamic=dynamic, connections=connections)
     if any(t.get("backend") == "benchflow" for t in tasks) and (sandbox or dynamic or config.get("image")):
         check.issue("tasks", "BenchFlow uses its native execution environment; omit CapEval Docker/machine/card settings.")
     needs_harness = bool(config.get("skills")) or config.get("baseline") is True

@@ -500,6 +500,14 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             else:
                 create += bind(context.workspace, WORK, writable=phase == "candidate") + bind(stage, OUTPUT, writable=True)
                 create += mounts
+                if (group := sandbox.get("_distributed")) is not None:
+                    from .distributed import BROKER_PATH, CLIENT_PATH, training_broker
+                    endpoint, _ = stack.enter_context(training_broker(group, context, phase, timeout))
+                    client = entries / "capeval-job"
+                    client.write_text(Path(__file__).with_name("job_client.py").read_text(encoding="utf-8"),
+                                      encoding="utf-8", newline="\n")
+                    client.chmod(0o555)
+                    create += bind(endpoint, BROKER_PATH) + bind(client, CLIENT_PATH)
                 for source, target in files.values():
                     create += bind(source, target)
                 if model_phase:

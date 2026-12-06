@@ -226,7 +226,7 @@ def resolved_ssh_options(host):
 
 
 @contextmanager
-def password_session(host):
+def password_session(host, *, saved_password=None):
     try:
         import paramiko
     except ImportError as error:
@@ -242,6 +242,12 @@ def password_session(host):
     endpoint = f"[{key_name}]:{port}" if port != 22 else key_name
     client = paramiko.SSHClient()
     client.load_system_host_keys()
+    extra_keys = os.environ.get("CAP_EVAL_SSH_KNOWN_HOSTS")
+    if extra_keys:
+        path = Path(extra_keys).expanduser()
+        if not path.is_file():
+            raise EvalError("CAP_EVAL_SSH_KNOWN_HOSTS must name an existing trusted known_hosts file.")
+        client.load_host_keys(str(path))
     for field in ("userknownhostsfile", "globalknownhostsfile"):
         for name in shlex.split(options.get(field, ""), posix=False):
             file = Path(name.strip('"')).expanduser()
@@ -278,7 +284,8 @@ def password_session(host):
                 sock = stack.enter_context(proxy_socket(command))
             elif key_name != hostname:
                 sock = stack.enter_context(socket.create_connection((hostname, port), timeout=12))
-            password = getpass.getpass(f"SSH password for {username}@{hostname}: ")
+            password = (getpass.getpass(f"SSH password for {username}@{hostname}: ")
+                        if saved_password is None else saved_password)
             try:
                 client.connect(hostname=key_name, port=port, username=username, password=password, sock=sock,
                                timeout=12, auth_timeout=12, banner_timeout=12, allow_agent=False, look_for_keys=False)

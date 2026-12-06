@@ -128,7 +128,7 @@ if action == 'docker-create':
     sys.stderr.buffer.write(stderr)
     raise SystemExit(client.returncode)
 
-if action not in ('acquire', 'release'):
+if action not in ('acquire', 'acquire-required', 'release'):
     raise RuntimeError('unknown CapEval lease operation')
 count, *ordered = args
 if action == 'release':
@@ -159,7 +159,7 @@ if action == 'release':
 else:
     available = {identity: fd for identity, fd, previous in locks if not previous}
     chosen = [identity for identity in ordered if identity in available][:int(count)]
-    if len(chosen) != int(count):
+    if len(chosen) != int(count) or (action == 'acquire-required' and ordered[0] not in chosen):
         print('BUSY')
         sys.exit(0)
     for identity in chosen:
@@ -319,7 +319,59 @@ def nvidia_cards(inventory, processes):
     return tuple(cards) if len({card.key for card in cards}) == len(cards) else ()
 
 
+def ascend_slot_cards(inventory, mapping):
+    """Parse npu-smi's slot-based physical map and per-NPU process table."""
+    listed = {}
+    for line in mapping.splitlines():
+        match = re.fullmatch(r"\s*(\d+)\s+\d+\s+(\d+)\s+(\d+)\s+(\S.*?)\s*", line)
+        if not match:
+            continue
+        npu, chip, physical, name = match.groups()
+        group = (int(npu), int(chip))
+        if group in listed:
+            return ()
+        listed[group] = (int(physical), name)
+    if len({physical for physical, _ in listed.values()}) != len(listed):
+        return ()
+
+    health, utilization = {}, {}
+    idle, busy = set(), set()
+    in_process_table = False
+    npu = None
+    for line in inventory.splitlines():
+        columns = [part.strip() for part in line.strip().strip("|").split("|")]
+        first = columns[0]
+        if columns[:2] == ["NPU ID", "Process id"]:
+            in_process_table = True
+        if in_process_table:
+            if no_processes := re.fullmatch(r"No running processes found in NPU\s+(\d+)", first, re.I):
+                idle.add(int(no_processes[1]))
+            elif re.fullmatch(r"\d+(?:\s+\d+)?", first) and len(columns) > 1 and columns[1].isdecimal():
+                busy.add(int(first.split()[0]))
+        elif len(columns) >= 3 and first.isdecimal() and columns[1]:
+            npu = int(first)
+            health[npu] = columns[2]
+        elif (npu is not None and len(columns) >= 4 and not first
+              and re.match(r"\d+\s", columns[3])):
+            utilization[npu] = int(columns[3].split()[0])
+    driver = next(iter(re.findall(r"\bnpu-smi\s+([\w.]+)", inventory)), "unknown")
+    cards = []
+    for (npu, _), (physical, name) in listed.items():
+        state = "unknown"
+        if health.get(npu) == "OK":
+            if npu in busy or utilization.get(npu, 0) > 0:
+                state = "busy"
+            elif npu in idle and utilization.get(npu) == 0:
+                state = "free"
+        elif health.get(npu) in ("ALARM", "CRITICAL"):
+            state = "fault"
+        cards.append(Card("ascend", f"phy-{physical}", physical, name, driver, state))
+    return tuple(sorted(cards, key=lambda card: card.index))
+
+
 def ascend_cards(inventory, mapping):
+    if "Slot ID" in mapping and "Chip Phy-ID" in mapping:
+        return ascend_slot_cards(inventory, mapping)
     listed = {}
     for line in mapping.splitlines():
         match = re.match(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S.*?)\s*$", line)
@@ -454,15 +506,20 @@ def lease_command(host, action, identity, token, args, *, timeout, env=None):
     return host.command(command, timeout=timeout, env=env) if env is not None else host.command(command, timeout=timeout)
 
 
-def try_lease(host, cards, count, token, identity, *, timeout=15):
-    output = lease_command(host, "acquire", identity, token, (str(count), *(card.key for card in cards)),
+def try_lease(host, cards, count, token, identity, *, timeout=15, required=None):
+    keys = [card.key for card in cards]
+    if required is not None:
+        keys.remove(required)
+        keys.insert(0, required)
+    action = "acquire-required" if required is not None else "acquire"
+    output = lease_command(host, action, identity, token, (str(count), *keys),
                            timeout=timeout)
     if output == "BUSY":
         return None
     claimed = json.loads(output)
     index = {card.key: card for card in cards}
     if (not isinstance(claimed, list) or not all(isinstance(item, str) for item in claimed)
-            or len(set(claimed)) != count or not set(claimed).issubset(index)):
+            or len(set(claimed)) != count or not set(claimed).issubset(index) or (required is not None and required not in claimed)):
         raise EvalError("The host returned an invalid device lease.")
     return Lease(host, tuple(index[key] for key in claimed), token, identity)
 
@@ -477,6 +534,39 @@ def allocated_keys(host, *, deadline=None):
     containers = host.docker(("ps", "-a", "--filter", "label=capeval.cards", "--format", '{{.Label "capeval.cards"}}'),
                              timeout=remaining(deadline, 12))
     return {key for line in containers.splitlines() for key in line.split(",") if key}
+
+
+def ascend_device_paths(host, indexes):
+    cards = [f"/dev/davinci{index}" for index in indexes]
+    # Driver control/transport nodes may be absent, single nodes, or groups of
+    # character devices. Add only those present and never enumerate other NPUs.
+    controls = ("/dev/davinci_manager", "/dev/hisi_hdc", "/dev/devmm_svm", "/dev/hisi_soc_cache_mgmt")
+    probe = """
+import json, pathlib, sys
+paths = [pathlib.Path(path) for path in sys.argv[1:]]
+for root in (pathlib.Path('/dev/ummu'), pathlib.Path('/dev/uburma')):
+    if not root.is_symlink():
+        paths.extend(sorted(root.glob('*')) if root.is_dir() else [root])
+print(json.dumps([str(path) for path in paths if not path.is_symlink() and path.is_char_device()]))
+"""
+    devices = json.loads(host.command(("python3", "-I", "-c", probe, *cards, *controls)))
+    if not all(card in devices for card in cards):
+        raise EvalError("The host does not expose every assigned Ascend device node.")
+    return devices
+
+
+def infiniband_device_paths(host):
+    discover = """
+import json, pathlib
+root = pathlib.Path('/dev/infiniband')
+devices = []
+if not root.is_symlink():
+    paths = [root / 'rdma_cm']
+    paths.extend(path for path in sorted(root.glob('uverbs*')) if path.name[6:].isdigit())
+    devices = [str(path) for path in paths if not path.is_symlink() and path.is_char_device()]
+print(json.dumps(devices))
+"""
+    return json.loads(host.command(("python3", "-I", "-c", discover)))
 
 
 def selected_sandbox(sandbox, lease):
@@ -494,9 +584,7 @@ def selected_sandbox(sandbox, lease):
         env["NVIDIA_VISIBLE_DEVICES"] = ",".join(gpu_ids)
     else:
         indexes = [str(card.index) for card in lease.cards]
-        required = ("/dev/davinci_manager", "/dev/devmm_svm", "/dev/hisi_hdc")
-        nodes = [f"/dev/davinci{index}" for index in indexes] + list(required)
-        selected["devices"] = nodes
+        selected["devices"] = ascend_device_paths(lease.host, indexes)
         selected["device_groups"] = "auto"
         env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(indexes)
     return selected
@@ -531,10 +619,12 @@ def verify_visible(lease, sandbox):
         options.extend(bind(mount["source"], mount["target"]))
     env = {"HOME": "/tmp", **sandbox["env"]}
 
-    def probe(script, *args, env):
+    def probe(script, *args, env, timeout=20):
         env_flags = [flag for key, value in env.items() for flag in ("--env", f"{key}={value}")]
         entrypoint, *command = apply_init_shell(["python3", "-I", "-c", script, *args], sandbox.get("init_shell"))
-        return lease.host.probe_container(sandbox["image"], [*options, *env_flags], entrypoint, command, lease=lease)
+        return lease.host.probe_container(
+            sandbox["image"], [*options, *env_flags], entrypoint, command, timeout=timeout, lease=lease,
+        )
 
     if lease.cards[0].vendor == "nvidia":
         expected = {card.identity.lower() for card in lease.cards}
@@ -544,7 +634,7 @@ def verify_visible(lease, sandbox):
         lease.visibility = {"CUDA_VISIBLE_DEVICES": sandbox["env"]["CUDA_VISIBLE_DEVICES"]}
     else:
         def inspect_mapping(operation, runtime_env):
-            found = probe(ASCEND_PROBE, str(len(lease.cards)), operation, env=runtime_env)
+            found = probe(ASCEND_PROBE, str(len(lease.cards)), operation, env=runtime_env, timeout=60)
             prefix = "CAPEVAL_ASCEND_MAPPING="
             receipts = [line[len(prefix):] for line in found.splitlines() if line.startswith(prefix)]
             return json.loads(receipts[0]) if len(receipts) == 1 else None

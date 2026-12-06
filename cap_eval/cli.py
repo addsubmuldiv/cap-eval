@@ -185,6 +185,12 @@ def machine_connections(config, stack, *, include_report_agent=True):
             connections[address] = stack.enter_context(host.session(interactive=sys.stdin.isatty()))
         except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
             connections[address] = error
+    workers = config.get("multinode", {}).get("workers", ())
+    for worker in workers:
+        if isinstance(worker, dict) and "ssh_credential_ref" in worker:
+            from .sandbox.worker_ssh import SavedWorkerSSH
+            key = (worker["ssh"], worker["ssh_credential_ref"])
+            connections[key] = stack.enter_context(SavedWorkerSSH(worker))
     return connections
 
 
@@ -251,6 +257,10 @@ def display_check(result, *, json_output=False, only=()):
             print("TASK | CARDS / RESOURCES | CANDIDATE TIMEOUT | VERIFIER TIMEOUT | VERIFIER")
         for row in result.tasks:
             resources = row.get("cards") or ", ".join(row.get("resources") or []) or "—"
+            if spec := row.get("distributed"):
+                kind = "simulated nodes" if spec["backend"] == "local-docker" else "SSH nodes"
+                devices = "CPU only" if spec["accelerator"] == "cpu" else f"{spec['devices_per_node']} {spec['accelerator']} devices"
+                resources = f"{spec['nodes']} {kind} × {devices}"
             verifier = row.get("verifier") or "—"
             if not result.reviewer and (review := row.get("reviewer")):
                 verifier += f" (model: {review['model']}, billing: {reviewer_billing(review)})"
@@ -435,7 +445,7 @@ def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
         jobs = args.jobs or (len(check.hosts) if resources is not None else 1)
         print("Plan: " + scale_text(plan_scale(plan.manifest, args.only)) + f"; output: {run_dir}", file=sys.stderr)
         try:
-            return execute_plan(args, plan, run_dir, jobs, resources)
+            return execute_plan(args, plan, run_dir, jobs, resources, worker_connections=connections)
         except KeyboardInterrupt:
             if (run_dir / "manifest.json").is_file():
                 print(f'Resume with the same evaluation configuration and options, using -o "{run_dir}".', file=sys.stderr)
@@ -528,7 +538,7 @@ def result_summary_text(row):
             f"{row['infra_error_runs']} infra errors, {row['missing_runs']} missing")
 
 
-def execute_plan(args, plan, run_dir, jobs, resource_pool):
+def execute_plan(args, plan, run_dir, jobs, resource_pool, *, worker_connections=None):
     unknown = set(args.only) - {c["id"] for c in plan.manifest["candidates"]}
     if unknown:
         raise EvalError(f"Unknown --only candidate: {', '.join(sorted(unknown))}")
@@ -555,11 +565,12 @@ def execute_plan(args, plan, run_dir, jobs, resource_pool):
             write_json(scope_path, {"manifest_fingerprint": plan.manifest["fingerprint"], "selected": sorted(selected)})
             progress = TerminalProgress(sys.stderr) if sys.stderr.isatty() else None
             run_trials(run_dir, plan, retry_infra=args.retry_infra, only=set(args.only), jobs=jobs, progress=progress,
-                       resource_pool=resource_pool)
+                       resource_pool=resource_pool, worker_connections=worker_connections)
             if resource_pool is not None:
                 for blocked in read_json(run_dir / "resource-wait.json")["blocked"]:
+                    unit = blocked.get("resource_unit", "card(s)")
                     print(f"cap-eval: {blocked['task']}/{blocked['candidate']} #{blocked['repeat']} "
-                          f"waited for {blocked['cards']} card(s): {blocked['reason']}", file=sys.stderr)
+                          f"waited for {blocked['cards']} {unit}: {blocked['reason']}", file=sys.stderr)
                 if resource_pool.reservations:
                     print(f"cap-eval: {len(resource_pool.reservations)} lease(s) need host-side cleanup. "
                           "Resume this run when the hosts can confirm container cleanup.", file=sys.stderr)

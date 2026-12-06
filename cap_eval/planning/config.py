@@ -396,6 +396,8 @@ def load_tasks(config: dict, config_dir: Path, sources: dict, *, compact=False, 
                     task[key] = bounded_int(entry[key], f"{prefix} {key}")
             if "cards" in entry:
                 task["cards"] = bounded_int(entry["cards"], f"{prefix} cards", 0)
+            if "distributed" in entry:
+                task["distributed"] = entry["distributed"]
         sandbox = entry.get("sandbox", suite.get("sandbox", config.get("sandbox")))
         if sandbox is not None:
             if backend != "command":

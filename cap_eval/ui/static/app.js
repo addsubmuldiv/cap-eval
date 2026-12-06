@@ -4,6 +4,9 @@
     configData: null,
     formBase: {},
     formValues: {},
+    taskEditor: { tasks: [], issues: [], editable: false },
+    taskEditorRequest: 0,
+    distributedEdits: new Map(),
     editMode: "form",
     configBusy: false,
     configAssistantBusy: false,
@@ -217,6 +220,8 @@
     $("#env-keys-strip").innerHTML = Object.entries(data.env_keys || {})
       .map(([k, ok]) => `<span class="env-pill ${ok ? "ready" : ""}">${esc(k)}: ${ok ? "已就绪" : "未设置"}</span>`)
       .join("");
+    renderProjectProfile();
+    renderDistributedPool();
   }
 
   const profileBudgetControls = {
@@ -226,6 +231,7 @@
   };
   const profileCommonKeys = [
     "runtime", "credential_mode", "trusted_local_subscription", "harness", "model", "image", "machines", "defaults", "report_agent",
+    "multinode", "resource_wait_seconds",
   ];
   const reportProviders = {
     codex: [
@@ -299,6 +305,23 @@
     $("#profile-docker-options").classList.toggle("hidden", !docker);
     $("#profile-local-options").classList.toggle("hidden", docker || credentials.value !== "auto");
     $("#profile-image").required = docker;
+    const backend = docker ? $("#profile-distributed-backend").value : "";
+    const ssh = backend === "ssh-docker";
+    const simulation = backend === "local-docker";
+    $("#profile-distributed-options").classList.toggle("hidden", !backend);
+    $("#profile-simulated-workers").classList.toggle("hidden", !simulation);
+    for (const selector of ["#profile-ssh-workers-field", "#profile-rendezvous-field", "#profile-ssh-worker-settings"]) {
+      $(selector).classList.toggle("hidden", !ssh);
+    }
+    if (ssh && !$("#profile-ssh-workers").children.length) addTrainingWorker();
+    for (const [selector, active] of [["#profile-worker-image", Boolean(backend)], ["#profile-workers", simulation]]) {
+      $(selector).disabled = !active;
+      $(selector).required = active;
+    }
+    for (const selector of ["#profile-rendezvous", "#profile-worker-mounts", "#profile-worker-shm", "#profile-worker-init"]) {
+      $(selector).disabled = !ssh;
+    }
+    $("#profile-resource-wait").disabled = !docker;
   }
 
   function syncReportEditor() {
@@ -393,6 +416,19 @@
     $("#profile-trust-subscription").checked = profile.trusted_local_subscription === true;
     $("#profile-image").value = profile.image || "";
     $("#profile-machines").value = (Array.isArray(profile.machines) ? profile.machines : []).join("\n");
+    $("#profile-distributed-backend").value = profile.multinode?.backend || "";
+    $("#profile-worker-image").value = profile.multinode?.worker_image || "";
+    const pool = profile.multinode;
+    $("#profile-workers").value = pool?.backend === "local-docker" ? pool.workers.join("\n") : "";
+    $("#profile-ssh-workers").replaceChildren();
+    if (pool?.backend === "ssh-docker") {
+      for (const worker of pool.workers) addTrainingWorker(worker);
+    }
+    $("#profile-rendezvous").value = pool?.rendezvous_port ?? "";
+    $("#profile-worker-mounts").value = (pool?.mounts || []).map(mount => `${mount.source} → ${mount.target}`).join("\n");
+    $("#profile-worker-shm").value = pool?.shm_size || "";
+    $("#profile-worker-init").value = pool?.init_shell || "";
+    $("#profile-resource-wait").value = profile.resource_wait_seconds ?? "";
     $("#profile-harness").value = profile.harness || "auto";
     $("#profile-model").value = profile.model || "";
     for (const [key, selector] of Object.entries(profileBudgetControls)) {
@@ -426,6 +462,8 @@
       fields.image = $("#profile-image").value.trim();
       const machines = $("#profile-machines").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
       if (machines.length) fields.machines = machines;
+      const pool = readTrainingPool();
+      if (pool) fields.multinode = pool;
     } else if (fields.credential_mode === "auto") {
       fields.trusted_local_subscription = $("#profile-trust-subscription").checked;
     }
@@ -437,7 +475,80 @@
     if (Object.keys(defaults).length) fields.defaults = defaults;
     const report = readReportFields();
     if (report) fields.report_agent = report;
+    const wait = $("#profile-resource-wait").value;
+    if (wait !== "") fields.resource_wait_seconds = Number(wait);
     return fields;
+  }
+
+  function readTrainingPool() {
+    const backend = $("#profile-distributed-backend").value;
+    if (!backend) return undefined;
+    const lines = selector => $(selector).value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const pool = { backend, worker_image: $("#profile-worker-image").value.trim() };
+    if (backend === "local-docker") return { ...pool, workers: lines("#profile-workers") };
+    pool.workers = trainingWorkerDrafts().map(({ worker }) => worker);
+    const port = $("#profile-rendezvous").value;
+    if (port !== "") pool.rendezvous_port = Number(port);
+    const mounts = lines("#profile-worker-mounts");
+    if (mounts.length) pool.mounts = mounts.map(line => {
+      const [source, ...target] = line.split(/\s*(?:→|->)\s*/);
+      return { source, target: target.join(" → "), readonly: true };
+    });
+    const shm = $("#profile-worker-shm").value.trim();
+    const init = $("#profile-worker-init").value.trim();
+    if (shm) pool.shm_size = shm;
+    if (init) pool.init_shell = init;
+    return pool;
+  }
+
+  function workerControl(row, name) {
+    return row.querySelector(`[data-worker="${name}"]`);
+  }
+
+  function workerAddress(row) {
+    const user = workerControl(row, "user").value.trim();
+    const host = workerControl(row, "host").value.trim();
+    const port = Number(workerControl(row, "port").value || 22);
+    const endpoint = `ssh://${user ? `${user}@` : ""}${host}${port === 22 ? "" : `:${port}`}`;
+    return endpoint === row.dataset.canonicalSsh ? row.dataset.originalSsh : endpoint;
+  }
+
+  function addTrainingWorker(worker) {
+    const row = $("#ssh-worker-template").content.firstElementChild.cloneNode(true);
+    if (worker) {
+      const url = new URL(worker.ssh);
+      for (const [key, value] of [["host", url.hostname], ["user", url.username], ["port", url.port], ["training", worker.train_address]]) {
+        workerControl(row, key).value = value;
+      }
+      row.dataset.canonicalSsh = workerAddress(row);
+      row.dataset.originalSsh = worker.ssh;
+      row.dataset.credentialRef = worker.ssh_credential_ref || "";
+      workerControl(row, "auth").value = worker.ssh_credential_ref ? "password" : "key";
+    }
+    function syncPassword() {
+      const password = workerControl(row, "auth").value === "password";
+      const input = workerControl(row, "password");
+      row.querySelector("[data-worker-password-field]").classList.toggle("hidden", !password);
+      input.disabled = !password;
+      input.placeholder = row.dataset.credentialRef && workerAddress(row) === row.dataset.originalSsh
+        ? "已保存，留空继续使用" : "填写这台机器的登录密码";
+    }
+    row.addEventListener("input", syncPassword);
+    row.addEventListener("change", syncPassword);
+    row.querySelector("[data-remove-worker]").addEventListener("click", () => row.remove());
+    syncPassword();
+    $("#profile-ssh-workers").append(row);
+    return row;
+  }
+
+  function trainingWorkerDrafts() {
+    return [...$("#profile-ssh-workers").children].map(row => {
+      const ssh = workerAddress(row);
+      const worker = { ssh, train_address: workerControl(row, "training").value.trim() };
+      const needsPassword = workerControl(row, "auth").value === "password";
+      if (needsPassword && ssh === row.dataset.originalSsh && row.dataset.credentialRef) worker.ssh_credential_ref = row.dataset.credentialRef;
+      return { row, worker, needsPassword, password: needsPassword ? workerControl(row, "password").value : "" };
+    });
   }
 
   function editedProfileFields(name) {
@@ -469,7 +580,7 @@
       await loadProfiles();
       if (!state.profileCatalog.profile_extras) throw new Error("请重启 CapEval Web 服务后再编辑 Profile。");
       profileModelCatalog = undefined;
-      const projectProfile = state.configData?.config?.profile;
+      const projectProfile = $("#cfg-project-profile").value;
       selectProfileForEditing(typeof projectProfile === "string" && Object.hasOwn(state.profileCatalog.profiles, projectProfile)
         ? projectProfile : state.profileCatalog.default_profile);
       showProfileKeyStatus(state.profileCatalog.env_keys?.OPENAI_API_KEY ? "已配置。填写新密钥可替换。" : "未配置");
@@ -489,6 +600,33 @@
     const name = $("#profile-name").value.trim();
     const target = $("#profile-edit-target").value;
     const fields = editedProfileFields(target);
+    let workerPasswords = {};
+    if (fields.multinode?.backend === "local-docker") {
+      const workers = fields.multinode.workers;
+      if (workers.length < 2 || new Set(workers).size !== workers.length ||
+          workers.some(node => !/^[a-z0-9][a-z0-9-]{0,62}$/.test(node))) {
+        showProfileMessage("请填写至少两个不同的训练节点名。只允许小写字母、数字和连字符，且以字母或数字开头。", true);
+        $("#profile-workers").focus();
+        return;
+      }
+    }
+    if (fields.multinode?.backend === "ssh-docker") {
+      const workers = fields.multinode.workers;
+      const drafts = trainingWorkerDrafts();
+      if (workers.length < 2 || drafts.some(({ row, worker }) => !workerControl(row, "host").value.trim() ||
+          !/^\d{1,3}(\.\d{1,3}){3}$/.test(worker.train_address))) {
+        showProfileMessage("请至少配置两台训练机器，并填写每台机器的 SSH 地址和训练网 IPv4。", true);
+        return;
+      }
+      const missing = drafts.find(({ row, needsPassword, password, worker }) => needsPassword &&
+        (!workerControl(row, "user").value.trim() || (!password && !worker.ssh_credential_ref)));
+      if (missing) {
+        showProfileMessage("使用密码登录的机器需要填写 SSH 用户名和密码。", true);
+        workerControl(missing.row, "password").focus();
+        return;
+      }
+      workerPasswords = Object.fromEntries(drafts.filter(draft => draft.password).map(draft => [draft.worker.ssh, draft.password]));
+    }
     const editors = [$("#profile-form > .profile-fields"), $("#profile-advanced"), $("#profile-report-editor")];
     button.disabled = $("#btn-close-profiles").disabled = true;
     editors.forEach(editor => { editor.inert = true; });
@@ -499,6 +637,7 @@
         revision: state.profileCatalog.revision,
         fields,
         extras_yaml: $("#profile-extras").value,
+        ...(Object.keys(workerPasswords).length ? { ssh_passwords: workerPasswords } : {}),
         ...(fields.report_agent?.credential_mode === "api" && $("#profile-report-key").value
           ? { report_key: $("#profile-report-key").value } : {}),
       }) });
@@ -547,7 +686,7 @@
 
   // ---------- Config Editor ----------
   const candidateSources = new WeakMap();
-  const configFieldIds = ["cfg-tasks-dir", "cfg-reference", "cfg-verifier-kind", "cfg-verifier-target",
+  const configFieldIds = ["cfg-tasks-dir", "cfg-reference", "cfg-verifier-kind", "cfg-verifier-target", "cfg-project-profile",
     "cfg-repeats", "cfg-timeout", "cfg-vtimeout", "cfg-cards", "cfg-pricing", "cfg-image"];
   const copyConfig = value => JSON.parse(JSON.stringify(value));
 
@@ -565,7 +704,7 @@
   function loadConfigIntoEditor(data) {
     state.configData = data;
     $("#yaml-editor").value = data.yaml || "";
-    populateFormFromConfig(data.config || {});
+    populateFormFromConfig(data.config || {}, data.task_editor);
   }
 
   function setSelectValue(selector, value) {
@@ -579,7 +718,7 @@
     control.value = value;
   }
 
-  function populateFormFromConfig(cfg) {
+  function populateFormFromConfig(cfg, taskEditor) {
     state.formBase = cfg;
     const cands = Array.isArray(cfg.candidates) ? cfg.candidates : [];
     renderCandidates(cands);
@@ -598,7 +737,185 @@
     $("#cfg-cards").value = defs.cards ?? 0;
     setSelectValue("#cfg-pricing", cfg.pricing || "official");
     $("#cfg-image").value = cfg.image || "";
+    renderProjectProfile(cfg.profile || "default");
     state.formValues = Object.fromEntries(configFieldIds.map(id => [id, $("#" + id).value]));
+    state.taskEditorRequest += 1;
+    state.distributedEdits.clear();
+    state.taskEditor = taskEditor || { tasks: [], issues: [], editable: false };
+    $("#btn-refresh-distributed-tasks").disabled = false;
+    renderDistributedTasks();
+    renderDistributedPool();
+  }
+
+  function renderProjectProfile(preferred) {
+    const select = $("#cfg-project-profile");
+    const catalog = state.profileCatalog;
+    const value = preferred ?? (select.value || "default");
+    const defaultLabel = catalog ? `跟随全局默认（${catalog.default_profile}）` : "跟随全局默认";
+    select.innerHTML = `<option value="default">${esc(defaultLabel)}</option><option value="none">不使用 Profile</option>` +
+      profileOptions(catalog?.profiles || {});
+    setSelectValue("#cfg-project-profile", value);
+    select.disabled = Array.isArray(state.formBase.tasks);
+  }
+
+  function activeDistributedPool() {
+    const catalog = state.profileCatalog;
+    if (!catalog) return {};
+    const configured = $("#cfg-project-profile").value;
+    const name = configured && configured !== "default" ? configured : catalog.default_profile;
+    return { name, pool: Object.hasOwn(catalog.profiles, name) ? catalog.profiles[name].multinode : undefined };
+  }
+
+  function renderDistributedPool() {
+    const { name, pool } = activeDistributedPool();
+    $("#cfg-distributed-pool").textContent = pool
+      ? `Profile ${name} 配置了 ${pool.workers.length} ${pool.backend === "ssh-docker" ? "台 SSH 训练机器" : "个本机模拟节点"}。`
+      : "在「管理 Profile」里选择 SSH 多机 Docker 或本机模拟，再填写训练节点池。";
+    renderDistributedStatus();
+  }
+
+  function distributedSetting(task, includeEdits = true) {
+    const draft = state.distributedEdits.get(task.id);
+    if (includeEdits && draft) return draft;
+    const entry = state.formBase.tasks?.entries?.[task.id];
+    const demand = entry?.distributed ?? task.inherited_distributed;
+    const mode = entry && Object.hasOwn(entry, "distributed")
+      ? (entry.distributed === null ? "single" : demand?.accelerator === "simulated" ? "simulated" : "ssh") : "inherit";
+    return { mode, nodes: String(demand?.nodes ?? 2), devices: String(demand?.accelerator === "simulated" ? 8 : demand?.devices_per_node ?? 8),
+      accelerator: ["nvidia", "cpu"].includes(demand?.accelerator) ? demand.accelerator : "ascend" };
+  }
+
+  function selectedDistributedTask() {
+    return state.taskEditor.tasks.find(task => task.id === $("#cfg-distributed-task").value);
+  }
+
+  function renderDistributedTasks() {
+    const select = $("#cfg-distributed-task");
+    const previous = select.value;
+    select.replaceChildren(...state.taskEditor.tasks.map(task => new Option(task.id, task.id)));
+    if ([...select.options].some(option => option.value === previous)) select.value = previous;
+    select.disabled = !select.options.length;
+    showDistributedTask();
+  }
+
+  function showDistributedTask() {
+    const task = selectedDistributedTask();
+    const setting = task ? distributedSetting(task) : { mode: "inherit", nodes: "2", devices: "8", accelerator: "ascend" };
+    const mode = $("#cfg-distributed-mode");
+    mode.value = setting.mode;
+    mode.disabled = !task || !state.taskEditor.editable;
+    $("#cfg-distributed-nodes").value = setting.nodes;
+    $("#cfg-distributed-devices").value = setting.devices;
+    $("#cfg-distributed-accelerator").value = setting.accelerator;
+    renderDistributedStatus();
+  }
+
+  function renderDistributedStatus() {
+    const mode = $("#cfg-distributed-mode");
+    const nodeInput = $("#cfg-distributed-nodes");
+    const status = $("#cfg-distributed-status");
+    const task = selectedDistributedTask();
+    const { pool } = activeDistributedPool();
+    const ssh = mode.value === "ssh";
+    const customized = ssh || mode.value === "simulated";
+    $("#cfg-distributed-node-field").classList.toggle("hidden", !customized);
+    nodeInput.disabled = mode.disabled || !customized;
+    $("#cfg-distributed-device-field").classList.toggle("hidden", !ssh);
+    $("#cfg-distributed-accelerator").disabled = mode.disabled || !ssh;
+    const cpu = ssh && $("#cfg-distributed-accelerator").value === "cpu";
+    $("#cfg-distributed-devices").disabled = mode.disabled || !ssh || cpu;
+    if (!state.taskEditor.editable && state.formBase.tasks) {
+      status.textContent = "这个项目通过外部题库文件或旧版格式定义题目。请在对应的 YAML 里修改训练方式。";
+    } else if (!task) {
+      status.textContent = state.taskEditor.issues[0]?.message || "选择题库目录，再刷新题目。";
+    } else {
+      const inherited = task.inherited_distributed?.nodes;
+      const nodes = customized ? Number(nodeInput.value) : mode.value === "inherit" ? inherited : null;
+      const accelerator = ssh ? $("#cfg-distributed-accelerator").value : customized ? "simulated" : task.inherited_distributed?.accelerator;
+      const devices = ssh ? Number($("#cfg-distributed-devices").value) : customized ? 1 : task.inherited_distributed?.devices_per_node;
+      const expectedBackend = accelerator === "simulated" ? "local-docker" : "ssh-docker";
+      if (customized && (!Number.isSafeInteger(nodes) || nodes < 2)) {
+        status.textContent = "节点数须为至少 2 的整数。";
+      } else if (ssh && !cpu && (!Number.isSafeInteger(devices) || devices < 1)) {
+        status.textContent = "每节点卡数须为正整数。";
+      } else if (nodes && !pool) {
+        status.textContent = `这道题需要 ${nodes} 个节点，请先在 Profile 配置训练节点池。`;
+      } else if (nodes && pool.backend !== expectedBackend) {
+        status.textContent = `请选择启用了${expectedBackend === "ssh-docker" ? " SSH 多机 Docker" : "本机模拟"}的 Profile。`;
+      } else if (nodes > pool?.workers.length) {
+        status.textContent = `这道题需要 ${nodes} 个节点，当前节点池只有 ${pool.workers.length} 个。`;
+      } else if (nodes) {
+        const source = customized ? "" : "题目文件指定 ";
+        const unit = accelerator === "simulated" ? "逻辑卡位" : accelerator === "nvidia" ? "GPU" : "NPU";
+        status.textContent = `${source}${nodes} 节点${accelerator === "cpu" ? "，仅使用 CPU" : ` × 每节点 ${devices} ${unit}`}。CapEval 会等资源齐全后启动。`;
+      } else {
+        status.textContent = "这道题使用单节点环境。";
+      }
+    }
+  }
+
+  function changeDistributedTask() {
+    const task = selectedDistributedTask();
+    if (!task || !state.taskEditor.editable) return;
+    const mode = $("#cfg-distributed-mode").value;
+    const nodes = $("#cfg-distributed-nodes").value;
+    const devices = $("#cfg-distributed-devices").value;
+    const accelerator = $("#cfg-distributed-accelerator").value;
+    const original = distributedSetting(task, false);
+    const unchanged = mode === original.mode && (mode === "ssh"
+      ? nodes === original.nodes && (accelerator === "cpu" || devices === original.devices) && accelerator === original.accelerator
+      : mode !== "simulated" || nodes === original.nodes);
+    if (unchanged) state.distributedEdits.delete(task.id);
+    else state.distributedEdits.set(task.id, { mode, nodes, devices, accelerator });
+    renderDistributedStatus();
+  }
+
+  async function refreshDistributedTasks() {
+    const request = ++state.taskEditorRequest;
+    const button = $("#btn-refresh-distributed-tasks");
+    const directory = $("#cfg-tasks-dir").value.trim();
+    const tasks = state.formBase.tasks;
+    const config = { ...state.formBase };
+    if ((!tasks || (!Array.isArray(tasks) && typeof tasks === "object" && !tasks.file)) &&
+        $("#cfg-tasks-dir").value !== state.formValues["cfg-tasks-dir"]) {
+      config.tasks = { ...tasks, directory };
+    }
+    button.disabled = true;
+    try {
+      const result = await api("/api/project-config/tasks", { method: "POST", body: JSON.stringify({ config }) });
+      if (request !== state.taskEditorRequest) return;
+      state.taskEditor = result;
+      renderDistributedTasks();
+    } catch (error) {
+      if (request === state.taskEditorRequest) $("#cfg-distributed-status").textContent = error.message;
+    } finally {
+      if (request === state.taskEditorRequest) button.disabled = false;
+    }
+  }
+
+  function applyDistributedEdits(config) {
+    if (!state.distributedEdits.size) return;
+    const tasks = config.tasks ??= { directory: $("#cfg-tasks-dir").value.trim() };
+    if (tasks.file || !state.taskEditor.editable) throw new Error("请在题库 YAML 中编辑训练方式。");
+    const entries = Object.assign(Object.create(null), tasks.entries);
+    for (const [id, { mode, nodes, devices, accelerator }] of state.distributedEdits) {
+      if (!state.taskEditor.tasks.some(task => task.id === id)) throw new Error(`题目 ${id} 已移出当前题库，请恢复原题库后撤销该修改。`);
+      const entry = { ...entries[id] };
+      if (mode === "inherit") delete entry.distributed;
+      if (mode === "single") entry.distributed = null;
+      if (mode === "simulated" || mode === "ssh") {
+        const count = Number(nodes);
+        const cards = mode === "ssh" ? accelerator === "cpu" ? 0 : Number(devices) : 1;
+        if (!Number.isSafeInteger(count) || count < 2) throw new Error(`题目 ${id} 的节点数须为至少 2 的整数。`);
+        if (accelerator !== "cpu" && (!Number.isSafeInteger(cards) || cards < 1)) throw new Error(`题目 ${id} 的每节点卡数须为正整数。`);
+        entry.distributed = { ...entry.distributed, nodes: count, devices_per_node: cards,
+          accelerator: mode === "ssh" ? accelerator : "simulated" };
+      }
+      if (Object.keys(entry).length) entries[id] = entry;
+      else delete entries[id];
+    }
+    if (Object.keys(entries).length) tasks.entries = entries;
+    else delete tasks.entries;
   }
 
   function updateVerifierTargetLabel() {
@@ -730,6 +1047,11 @@
       if (Array.isArray(base.tasks)) throw new Error("这个题库使用逐题配置，请在 YAML 中修改。");
       base.tasks = { ...base.tasks, directory: value("cfg-tasks-dir") };
     }
+    if (changed("cfg-project-profile")) {
+      const projectProfile = value("cfg-project-profile");
+      patchValue(base, "profile", projectProfile === "default" ? "" : projectProfile);
+    }
+    applyDistributedEdits(base);
     for (const [id, key] of [["cfg-reference", "reference"], ["cfg-pricing", "pricing"], ["cfg-image", "image"]]) {
       if (changed(id)) patchValue(base, key, value(id));
     }
@@ -776,7 +1098,7 @@
     }
     const draft = await api("/api/project-config/draft", { method: "POST", body: JSON.stringify(payload) });
     $("#yaml-editor").value = draft.yaml;
-    populateFormFromConfig(draft.config);
+    populateFormFromConfig(draft.config, draft.task_editor);
     showEditMode(mode);
   }
 
@@ -837,7 +1159,9 @@
       ${commandProbes}
       <div class="field"><label>Profile</label><div class="mono">${esc(res.profile ?? (res.ok ? "none" : "—"))}</div></div>
       <div class="field"><label>候选 (${cands.length})</label><div>${candsHtml || '<span class="muted-text">无</span>'}</div></div>
-      <div class="field"><label>已发现题目 (${tasks.length})</label><div class="mono" style="font-size:12px;">${tasks.map((t) => esc(t.id)).join(", ") || "无"}</div></div>
+      <div class="field"><label>已发现题目 (${tasks.length})</label><div class="mono" style="font-size:12px;">${tasks.map((t) =>
+        t.distributed ? `${esc(t.id)} · ${esc(t.distributed.nodes)} ${t.distributed.backend === "ssh-docker"
+          ? `台 SSH 训练机器 · ${t.distributed.accelerator === "cpu" ? "仅 CPU" : `${esc(t.distributed.devices_per_node)} 卡/节点`}` : "个模拟节点"}` : esc(t.id)).join(", ") || "无"}</div></div>
     `;
   }
 
@@ -919,7 +1243,7 @@
     try {
       if (draft.original !== JSON.stringify(draftPayload())) throw new Error("编辑器已变化，请重新生成草稿。");
       $("#yaml-editor").value = draft.yaml;
-      populateFormFromConfig(draft.config);
+      populateFormFromConfig(draft.config, draft.task_editor);
       showEditMode("form");
       renderPreflight(draft.check);
       $("#config-assistant-dialog").close();
@@ -1713,6 +2037,14 @@
     $("#mode-yaml-btn").addEventListener("click", () => configAction(() => switchEditMode("yaml")));
 
     $("#cfg-verifier-kind").addEventListener("change", updateVerifierTargetLabel);
+    $("#cfg-tasks-dir").addEventListener("change", refreshDistributedTasks);
+    $("#cfg-project-profile").addEventListener("change", renderDistributedPool);
+    $("#btn-refresh-distributed-tasks").addEventListener("click", refreshDistributedTasks);
+    $("#cfg-distributed-task").addEventListener("change", showDistributedTask);
+    $("#cfg-distributed-mode").addEventListener("change", changeDistributedTask);
+    $("#cfg-distributed-nodes").addEventListener("input", changeDistributedTask);
+    $("#cfg-distributed-devices").addEventListener("input", changeDistributedTask);
+    $("#cfg-distributed-accelerator").addEventListener("change", changeDistributedTask);
 
     $("#btn-add-candidate").addEventListener("click", () => {
       try {
@@ -1774,6 +2106,9 @@
         const result = await api("/api/profiles", { method: "PUT", body: JSON.stringify({ default_profile: selector.value }) });
         selector.value = result.default_profile;
         selector.dataset.saved = selector.value;
+        state.profileCatalog.default_profile = selector.value;
+        renderProjectProfile();
+        renderDistributedPool();
         toast(`默认 Profile 已切换为 ${selector.value}`);
         await runPreflight();
       } catch (err) {
@@ -1790,6 +2125,7 @@
     $("#profile-dialog").addEventListener("close", () => {
       $("#profile-openai-key").value = "";
       $("#profile-report-key").value = "";
+      $("#profile-ssh-workers").querySelectorAll('[data-worker="password"]').forEach(input => { input.value = ""; });
     });
     $("#profile-dialog").addEventListener("cancel", event => {
       if ($("#btn-save-profile").disabled) event.preventDefault();
@@ -1800,6 +2136,8 @@
       syncProfileModelPicker();
     });
     $("#profile-credentials").addEventListener("change", syncProfileRuntime);
+    $("#profile-distributed-backend").addEventListener("change", syncProfileRuntime);
+    $("#btn-add-ssh-worker").addEventListener("click", () => workerControl(addTrainingWorker(), "host").focus());
     $("#profile-harness").addEventListener("change", syncProfileModelPicker);
     $("#profile-model").addEventListener("input", renderProfileModelPicker);
     $("#profile-model-choice").addEventListener("change", event => {
