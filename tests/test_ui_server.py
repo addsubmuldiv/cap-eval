@@ -179,6 +179,19 @@ def test_worker_passwords_are_local_and_saved_outside_profiles(tmp_path, monkeyp
     assert not (tmp_path / "runs").exists()
 
 
+def test_ui_renders_the_standard_report_as_safe_inline_html(tmp_path):
+    archive = tmp_path / "runs" / "completed"
+    archive.mkdir(parents=True)
+    write_json(archive / "report.json", {})
+    (archive / "report-latest.md").write_text("# Standard report\n\n| Task | Result |\n|---|---|\n| Census | PASS |\n\n<script>alert(1)</script>",
+                                              encoding="utf-8")
+    with _ui_server(tmp_path) as base:
+        _, report = _req(f"{base}/api/runs/completed/standard-report")
+        _, original = _req(f"{base}/api/runs/completed/markdown")
+    assert "<h1>Standard report</h1>" in report["html"]
+    assert "<td>Census</td>" in report["html"] and "<script>" not in report["html"]
+    assert original.startswith("# Standard report")
+
 def test_ui_renders_completed_ai_markdown_from_the_selected_archive(tmp_path: Path) -> None:
     run = tmp_path / "runs" / "example"
     run.mkdir(parents=True)

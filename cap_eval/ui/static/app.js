@@ -1591,27 +1591,39 @@
     const hasReport = runId && runId !== MOCK_RUN_ID && runId === state.selectedRunId;
     const reportState = hasReport ? reportAgent?.state : null;
     const markdown = reportState === "done" ? reportAgent.markdown : null;
-    if (markdown && state.aiReportRequest?.runId === runId && state.aiReportRequest.markdown === markdown) return;
+    const message = reportState === "fallback" ? reportAgent.reason || "AI 报告生成失败。"
+      : reportState === "running" ? "正在生成 AI 报告" : "";
+    if (hasReport && state.aiReportRequest?.runId === runId && state.aiReportRequest.markdown === markdown &&
+        state.aiReportRequest.reportState === reportState && state.aiReportRequest.message === message) return;
 
-    const request = markdown ? { runId, markdown } : null;
+    const request = hasReport ? { runId, markdown, reportState, message } : null;
     state.aiReportRequest = request;
     article.replaceChildren();
     article.hidden = true;
-    panel.hidden = !hasReport || Boolean(request);
-    actions.classList.toggle("hidden", !hasReport || Boolean(request));
-    const message = reportState === "fallback" ? reportAgent.reason || "AI 报告生成失败。"
-      : reportState === "running" ? "正在生成 AI 报告" : "";
+    panel.hidden = !hasReport;
+    actions.classList.toggle("hidden", !hasReport || !message);
     if (status.textContent !== message) status.textContent = message;
-    original.classList.toggle("hidden", reportState === "running");
-    original.textContent = reportState === "done" ? "查看 Markdown 原文" : "查看标准报告";
+    original.classList.add("hidden");
     if (hasReport) original.href = `/api/runs/${encodeURIComponent(runId)}/markdown`;
     else original.removeAttribute("href");
     $("#btn-retry-report").classList.toggle("hidden", reportState !== "fallback");
     if (!request) return;
 
+    const reportUrl = `/api/runs/${encodeURIComponent(runId)}`;
+    const isCurrent = () => state.aiReportRequest === request && state.selectedRunId === runId;
     try {
-      const { html } = await api(`/api/runs/${encodeURIComponent(runId)}/ai-report`, { cache: "no-store" });
-      if (state.aiReportRequest !== request || state.selectedRunId !== runId) return;
+      let content;
+      try {
+        content = await api(`${reportUrl}/${markdown ? "ai-report" : "standard-report"}`, { cache: "no-store" });
+      } catch (error) {
+        if (!markdown || !isCurrent()) throw error;
+        content = await api(`${reportUrl}/standard-report`, { cache: "no-store" });
+        if (!isCurrent()) return;
+        status.textContent = "AI 报告加载失败，已显示标准报告。";
+        actions.classList.remove("hidden");
+      }
+      const { html } = content;
+      if (!isCurrent()) return;
       article.innerHTML = html;
       for (const table of article.querySelectorAll("table")) {
         const wrapper = document.createElement("div");
@@ -1632,12 +1644,12 @@
       }
       article.hidden = false;
     } catch {
-      if (state.aiReportRequest !== request || state.selectedRunId !== runId) return;
-      status.textContent = "AI 报告加载失败。";
+      if (!isCurrent()) return;
+      status.textContent = "报告正文加载失败。";
+      original.classList.remove("hidden");
       actions.classList.remove("hidden");
       state.aiReportRequest = null;
     }
-    panel.hidden = false;
   }
 
   async function retryReport() {

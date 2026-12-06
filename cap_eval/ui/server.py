@@ -711,6 +711,13 @@ def make_handler(state: UIState):
 
                 if path.startswith("/api/runs/"):
                     rest = path[len("/api/runs/"):]
+                    if rest.endswith("/standard-report"):
+                        run_dir = state.resolve_run_dir(unquote(rest[:-len("/standard-report")]))
+                        report_file = _archived_file(run_dir, "report-latest.md")
+                        if report_file is None:
+                            raise FileNotFoundError("标准报告尚未生成。")
+                        self._send_json({"html": REPORT_MARKDOWN.render(report_file.read_text(encoding="utf-8"))})
+                        return
                     if rest.endswith("/ai-report"):
                         run_dir = state.resolve_run_dir(unquote(rest[:-len("/ai-report")]))
                         status_file = _archived_file(run_dir, WINDOWS_AUTHOR_STATUS)
