@@ -11,13 +11,13 @@ import shutil
 import subprocess
 import sys
 
-from ..sandbox.command_sandbox import IMAGE, apply_init_shell, checked_docker, probe_options
+from ..sandbox.command_sandbox import IMAGE, apply_init_shell, checked_docker, probe_codex_command, probe_options
 from .config import Plan, SCHEMA_VERSION, bounded_int, build_plan, entries, load_mapping, metadata, nonempty, normalize_sandbox, command, command_files, validate_candidate_usage, workflow_input
 from .project_config import (BUDGETS, CONTAINER_OPTIONS, DEFAULT_AGENT_ID, INTERNAL_PROFILE_FIELDS, LEGACY_COMPACT_FIELDS,
                              PROJECT_FIELDS, RUNTIME_FIELDS, STATIC_OPTIONS, candidate_specs,
                              existing_path, inherited_reviewer, is_authored_project, is_unified,
                              read_task_collection, verifier_spec)
-from ..native_harness import skill_name, subscription_file
+from ..native_harness import CODEX_NAMESPACE_ERROR, codex_namespace_denied, codex_sandbox_mode, skill_name, subscription_file
 from ..accounting.metering import _gateway
 from ..sandbox.remote_docker import parse_remote_host
 from ..sandbox import resource_pool
@@ -44,6 +44,7 @@ class Check:
     recovery_hosts: list[resource_pool.Host] = field(default_factory=list)
     static_targets: list[tuple[dict, object]] = field(default_factory=list)
     static_programs: dict[tuple[str, str], bool] = field(default_factory=dict)
+    command_probes: list[dict] = field(default_factory=list)
 
     def issue(self, key, message, *, severity="error"):
         self.issues.append({"field": key, "severity": severity, "message": str(message)})
@@ -54,7 +55,8 @@ class Check:
         return self.plan
 
     def summary(self):
-        return {key: getattr(self, key) for key in ("candidates", "tasks", "machines", "issues", "requested_model", "reviewer")}
+        return {key: getattr(self, key) for key in ("candidates", "tasks", "machines", "issues", "requested_model",
+                                                     "reviewer", "command_probes")}
 
 
 def is_compact(config):
@@ -499,18 +501,19 @@ def native_template(config, sandbox, check, existing):
     harness, credential_mode = select_credential_route(available, common, trusted_subscription=trusted_subscription,
                                                        frozen_agent=frozen, frozen_mode=prior.get("credential_mode"))
     binary, meter = HARNESSES[harness]
+    prior_codex = [c.get("entry") for c in (existing or {}).get("candidates", []) if c.get("harness") == "codex"]
+    frozen_mode = next((mode for entry in prior_codex if (mode := codex_sandbox_mode(entry))), None)
+    # For managed Docker, the read-only image and the phase's mounts are the sandbox.
+    codex_mode = frozen_mode or ("danger-full-access" if sandbox else "workspace-write")
     argv = ([binary, "-c", "sandbox_workspace_write.network_access=true", "exec", "--json", "--skip-git-repo-check",
-             "--sandbox", "workspace-write"]
+             "--sandbox", codex_mode]
             if harness == "codex" else
             [binary, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
              "--setting-sources", "user", "--strict-mcp-config"])
     if harness == "codex" and not sandbox:
         preference = "features.prefer_mxc=true"
         # Replay the archived launch arguments when resuming a compact run.
-        prefer_mxc = sys.platform == "win32" if existing is None else any(
-            candidate.get("harness") == "codex" and preference in (candidate.get("entry") or ())
-            for candidate in existing["candidates"]
-        )
+        prefer_mxc = sys.platform == "win32" if existing is None else any(preference in (entry or ()) for entry in prior_codex)
         if prefer_mxc:
             argv[1:1] = ["-c", preference]
     model = config.get("model", "auto")
@@ -999,6 +1002,42 @@ def inspect_standard_runtime(check):
                 check.issue("credentials", f"Set the host API credentials for {candidate['id']} ({meter}).")
 
 
+def probe_candidate_commands(check, sandbox, candidates, only, *, dynamic):
+    commands = dict.fromkeys(
+        (entry[0], codex_sandbox_mode(entry) or "read-only")
+        for candidate in candidates
+        if candidate.get("harness") == "codex" and (not only or candidate["id"] in only)
+        if (entry := candidate.get("entry"))
+    )
+    if not commands:
+        return
+    targets = ([(item.host.address, sandbox, item.host.remote) for item in check.hosts if "codex" in item.programs]
+               if dynamic else [(target.get("host", "local"), target, remote)
+                                for target, remote in (check.static_targets or [(sandbox, None)])])
+    failures = []
+    for host, target, remote in targets:
+        for executable, mode in commands:
+            reason = None
+            try:
+                probe_codex_command(target, executable, mode, remote=remote)
+            except (OSError, EvalError, subprocess.SubprocessError) as error:
+                reason = str(error)
+                if codex_namespace_denied(reason):
+                    reason = CODEX_NAMESPACE_ERROR
+                failures.append((host, mode, reason))
+            check.command_probes.append({"host": host, "mode": mode, "ok": reason is None})
+
+    unavailable = {host for host, _, _ in failures}
+    if dynamic:
+        check.hosts = [item for item in check.hosts if item.host.address not in unavailable]
+    for row in check.machines:
+        if row["host"] in unavailable:
+            row["status"] = "command probe failed"
+    for host, mode, reason in failures:
+        check.issue("codex.sandbox", f"{host} ({mode}): container command probe failed. {reason}",
+                    severity="warning" if dynamic and check.hosts else "error")
+
+
 def probe_report_agent(check, connections):
     profile = check.plan.report_agent
     if profile is None:
@@ -1156,6 +1195,8 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
                     target["network"] = network
         else:
             sandbox["network"] = network
+        if (probe_standard or probe_report) and not any(issue["severity"] == "error" for issue in check.issues):
+            probe_candidate_commands(check, sandbox, native_candidates, only, dynamic=dynamic)
     if dynamic and check.hosts:
         required = {HARNESSES[c["harness"]][0] for c in candidates if c.get("harness") and
                     (not only or c["id"] in only)}

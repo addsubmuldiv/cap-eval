@@ -20,6 +20,36 @@ AUTH_FILES = {
     "claude-code": ("CAP_EVAL_CLAUDE_AUTH_FILE", "CLAUDE_CONFIG_DIR", ".claude", ".credentials.json"),
 }
 
+CODEX_NAMESPACE_ERROR = "Codex shell could not start: bwrap was denied permission to create a user namespace."
+
+
+def codex_namespace_denied(output: str) -> bool:
+    return any(
+        line.startswith(("bwrap: No permissions to create a new namespace",
+                         "bwrap: Creating new namespace failed: Operation not permitted"))
+        for line in output.splitlines()
+    )
+
+
+def codex_sandbox_mode(argv) -> str | None:
+    """Read the sandbox mode from a frozen or explicitly authored Codex command."""
+    mode = None
+    configured = None
+    for index, arg in enumerate((argv or [])[1:], 1):
+        if arg == "--":
+            break
+        if arg == "--dangerously-bypass-approvals-and-sandbox":
+            return "danger-full-access"
+        if arg == "--full-auto":
+            mode = "workspace-write"
+        elif arg in ("--sandbox", "-s") and index + 1 < len(argv):
+            mode = argv[index + 1]
+        elif arg.startswith("--sandbox="):
+            mode = arg.split("=", 1)[1]
+        elif arg.startswith("sandbox_mode=") and argv[index - 1] in ("--config", "-c"):
+            configured = arg.split("=", 1)[1].strip("'\"")
+    return mode or configured
+
 
 def subscription_file(harness):
     explicit, home_env, default_home, filename = AUTH_FILES[harness]

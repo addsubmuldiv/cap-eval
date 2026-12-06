@@ -75,14 +75,35 @@ def test_windows_native_codex_prefers_mxc_with_workspace_write_and_preserves_old
     local = quickstart.native_template(config, None, check, None)["entry"]
     assert preference in local and local[local.index("--sandbox") + 1] == "workspace-write"
     container = quickstart.native_template(config, {"image": "test"}, check, None)["entry"]
-    assert preference not in container
+    assert preference not in container and container[container.index("--sandbox") + 1] == "danger-full-access"
 
-    prior = {"quickstart": {"harness": "codex"}, "candidates": [{"harness": "codex", "entry": container}]}
-    assert quickstart.native_template(config, None, check, prior)["entry"] == container
+    old_container = local[:1] + local[3:]
+    prior = {"quickstart": {"harness": "codex"}, "candidates": [{"harness": "codex", "entry": old_container}]}
+    assert quickstart.native_template(config, {"image": "test"}, check, prior)["entry"] == old_container
     prior["candidates"][0]["entry"] = local
     assert quickstart.native_template(config, None, check, prior)["entry"] == local
     benchflow = {"candidates": [{"harness": "codex", "entry": None}]}
-    assert quickstart.native_template(config, None, check, benchflow)["entry"] == container
+    assert quickstart.native_template(config, None, check, benchflow)["entry"] == old_container
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_codex_command_preflight_reports_actual_container_probe(monkeypatch, failure):
+    observed = []
+
+    def probe(sandbox, executable, mode, *, remote):
+        observed.append((sandbox["image"], executable, mode, remote))
+        if failure:
+            raise quickstart.EvalError("bwrap: No permissions to create a new namespace")
+
+    monkeypatch.setattr(quickstart, "probe_codex_command", probe)
+    check = quickstart.Check()
+    candidate = {"id": "raw", "harness": "codex", "entry": ["codex", "exec", "--sandbox=workspace-write"]}
+    quickstart.probe_candidate_commands(check, {"image": "test"}, [candidate], (), dynamic=False)
+    assert observed == [("test", "codex", "workspace-write", None)]
+    assert check.summary()["command_probes"] == [{"host": "local", "mode": "workspace-write", "ok": not failure}]
+    assert bool(check.issues) is failure
+    if failure:
+        assert check.issues[0]["field"] == "codex.sandbox" and check.issues[0]["severity"] == "error"
 
 
 def test_skill_and_baseline_use_isolated_homes_and_stdin(tmp_path, monkeypatch):

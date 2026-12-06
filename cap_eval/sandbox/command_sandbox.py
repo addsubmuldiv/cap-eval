@@ -66,6 +66,31 @@ def probe_options(sandbox):
     return options
 
 
+def probe_codex_command(sandbox, executable, mode, *, remote=None):
+    """Check shell startup with the candidate's isolation policy, without a model call."""
+    uid, gid = (remote.remote_ids() if remote is not None else
+                (os.getuid(), os.getgid()) if hasattr(os, "getuid") else (65534, 65534))
+    marker = "capeval-command-probe-ok"
+    check = f'test "$PWD" = "{WORK}"'
+    if mode != "read-only":
+        check += ' && : > .capeval-probe && rm .capeval-probe'
+    check += f" && printf '%s\\n' {marker}"
+    if mode == "danger-full-access":
+        argv = ["/bin/sh", "-c", '"$1" --version >/dev/null && ' + check, "capeval", executable]
+    else:
+        argv = [executable, "-c", f"sandbox_mode={json.dumps(mode)}", "sandbox", "linux", "--",
+                "/bin/sh", "-c", check]
+    entry, *arguments = apply_init_shell(argv, sandbox.get("init_shell"))
+    probe = remote.docker if remote is not None else checked_docker
+    output = probe(["run", "--rm", "--pull=never", "--network", "none", "--read-only",
+                    *probe_options(sandbox), "--user", f"{uid}:{gid}", "--env", f"HOME={HOME}",
+                    "--tmpfs", f"{HOME}:rw,nosuid,nodev,mode=0700,uid={uid},gid={gid}",
+                    "--tmpfs", f"{WORK}:rw,nosuid,nodev,mode=0700,uid={uid},gid={gid}", "--workdir", WORK,
+                    "--entrypoint", entry, sandbox["image"], *arguments], timeout=20)
+    if marker not in output.splitlines():
+        raise EvalError("The command did not complete the container shell probe.")
+
+
 def phase_target(host, config_dir):
     if host.is_relative_to(config_dir):
         return f"{ROOT}/{host.relative_to(config_dir).as_posix()}"

@@ -7,6 +7,36 @@ from cap_eval.execution.trials import Slot
 from cap_eval.sandbox import command_sandbox
 
 
+@pytest.mark.parametrize("progress", ["none", "shell", "edit"])
+def test_codex_shell_startup_failure_is_infrastructure_only_without_work(tmp_path, monkeypatch, progress):
+    context = ExecutionContext(tmp_path, tmp_path, tmp_path, tmp_path / "prompt.md", "model", Slot("task", "raw", 1))
+    candidate = {"entry": ["codex", "exec", "--json", "-"], "entry_files": [], "harness": "codex", "prompt_stdin": True}
+    task = {"verifier": ["{python}"], "verifier_files": [], "sandbox": {"image": "sha256:" + "a" * 64}}
+    phases = []
+    items = [{"type": "command_execution", "exit_code": 1, "aggregated_output":
+              "bwrap: No permissions to create a new namespace, likely because the kernel does not allow it."}]
+    if progress == "shell":
+        items.append({"type": "command_execution", "exit_code": 0, "aggregated_output": "/workspace"})
+    if progress == "edit":
+        items.append({"type": "file_change", "status": "completed", "changes": [{"path": "solution.py", "kind": "update"}]})
+
+    def docker(argv, files, ctx, phase, timeout, **options):
+        phases.append(phase)
+        if phase == "candidate":
+            events = ({"type": "item.completed", "item": item} for item in items)
+            (tmp_path / "candidate.stdout.log").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+        else:
+            (tmp_path / "verdict.json").write_text('{"verdict":"fail","reason":"incorrect result"}', encoding="utf-8")
+        return {"status": "exited", "returncode": 0}
+
+    monkeypatch.setattr(command_sandbox, "run_docker_phase", docker)
+    result = command_trial({"timeout_seconds": 3, "verifier_timeout_seconds": 3}, task, candidate, context)
+    assert phases == (["candidate"] if progress == "none" else ["candidate", "verifier"])
+    assert result["verdict"] == ("infra_error" if progress == "none" else "fail")
+    if progress == "none":
+        assert "bwrap" in result["reason"]
+
+
 @pytest.mark.parametrize("mode", ["native_timeout", "native_nonzero", "workflow_report", "broken_native_log"])
 def test_valid_delivery_is_graded_independently_of_execution_and_metering(tmp_path, monkeypatch, mode):
     image = "sha256:" + "a" * 64

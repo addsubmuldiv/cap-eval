@@ -16,7 +16,7 @@ from typing import Callable
 from uuid import uuid4
 
 from ..planning.config import Plan, expand_root
-from ..native_harness import AUTH_FILES, skill_installation, subscription_file
+from ..native_harness import AUTH_FILES, CODEX_NAMESPACE_ERROR, codex_namespace_denied, skill_installation, subscription_file
 from .harness import skill_activation
 from ..accounting.metering import local_metering
 from ..accounting.native_usage import codex_session_usage, read_events
@@ -300,6 +300,33 @@ def attempt_evidence(path: Path) -> list[str]:
     return sorted(entry.name for entry in path.iterdir() if entry.name != "candidate-verdict.json")
 
 
+def codex_shell_startup_failure(path: Path) -> str | None:
+    """Distinguish a failed shell launcher from a command or test that actually ran."""
+    try:
+        events, truncated = read_events(path)
+    except OSError:
+        return None
+    if truncated:
+        return None
+    blocked = False
+    for event in events:
+        if not isinstance(event, dict) or event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "file_change" and item.get("status") == "completed" and item.get("changes"):
+            return None
+        if item.get("type") != "command_execution":
+            continue
+        output = item.get("aggregated_output")
+        if not (item.get("exit_code") not in (0, None) and isinstance(output, str)
+                and codex_namespace_denied(output)):
+            return None
+        blocked = True
+    return CODEX_NAMESPACE_ERROR if blocked else None
+
+
 def command_trial(manifest: dict, task: dict, candidate: dict, context: ExecutionContext) -> dict:
     controls = [*manifest.get("pinned_files", []), *task.get("pinned_files", [])]
     settings = candidate.get("usage", {})
@@ -363,8 +390,13 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         result["activation"] = skill_activation(installation, execution["argv"], context.attempt_dir / "candidate.stdout.log")
     reported_infra_error = (task.get("adapter") and not candidate.get("prompt_stdin")
                             and execution["status"] == "exited" and execution["returncode"] == 70)
-    if execution["status"] == "start_error" or reported_infra_error:
+    shell_failure = None
+    if candidate.get("harness") == "codex" and execution["status"] == "exited":
+        shell_failure = codex_shell_startup_failure(context.attempt_dir / "candidate.stdout.log")
+    if execution["status"] == "start_error" or reported_infra_error or shell_failure:
         execution.setdefault("failure_phase", "delivery")
+        if shell_failure:
+            execution["reason"] = shell_failure
         receipt = context.attempt_dir / "candidate-verdict.json"
         detail = read_json(receipt) if task.get("adapter") and receipt.is_file() else {}
         return {**result, "verdict": "infra_error", "reason": execution.get("reason") or detail.get("reason") or

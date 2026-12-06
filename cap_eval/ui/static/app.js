@@ -817,6 +817,10 @@
     const issues = res.issues || [];
     const cands = res.candidates || [];
     const tasks = res.tasks || [];
+    const commandProbes = (res.command_probes || []).map(probe =>
+      `<div class="field"><label>Codex 容器命令探测</label>
+        <div class="mono">${esc(probe.host)} · ${probe.ok ? "通过" : "失败"}</div></div>`
+    ).join("");
 
     const issuesHtml = issues.length
       ? issues.map((i) => `<div class="status-pill ${i.severity === "error" ? "fail" : "warn"}" style="width:100%;justify-content:flex-start;">${esc(i.field)}: ${esc(i.message)}</div>`).join("")
@@ -830,6 +834,7 @@
 
     body.innerHTML = `
       ${issuesHtml}
+      ${commandProbes}
       <div class="field"><label>Profile</label><div class="mono">${esc(res.profile ?? (res.ok ? "none" : "—"))}</div></div>
       <div class="field"><label>候选 (${cands.length})</label><div>${candsHtml || '<span class="muted-text">无</span>'}</div></div>
       <div class="field"><label>已发现题目 (${tasks.length})</label><div class="mono" style="font-size:12px;">${tasks.map((t) => esc(t.id)).join(", ") || "无"}</div></div>
