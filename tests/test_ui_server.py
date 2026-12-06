@@ -144,10 +144,27 @@ def test_config_assistant_reviews_unsaved_draft_and_preflights_without_saving(tm
     original = source.read_bytes()
     calls = []
 
+    artifact = project / "workflow-assets"
+    artifact.mkdir()
+    (artifact / "plugin.yaml").touch()
+    (project / "discover_contract.py").write_text(
+        'from os import environ\n'
+        'from pathlib import Path\n'
+        'artifact = Path(environ["CAP_EVAL_ARTIFACT"])\n'
+        'plugin = artifact / "plugin.yaml"\n'
+        'raise RuntimeError("source-only-fixture-value")\n',
+        encoding="utf-8",
+    )
+
     def generate(prompt, schema):
         calls.append(prompt)
         assert "cap-eval-config Skill" in prompt and "任务" in prompt
         assert "未保存的候选" in prompt and "workflow.py" in prompt
+        context = json.loads(prompt.rsplit("\n", 1)[-1])
+        contracts = context["python_contracts"]
+        assert contracts["discover_contract.py"]["artifact_directories"] == ["workflow-assets"]
+        assert contracts["verify.py"]["writes_verdict_json"] is True
+        assert "source-only-fixture-value" not in prompt
         assert "private-fixture-key" not in prompt
         assert "edits" in schema["properties"]
         return {"edits": [{"path": "/repeats", "operation": "set", "value_json": "2"}], "questions": []}

@@ -1,11 +1,8 @@
 ---
 name: cap-eval-config
 description: >-
-  为 CapEval V2 的单次业务评测创建、修改、迁移或检查 eval.yaml。
-  当用户说“帮我写评测配置”“把现有 Skill、Workflow 和裸 Agent 放在一起评测”
-  或提供题库、验收标准并希望生成配置时，使用本 Skill。
-  Author and preflight CapEval V2 project YAML for benign evaluation tasks;
-  do not start evaluation runs unless separately requested.
+  把一句话的评测目标转换成 CapEval V2 配置，从项目里找候选、题库和验收。
+  也用于修改、迁移或预检 eval.yaml。执行完整评测使用 cap-eval。
 ---
 
 # CapEval V2 配置生成助手
@@ -16,14 +13,14 @@ description: >-
 
 本 Skill 负责**配置与预检**。执行评测、读取归档和解释报告属于后续任务。
 
-## 1. 先确认真实业务输入
+## 1. 从意图和项目证据补齐配置
 
-先检查现有项目、用户指定的路径和文件，再提问。仅对无法从上下文或文件确定的关键项询问用户：
-
-- **项目路径**：在哪里创建或修改 `eval.yaml`？已有配置时保留未要求修改的字段及候选 ID。
-- **候选**：有哪些 Skill、Workflow 或裸 Agent？Skill 应引用实际目录或 `SKILL.md`；Workflow 应知道原本怎样启动、接受什么输入、交付什么结果。不要猜测参数或凭空增加对照候选。
-- **题目**：已有哪个题库？每道题的提示词、初始代码或数据在哪里？不要把模板中的示例题目当作用户的真实题库。
-- **验收**：已有独立验收脚本、供 Agent 验收的规则，或题包自带的验收器吗？如果验收标准缺失，先询问怎样才算通过。
+1. **读出评测目标。** “拿 X 跟裸 Codex 比一下”已经指定了两个候选。将 X 对应到现有产物，将裸 Codex 对应到 `kind: agent`。已有配置时保留无关字段和原有 ID。其余选项沿用现有配置或默认值。
+2. **找出可核实的入口。** 先看当前配置和项目文件。有文件访问权限时，读入口及其调用说明。网页提供 `project_paths` 和 `python_contracts`，用这些静态证据完成同一步。
+   - **候选。** 匹配用户说的名称和真实文件。Python 入口读取 `CAP_EVAL_PROMPT_FILE` 时可直接用 `path`，框架会提供提示文件。读 `CAP_EVAL_ARTIFACT` 时，`artifact_directories` 给出与资源引用吻合的目录。只有一个匹配项时直接用作 `artifact`。
+   - **题库。** 用用户指定的题库，或唯一包含题目 `prompt.md` 的现有题库。仅有默认目录名时，继续确认其中有题。
+   - **验收。** 优先复用已有独立验收。`python_contracts` 同时显示脚本读取 `CAP_EVAL_WORKSPACE` 且 `writes_verdict_json` 为真时，可用这个脚本作 `kind: script`。
+3. **生成能确定的字段。** 每个候选都有可用入口、题库有题目、验收有依据时，直接生成草稿。遇到多个合理候选或缺少关键入口时，先给出已确定的部分，只问一个能区分剩余选项或补齐入口的问题。网页在 `questions` 里用中文提问。
 
 如果用户已提供业务提示词和验收标准，可在其选定的项目内创建相应文件；无需为只修改配置的任务搬运 Skill、Workflow 或题库。新项目需要骨架时，可用 `cap-eval init <directory> --template skill`（也有 script、agent、hybrid），随后替换示例配置和题库引用，而不是把示例任务混入本次评测。已有项目不需要再次 init。
 
@@ -92,7 +89,7 @@ verifier:
 
 ## 3. 写文件、预检、交付
 
-1. 先确认输出位置，再创建或小范围编辑 `eval.yaml`。检查所有引用路径、候选 ID、题目和独立验收；不要留下未解释的占位路径，不要覆盖用户已有业务文件。如果关键输入仍缺失，说明缺哪项并把输出标为草稿，而非声称可直接运行。
+1. 网页只提交草稿字段，由 CapEval 负责预览和预检。CLI 侧在已确定的项目目录小范围编辑 `eval.yaml`。如果关键入口仍有歧义，交付已确认部分并标明待确认项。
 2. 使用真实的已安装 V2 CLI 执行：
 
    ```sh
