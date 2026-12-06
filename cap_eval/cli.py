@@ -364,6 +364,8 @@ def rebase_export_tasks(collection, base, destination, effective):
 
 def prepare_auto_export(args, config, *, base, collection, effective):
     destination = args.write_config.resolve()
+    if args.write_config.is_symlink() or destination.exists():
+        raise EvalError(f"Config already exists: {destination}; choose a new --write-config path.")
     # Absolute references retain their meaning when the YAML is saved outside cwd.
     exported = {**config, "candidates": [{**row, **({"path": str((base / Path(row["path"]).expanduser()).resolve())} if "path" in row else {})}
                                          for row in config["candidates"]],
@@ -709,8 +711,10 @@ def main(argv: list[str] | None = None) -> int:
     args = create_parser().parse_args(argv)
     saved_key = ""
     original_key = os.environ.get(OPENAI_KEY_NAME)
-    if not original_key and (args.command in ("check", "run", "auto") or
-                             (args.command == "config" and args.config_command == "check")):
+    uses_api = (args.command in ("check", "run", "auto", "analyze-failures")
+                or (args.command == "report" and not args.standard and not args.offline)
+                or (args.command == "config" and args.config_command == "check"))
+    if not original_key and uses_api:
         try:
             saved_key = read_saved_openai_key()
             if saved_key:

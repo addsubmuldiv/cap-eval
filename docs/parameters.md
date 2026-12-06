@@ -155,10 +155,10 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 
 | 命令或参数 | 类型或默认值 | 用法 |
 | --- | --- | --- |
-| **`run [CONFIG]` / `check [CONFIG]`** | 默认 `./eval.yaml` | 前者启动或续跑评测，后者检查配置与环境 |
+| **`run [CONFIG]` / `check [CONFIG]`** | 默认 `./eval.yaml` | 接受 YAML 路径或包含 `eval.yaml` 的项目目录。前者启动或续跑评测，后者检查配置与环境 |
 | **`run/auto -o, --output, --run-dir DIR`** | 默认在配置目录下新建 `runs/` 子目录 | 指定输出目录；复用同一个目录会自动断点续跑 |
 | `run/auto --jobs N` | 默认 `1`（多机分卡默认等于机器数） | 并发槽位数；固定卡组串行跑时请用 `--jobs 1` |
-| `run/auto --only CANDIDATE` | 默认执行全部，可重复 | 只运行指定候选，例如 `--only workflow` |
+| `run/auto/check --only CANDIDATE` | 默认检查或执行全部，可重复 | 只检查指定候选的运行环境，`run/auto` 也只执行这些候选。例如 `--only workflow` |
 | `run/auto --prepare-only` | 开关 | 只锁定版本和输入快照，不实际执行 |
 | `run/auto --retry-infra` | 开关（与 `--prepare-only` 互斥） | 修复环境/网络后，仅重跑之前遇到 `infra_error` 的轮次 |
 | `check --json` | 开关 | 输出结构化 JSON 诊断结果，方便接入 CI |
@@ -166,14 +166,14 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | `auto --workflow NAME=PY / --skill DIR` | 至少一个候选，可重复 | 免写 YAML 时指定被测候选 |
 | `auto --with-baseline / --harness / --image / --machine` | 基线默认关闭，CLI 默认 `auto`，机器默认 `local` | 加上裸 Agent 对照组、选 CLI、指定镜像及执行机 |
 | `run/auto/check --profile NAME` | 可选 | 临时覆盖 Profile，`none` 表示不继承 |
-| `auto --dry-run / --write-config FILE` | 可选 | `--dry-run` 只做免费预检；`--write-config` 导出为标准 YAML |
+| `auto --dry-run / --write-config FILE` | 可选 | `--dry-run` 只做免费预检。`--write-config` 在通过后导出标准 YAML，目标必须是新文件 |
 | `auto --trusted-local-subscription` | 开关 | 允许可信本机候选复用 CLI 登录订阅 |
 
 ### 报告、比较与归档
 
 | 命令 | 位置参数 | 常用选项与默认值 |
 | --- | --- | --- |
-| `report` | 运行目录 | `--prices` 重算价格，`-o/--output` 输出到新目录，`--exploratory` 显示参考差值，`--offline` 只重算 JSON |
+| `report` | 运行目录 | `--prices` 重算价格，`-o/--output` 输出到新目录，`--exploratory` 显示参考差值，`--offline` 只重算 JSON，`--standard` 刷新 JSON 和标准 Markdown（跳过报告 Agent） |
 | `report`（AI 报表） | 运行目录 | `--agent codex\|claude-code` 配合 `--image`、`--model`，可选 `--host`（与 `--offline` 互斥） |
 | `analyze-failures` | 运行目录 | `--image`、`--model` 必填；可选 `--harness`、`--host`、`--limit`（默认 10）、`--timeout`（默认 120 秒） |
 | `compare` | 无 | 重复填写 `--arm LABEL=DIR:CANDIDATE`，可用 `--baseline LABEL` 指定基准；支持 `--prices`、`--exploratory`、`-o` |

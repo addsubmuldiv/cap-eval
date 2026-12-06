@@ -30,9 +30,9 @@ def single_run_decision(candidates, comparisons, *, model_expected=False):
     model_expected = bool(model_expected or any(r["models"] for r in rows))
     complete = len(rows) > 1 and all(r["valid"] == r["planned"] and r["planned"] > 0 for r in rows)
     comparable = complete and grade != "incompatible" and len({r["planned"] for r in rows}) == 1
-    tokens_complete = comparable and model_expected and all(finite(r["tokens"]) for r in rows)
+    tokens_complete = model_expected and bool(rows) and all(finite(r["tokens"]) for r in rows)
     same_models = len({tuple(r["models"]) for r in rows}) == 1
-    token_comparable = tokens_complete and same_models
+    token_comparable = comparable and tokens_complete and same_models
     time_comparable = comparable and all(finite(r["seconds"]) for r in rows)
     limits = []
     if len(rows) > 1 and not complete:

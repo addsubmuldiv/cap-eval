@@ -47,7 +47,7 @@ def test_freeze_litellm_catalog_prices_request_boundaries_without_charging_a_gat
     estimate = summarize_pricing([usage], book)["estimated"]
     assert estimate["observed"] == {"USD": "0.004063"} and estimate["total"] is None
     assert estimate["gaps"] == {"missing_request_size": 1}
-    assert estimate["priced_by_scope"] == {"request": 2} and estimate["assumptions"] == {"standard_tier": 2}
+    assert estimate["priced_by_scope"] == {"request": 2} and estimate["assumptions"] == {}
     samples = [measured(100, provider="my-router"), measured(100, billing="gateway")]
     unknown = summarize_pricing([usage_result("api", samples, complete=True)], book)["estimated"]
     assert unknown["gaps"] == {"unknown_provider": 2} and unknown["observed"] == {}

@@ -109,7 +109,9 @@ class RunJob:
 
 
 class RunInProgress(EvalError):
-    pass
+    def __init__(self, job: dict):
+        super().__init__("已有评测正在运行，请在「运行进展」查看当前评测。")
+        self.job = job
 
 
 def _subprocess_env() -> dict[str, str]:
@@ -132,7 +134,6 @@ def _save_openai_key(key: str) -> None:
         scratch.replace(path)
     finally:
         scratch.unlink(missing_ok=True)
-    os.environ[OPENAI_KEY_NAME] = key
 
 
 class UIState:
@@ -147,6 +148,7 @@ class UIState:
         self.config_lock = threading.Lock()
         self.config_assistant_lock = threading.Lock()
         self.credential_lock = threading.Lock()
+        self.openai_key_from_environment = bool(os.environ.get(OPENAI_KEY_NAME))
 
     def discover_runs(self) -> list[dict]:
         """Find run directories under runs_root (or if workspace itself is a run dir)."""
@@ -212,8 +214,9 @@ class UIState:
         job = RunJob(job_id=job_id, config_path=config_path, run_dir=output_dir)
         with self.jobs_lock:
             for existing in self.jobs.values():
-                if existing.snapshot()["status"] == "running":
-                    raise RunInProgress("已有评测正在运行，请在「运行进展」查看当前评测。")
+                snapshot = existing.snapshot()
+                if snapshot["status"] == "running":
+                    raise RunInProgress(snapshot)
             self.jobs[job_id] = job
 
         def _worker() -> None:
@@ -370,19 +373,23 @@ def _trial_log_sources(run_dir: Path, attempt: Path, task: str, candidate: str, 
     return sources
 
 
+def _read_file_tail(path: Path, limit: int) -> tuple[bytes, bool]:
+    with path.open("rb") as stream:
+        start = max(0, stream.seek(0, os.SEEK_END) - limit)
+        stream.seek(start)
+        return stream.read(limit), bool(start)
+
+
 def _live_trial_logs(sources: list) -> dict:
     blocks = []
     updated = None
     for stamp, path, label in sorted(sources, key=lambda source: (source[0], source[2], source[1]))[-12:]:
         try:
-            with path.open("rb") as stream:
-                start = max(0, stream.seek(0, os.SEEK_END) - 24000)
-                stream.seek(start)
-                raw = stream.read(24000)
+            raw, truncated = _read_file_tail(path, 24000)
         except OSError:
             continue
         lines = raw.decode("utf-8", errors="replace").splitlines()
-        if start:
+        if truncated:
             lines = lines[1:]
         if path.name == "model-requests.jsonl":
             preview = summarize_model_requests(lines)
@@ -395,10 +402,13 @@ def _live_trial_logs(sources: list) -> dict:
 
 
 def _read_text_safe(path: Path, max_chars: int = 24000) -> str | None:
-    if not path.is_file():
+    try:
+        # Four bytes cover any UTF-8 code point. Allow CRLF normalization too.
+        raw, truncated = _read_file_tail(path, max_chars * 4)
+    except (FileNotFoundError, IsADirectoryError):
         return None
-    text = path.read_text(encoding="utf-8", errors="replace")
-    if len(text) > max_chars:
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    if truncated or len(text) > max_chars:
         return "... (truncated) ...\n" + text[-max_chars:]
     return text
 
@@ -621,11 +631,14 @@ def make_handler(state: UIState):
             try:
                 with state.credential_lock:
                     _save_openai_key(key)
+                    if not state.openai_key_from_environment:
+                        os.environ[OPENAI_KEY_NAME] = key
             except OSError:
                 self._send_json({"error": "保存 API Key 失败，请检查服务的凭证目录是否可写。"},
                                 HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
-            self._send_json({"configured": True})
+            source = "environment" if state.openai_key_from_environment else "saved"
+            self._send_json({"configured": True, "source": source})
 
         def _serve_static(self, rel_path: str) -> None:
             clean = rel_path.lstrip("/") or "index.html"
@@ -675,7 +688,7 @@ def make_handler(state: UIState):
                     discovered_tasks = []
                     if isinstance(parsed_cfg, dict) and isinstance(parsed_cfg.get("tasks"), dict):
                         td = parsed_cfg["tasks"].get("directory")
-                        if td:
+                        if isinstance(td, str) and td:
                             tasks_dir = (state.config_path.parent / td).resolve()
                     if tasks_dir.is_dir():
                         for sub in sorted(tasks_dir.iterdir()):
@@ -876,21 +889,27 @@ def make_handler(state: UIState):
                     if not self._allow_saved_ssh(config):
                         return
                     revision = body.get("revision")
+                    check_requested = body.get("preflight", True)
+                    if not isinstance(check_requested, bool):
+                        raise EvalError("preflight must be a boolean")
                     with state.config_lock:
                         if revision is not None and _config_snapshot(state.config_path)[2] != revision:
                             self._send_json({"error": "配置文件已从别处修改，请重新加载后再保存。"}, HTTPStatus.CONFLICT)
                             return
-                        with _draft_file(state.config_path, text) as scratch:
-                            check = _run_preflight(scratch)
+                        check = None
+                        if check_requested:
+                            with _draft_file(state.config_path, text) as scratch:
+                                check = _run_preflight(scratch)
                         current = _config_snapshot(state.config_path)
                         if revision is not None and current[2] != revision:
                             self._send_json({"error": "预检期间配置文件已从别处修改，请重新加载。"}, HTTPStatus.CONFLICT)
                             return
-                        if check["ok"] and (not current[0] or current[1].replace("\r\n", "\n") != text.replace("\r\n", "\n")):
+                        saved = check is None or check["ok"]
+                        if saved and (not current[0] or current[1].replace("\r\n", "\n") != text.replace("\r\n", "\n")):
                             write_text(state.config_path, text)
                         _, saved_yaml, saved_revision = _config_snapshot(state.config_path)
                     self._send_json({
-                        "saved": check["ok"], "path": str(state.config_path), "check": check,
+                        "saved": saved, "path": str(state.config_path), "check": check,
                         "yaml": saved_yaml, "config": config, "revision": saved_revision,
                         "task_editor": _task_editor_data(config, state.config_path.parent),
                     })
@@ -1010,7 +1029,8 @@ def make_handler(state: UIState):
                         raise EvalError("评测结果尚未生成。")
                     latest = state.latest_job()
                     if latest and latest["status"] == "running":
-                        raise EvalError("请等待当前评测结束再重新生成报告。")
+                        self._send_json({"error": "请等待当前评测结束再重新生成报告。"}, HTTPStatus.CONFLICT)
+                        return
                     profile = windows_report_profile(read_json(run_dir / REPORT_AGENT_CONFIG))
                     timeout = profile["timeout_seconds"] + 35
                     proc = subprocess.run([sys.executable, "-m", "cap_eval", "report", str(run_dir)],
@@ -1039,7 +1059,7 @@ def make_handler(state: UIState):
             except subprocess.TimeoutExpired:
                 self._send_json({"error": "重新生成报告超时。"}, HTTPStatus.GATEWAY_TIMEOUT)
             except RunInProgress as exc:
-                self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+                self._send_json({"error": str(exc), "active_job": exc.job}, HTTPStatus.CONFLICT)
             except (EvalError, KeyError, ValueError, yaml.YAMLError) as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
@@ -1063,11 +1083,12 @@ def serve_ui(
     runs = (runs_root or (ws / "runs")).resolve()
     state = UIState(ws, cfg, runs)
     server = ThreadingHTTPServer((host, port), make_handler(state))
-    try:
-        if key := read_saved_openai_key():
-            os.environ[OPENAI_KEY_NAME] = key
-    except (OSError, ValueError):
-        print("Could not read the saved OpenAI API key.")
+    if not state.openai_key_from_environment:
+        try:
+            if key := read_saved_openai_key():
+                os.environ[OPENAI_KEY_NAME] = key
+        except (OSError, ValueError):
+            print("Could not read the saved OpenAI API key.")
     url = f"http://{host}:{server.server_port}/"
     print(f"CapEval Web UI running at {url}")
     print(f"Workspace: {ws}")

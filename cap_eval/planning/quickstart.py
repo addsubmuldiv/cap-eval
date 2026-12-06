@@ -523,8 +523,10 @@ def native_template(config, sandbox, check, existing, *, probe_harness=True):
         return {}
     if requested == "auto" and frozen in choices:
         choices = (frozen,)
-    available = (choices if not probe_harness and len(choices) == 1
-                 else [kind for kind in choices if check_harness(kind, sandbox, check, all_targets=True)])
+    # An excluded candidate still needs a manifest entry. Its frozen harness or
+    # profile and usage select the route without requiring its CLI on this host.
+    available = ([kind for kind in choices if check_harness(kind, sandbox, check, all_targets=True)]
+                 if probe_harness else choices)
     if not available:
         check.issue("harness", f"Install {' or '.join(choices)} on the execution host or in the selected image.")
         return {}
@@ -779,12 +781,13 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
             if saved and saved.get("harness"):
                 mode = archived_credential_mode(saved)
                 prior = {"candidates": [saved], "quickstart": {"harness": saved["harness"], "credential_mode": mode}}
+        probe_harness = not only or identifier in only
         cache_key = json_digest({"harness": effective.get("harness", "auto"), "model": effective.get("model", "auto"),
                                  "usage": settings, "prior": (prior or {}).get("quickstart", {}),
                                  "prior_entries": [c.get("entry") for c in (prior or {}).get("candidates", [])],
-                                 "probe_harness": not only or identifier in only})
+                                 "probe_harness": probe_harness})
         if cache_key not in native_cache:
-            resolved = native_template(effective, sandbox, check, prior, probe_harness=not only or identifier in only)
+            resolved = native_template(effective, sandbox, check, prior, probe_harness=probe_harness)
             if resolved:
                 harness = resolved["harness"]
                 if settings.get("format", harness) != harness or settings.get("metering", HARNESSES[harness][1]) != HARNESSES[harness][1]:

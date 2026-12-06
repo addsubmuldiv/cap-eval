@@ -119,6 +119,36 @@ def test_ui_discovers_inherited_multinode_and_allows_a_single_node_override(tmp_
     assert not (tmp_path / "eval.yaml").exists()
 
 
+def test_ui_can_save_without_preflight_but_a_failed_run_still_stops_before_trials(tmp_path, monkeypatch):
+    from cap_eval.ui import server
+
+    project = tmp_path / "demo"
+    init_project(project, template="script")
+    monkeypatch.setattr(server, "_run_preflight", lambda *_: pytest.fail("Saving alone must not run preflight"))
+    with _ui_server(project) as base:
+        endpoint = f"{base}/api/project-config"
+        initial = _req(endpoint)[1]
+        draft = {**initial["config"], "tasks": {"directory": "./missing-tasks"}}
+        _, result = _req(endpoint, "PUT", {"config": draft, "revision": initial["revision"], "preflight": False})
+        assert result["saved"] and result["check"] is None
+        assert _req(endpoint)[1]["config"]["tasks"] == draft["tasks"]
+        _, run = _req(f"{base}/api/run", "POST", {"revision": result["revision"]})
+        job = _finished_job(base, run["job_id"])
+        assert job["status"] == "error"
+        assert "missing-tasks" in "\n".join(job["logs"])
+        assert not (Path(run["run_dir"]) / "manifest.json").exists()
+
+
+def test_trial_log_tail_keeps_utf8_characters_and_only_reads_a_bounded_suffix(tmp_path):
+    from cap_eval.ui.server import _read_file_tail, _read_text_safe
+
+    log = tmp_path / "distributed.log"
+    log.write_bytes(("旧记录\n" * 100_000 + "验收结果😀\r\n").encode("utf-8"))
+    tail, truncated = _read_file_tail(log, 16)
+    assert truncated and len(tail) == 16
+    assert _read_text_safe(log, max_chars=6) == "... (truncated) ...\n验收结果😀\n"
+
+
 def test_ui_saves_multinode_as_a_profile_form_field(tmp_path, monkeypatch):
     monkeypatch.setenv("CAP_EVAL_CONFIG", str(tmp_path / "profiles.yaml"))
     pool = {"backend": "local-docker", "worker_image": "training:cpu", "workers": ["sim-a", "sim-b"]}
@@ -363,7 +393,9 @@ def test_ui_streams_trial_output_and_prevents_duplicate_runs(tmp_path: Path) -> 
             with pytest.raises(HTTPError) as conflict:
                 _req(f"{base}/api/run", "POST", {"profile": "other"})
             assert conflict.value.code == 409
-            assert "已有评测正在运行" in json.load(conflict.value)["error"]
+            payload = json.load(conflict.value)
+            assert "已有评测正在运行" in payload["error"]
+            assert payload["active_job"]["job_id"] == started["job_id"]
             assert _req(f"{base}/api/workspace")[1]["latest_job"]["job_id"] == started["job_id"]
             for _ in range(80):
                 _, job = _req(job_url)
@@ -532,7 +564,7 @@ def test_ui_saves_openai_key_for_checks_without_returning_it(tmp_path, monkeypat
         assert _req(f"{base}/api/project-config/check", "POST", {}) == (200, {"ok": False})
         assert not key_file.exists()
 
-        assert _req(endpoint, "POST", {"key": key}, origin=base) == (200, {"configured": True})
+        assert _req(endpoint, "POST", {"key": key}, origin=base) == (200, {"configured": True, "source": "saved"})
         assert key_file.read_text(encoding="ascii") == key
         if os.name == "posix":
             assert key_file.stat().st_mode & 0o077 == 0
@@ -548,6 +580,41 @@ def test_ui_saves_openai_key_for_checks_without_returning_it(tmp_path, monkeypat
         assert invalid.value.code == 400
         assert "fixture-invalid" not in invalid.value.read().decode("utf-8")
         assert key_file.read_text(encoding="ascii") == key
+
+
+def test_ui_key_save_keeps_explicit_environment_key_active(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("CAP_EVAL_SECRETS_DIR", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "explicit-fixture")
+    with _ui_server(tmp_path) as base:
+        result = _req(f"{base}/api/credentials/openai", "POST", {"key": "saved-fixture"}, origin=base)
+        assert result == (200, {"configured": True, "source": "environment"})
+    assert (tmp_path / "openai-api-key").read_text(encoding="ascii") == "saved-fixture"
+    assert os.environ["OPENAI_API_KEY"] == "explicit-fixture"
+
+
+def test_ui_server_starts_with_explicit_key_even_if_a_key_was_saved(tmp_path, monkeypatch):
+    from cap_eval.ui import server
+
+    monkeypatch.setenv("CAP_EVAL_SECRETS_DIR", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "explicit-fixture")
+    (tmp_path / "openai-api-key").write_text("saved-fixture", encoding="ascii")
+    observed = []
+
+    class TestServer:
+        server_port = 18765
+
+        def __init__(self, *_):
+            pass
+
+        def serve_forever(self):
+            observed.append(os.environ.get("OPENAI_API_KEY"))
+
+        def server_close(self):
+            pass
+
+    monkeypatch.setattr(server, "ThreadingHTTPServer", TestServer)
+    server.serve_ui(tmp_path, open_browser=False)
+    assert observed == ["explicit-fixture"]
 
 
 def test_ui_lists_local_codex_models_and_exposes_retryable_errors(tmp_path, monkeypatch) -> None:

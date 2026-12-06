@@ -53,11 +53,12 @@ def import_records(config, run, rows):
 def test_crossrun_counts_retries_checks_tiers_and_allows_model_routing(tmp_path, monkeypatch):
     config = write_case(tmp_path)
     base = tmp_path / "base"
-    import_records(config, base, [entry("old", [sample("main", 1100)])])
+    import_records(config, base, [entry("old", [sample("main", 1100, "default")])])
     monkeypatch.setattr("cap_eval.planning.config.platform.python_version", lambda: "different-launcher")
     for name, rows in [
         ("retry", [entry("new", [sample("main", 2200)], "infra_error"), entry("new", [sample("main", 1100)])]),
         ("multi", [entry("new", [sample("main", 500), sample("small", 200)])]),
+        ("auto-tier", [entry("new", [sample("main", 1100, "auto")])]),
         ("tier", [entry("new", [sample("main", 1100, "priority")])]),
     ]:
         run = tmp_path / name
@@ -72,6 +73,9 @@ def test_crossrun_counts_retries_checks_tiers_and_allows_model_routing(tmp_path,
         elif name == "multi":
             assert result["status"] == "exploratory" and row["pass_delta_pp"] == 0
             assert row["token_delta"] is None and row["cost_delta"]["delta"] == "-0.0005"
+        elif name == "auto-tier":
+            assert "service_tier" not in row["incompatible"]
+            assert row["cost_delta"]["delta"] == "0"
         else:
             assert result["status"] == "incompatible" and "service_tier" in row["incompatible"]
             assert row["cost_delta"] is None

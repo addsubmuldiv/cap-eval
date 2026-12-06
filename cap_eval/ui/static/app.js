@@ -154,7 +154,11 @@
       ...opts,
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const error = new Error(data.error || `HTTP ${res.status}`);
+      error.activeJob = data.active_job;
+      throw error;
+    }
     return data;
   }
 
@@ -670,11 +674,15 @@
     showProfileKeyStatus("正在保存密钥…");
     let saved = false;
     try {
-      await api("/api/credentials/openai", { method: "POST", body: JSON.stringify({ key: input.value }) });
+      const result = await api("/api/credentials/openai", { method: "POST", body: JSON.stringify({ key: input.value }) });
       saved = true;
       input.value = "";
       const data = state.profileCatalog;
       renderProfiles({ ...data, env_keys: { ...data.env_keys, OPENAI_API_KEY: true } });
+      if (result.source === "environment") {
+        showProfileKeyStatus("密钥已保存。当前服务优先使用启动时设置的 OPENAI_API_KEY。");
+        return;
+      }
       showProfileKeyStatus("密钥已保存，正在重新预检…");
       const check = await runPreflight();
       showProfileKeyStatus(check.ok ? "密钥已保存，预检通过。" : "密钥已保存。请查看预检结果。");
@@ -962,7 +970,12 @@
 
   function commandArgs(target) {
     if (target.startsWith("[")) {
-      const args = JSON.parse(target);
+      let args;
+      try {
+        args = JSON.parse(target);
+      } catch {
+        throw new Error('启动命令格式无效。请使用 JSON 字符串数组，例如 ["python", "workflow.py"]。');
+      }
       if (Array.isArray(args) && args.length && args.every(arg => typeof arg === "string")) return args;
       throw new Error("启动命令须为非空字符串数组。");
     }
@@ -1176,13 +1189,28 @@
     showEditMode(mode);
   }
 
-  async function saveConfig() {
-    const payload = { ...draftPayload(), revision: state.configData.revision };
-    const res = await requestPreflight(() => api("/api/project-config", { method: "PUT", body: JSON.stringify(payload) }),
-      result => result.check);
-    if (res.saved) loadConfigIntoEditor({ ...res, exists: true });
-    toast(res.saved ? "配置已保存，预检通过" : "预检未通过，草稿尚未写入文件", res.saved ? "ok" : "err");
-    return res.check;
+  async function saveConfig({ preflight = true, draft = draftPayload(), notify = true } = {}) {
+    const payload = { ...draft, revision: state.configData.revision, preflight };
+    const writeConfig = () => api("/api/project-config", { method: "PUT", body: JSON.stringify(payload) });
+    const res = preflight ? await requestPreflight(writeConfig, result => result.check) : await writeConfig();
+    if (res.saved) {
+      loadConfigIntoEditor({ ...res, exists: true });
+      $("#ctx-config").textContent = res.path;
+      if (!preflight) {
+        state.preflightRequest += 1;
+        const pill = $("#preflight-status-pill");
+        const body = $("#preflight-body");
+        pill.className = "status-pill muted";
+        pill.textContent = "未检查";
+        body.removeAttribute("aria-busy");
+        body.textContent = "配置已保存。可现在预检，或在开跑时检查。";
+      }
+    }
+    if (notify) {
+      const message = res.saved ? (preflight ? "配置已保存，预检通过" : "配置已保存")
+        : "预检未通过，可点「仅保存」保留当前配置";
+      toast(message, res.saved ? "ok" : "err");
+    }
   }
 
   async function configAction(action) {
@@ -1369,13 +1397,16 @@
     state.startingJob = true;
     renderRunActions();
     try {
-      const check = await saveConfig();
-      if (!check.ok) {
-        toast("预检未通过，请先修复右侧标红问题", "err");
-        return;
+      const draft = draftPayload();
+      if (!state.configData.exists || draft.yaml !== state.configData.yaml) {
+        await saveConfig({ preflight: false, draft, notify: false });
       }
       const started = await api("/api/run", { method: "POST", body: JSON.stringify({ revision: state.configData.revision }) });
       followJob(started, true);
+    } catch (error) {
+      if (error.activeJob?.status !== "running") throw error;
+      toast(error.message, "err");
+      followJob(error.activeJob, true);
     } finally {
       state.startingJob = false;
       renderRunActions();
@@ -2146,6 +2177,7 @@
       }
     });
 
+    $("#btn-save-config").addEventListener("click", () => configAction(() => saveConfig({ preflight: false })));
     $("#btn-save-check").addEventListener("click", () => configAction(saveConfig));
     $("#btn-save-run").addEventListener("click", () => configAction(startEvaluationRun));
     $("#btn-config-assistant").addEventListener("click", openConfigAssistant);

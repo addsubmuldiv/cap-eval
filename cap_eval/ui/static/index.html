@@ -78,7 +78,7 @@
         <div class="panel-toolbar">
           <div>
             <h1 class="panel-title">评测配置与预检</h1>
-            <p class="panel-subtitle">修改候选、题库、验收方式和预算。模型在「管理 Profile」中设置。预检通过后写入配置（不消耗模型费用）。</p>
+            <p class="panel-subtitle">修改候选、题库、验收方式和预算。模型在「管理 Profile」中设置。开跑前会检查配置和环境。</p>
           </div>
           <div class="toolbar-actions">
             <div class="segmented" role="group" aria-label="编辑模式">
@@ -86,6 +86,7 @@
               <button id="mode-yaml-btn" class="seg-btn">YAML 源码</button>
             </div>
             <button id="btn-config-assistant" class="btn btn-secondary" type="button">AI 辅助填写</button>
+            <button id="btn-save-config" class="btn btn-secondary">仅保存</button>
             <button id="btn-save-check" class="btn btn-secondary">保存并预检</button>
             <button id="btn-save-run" class="btn btn-primary">保存并开跑</button>
           </div>

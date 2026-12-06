@@ -45,6 +45,14 @@ def test_partial_or_incompatible_evidence():
     assert decision(a, b, grade="incompatible")["completion_leaders"] == []
 
 
+def test_single_candidate_usage_coverage_is_independent_of_comparability():
+    measured = single_run_decision([arm("raw", 6, 100, 40)], [])
+    assert "incomplete_tokens" not in measured["limitations"]
+    assert measured["status"] == "single_candidate" and measured["ranks"]["tokens"] == {}
+    partial = single_run_decision([arm("raw", 6, None, 40)], [])
+    assert "incomplete_tokens" in partial["limitations"]
+
+
 def test_ties_and_model_free_comparison():
     a, b = arm("a", 9, None, 40, models=()), arm("b", 9, None, 40, models=())
     c = arm("c", 6, None, 60, models=())

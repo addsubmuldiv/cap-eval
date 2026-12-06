@@ -70,7 +70,9 @@
 
 `cap-eval check eval.yaml` 不发起真实模型请求，也不自动拉取镜像，而是一次性检查所有可发现的问题（缺失文件、验收入口误放进工作区、缺少 API Key、镜像缺失或不一致、机器卡数不足等），发现错误时返回非零退出码。加 `--json` 可输出结构化 JSON，方便接入 CI。
 
-终端显式设置的 `OPENAI_API_KEY` 优先。未设置时，`check`、`run` 和 `auto` 会读取同一 CapEval 凭证目录里由网页保存的 OpenAI Key。
+网页服务和 CLI 都优先使用启动环境里的 `OPENAI_API_KEY`。未设置时，评测、预检、使用 OpenAI API 的报告和失败分析会读取网页保存的 Key。Windows 报告 Agent 使用它在 Profile 里的独立凭证。凭证位置见 [Profile 安全与凭证提示](software-profiles.md#内置-profile-一览)。
+
+网页的「仅保存」会保存能解析的 YAML，方便先填完配置，再处理镜像、凭证等问题。「保存并预检」会先验证再写入。「保存并开跑」保存改动后由评测进程执行一次完整预检，预检通过后才启动试次。
 
 在交互终端运行 `cap-eval run` 时，终端会实时刷新完成进度、通过/失败/故障统计以及各机器和卡号上的执行阶段；重定向 stdout 时，stdout 仅输出最终生成的报告路径。
 

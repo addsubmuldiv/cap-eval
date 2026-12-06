@@ -160,6 +160,10 @@ def model_has_multiple_tiers(book: dict | None, sample: dict) -> bool:
     return len({rule.get("tier", "standard") for rule in rules}) > 1
 
 
+def normalize_service_tier(tier: str | None) -> str | None:
+    return {"auto": "standard", "default": "standard", "fast": "priority"}.get(tier, tier)
+
+
 def select_rule(book: dict, sample: dict) -> tuple[str, dict] | str:
     model = sample["model"].strip().lower()
     if model == "unknown-model" or sample.get("model_source") in ("request", "unreported"):
@@ -184,8 +188,7 @@ def select_rule(book: dict, sample: dict) -> tuple[str, dict] | str:
         if tier is None:
             return "missing_schedule"
     if tier is None:
-        tier = sample.get("service_tier") or "standard"
-        tier = {"auto": "standard", "default": "standard", "fast": "priority"}.get(tier, tier)
+        tier = normalize_service_tier(sample.get("service_tier")) or "standard"
     for rule in rules:
         if rule.get("tier", "standard") != tier:
             continue
@@ -287,9 +290,8 @@ def estimate(book: dict, usages: list[dict], expected: int) -> dict:
             else:
                 priced += 1
                 priced_scopes[scope] += 1
-                if not sample.get("service_tier") and not sample.get("price_tier") and (
-                    not book["providers"].get(sample.get("provider"), {}).get("schedule")
-                ):
+                if (not sample.get("service_tier") and not sample.get("price_tier")
+                        and model_has_multiple_tiers(book, sample)):
                     assumptions["standard_tier"] += 1
     if expected > len(usages):
         gaps["missing_trial"] += expected - len(usages)

@@ -2,7 +2,7 @@
 
 import re
 
-from ..accounting.pricing import model_has_multiple_tiers, select_rule
+from ..accounting.pricing import model_has_multiple_tiers, normalize_service_tier, select_rule
 from ..storage import json_digest
 
 
@@ -169,8 +169,7 @@ def task_conditions(manifest, task, rows, prices, attempts=None):
             if not confirmed_model(sample):
                 continue
             # Keep observed service tier and the applied pricing tier separate when a user overrides the latter.
-            service = sample.get("service_tier")
-            service = {"default": "standard", "fast": "priority"}.get(service, service)
+            service = normalize_service_tier(sample.get("service_tier"))
             matched = select_rule(prices, sample) if prices else None
             tier = sample.get("price_tier")
             if not tier and isinstance(matched, tuple):

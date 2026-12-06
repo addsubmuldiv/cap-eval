@@ -33,13 +33,20 @@ def write(root, config):
     return path
 
 
-def test_project_directory_and_only_skip_an_unselected_explicit_cli(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("harness", [None, "auto", "claude-code", "codex"])
+def test_project_directory_and_only_skip_an_unselected_cli(tmp_path, monkeypatch, capsys, harness):
     config = fixture(tmp_path)
-    config["candidates"].append({"id": "claude", "kind": "agent", "harness": "claude-code"})
+    candidate = {"id": "baseline", "kind": "agent"}
+    if harness is not None:
+        candidate["harness"] = harness
+    config["candidates"].append(candidate)
     write(tmp_path, config)
-    monkeypatch.setattr(quickstart, "check_harness", lambda *args, **kwargs: None)
+    probed = []
+    monkeypatch.setattr(quickstart, "check_harness", lambda name, *args, **kwargs: probed.append(name))
     assert main(["check", str(tmp_path), "--json"]) == 1
-    assert "Install claude-code" in capsys.readouterr().out
+    assert "on the execution host" in capsys.readouterr().out
+    assert probed
+    probed.clear()
     assert main(["check", str(tmp_path), "--only", "wf", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["scale"]["trials"] == 1
     out = tmp_path / "run"
@@ -48,6 +55,7 @@ def test_project_directory_and_only_skip_an_unselected_explicit_cli(tmp_path, mo
     assert "Unknown --only candidate: typo" in captured.err and "Plan:" not in captured.err
     assert not out.exists()
     assert main(["run", str(tmp_path), "--only", "wf", "-o", str(out)]) == 0
+    assert probed == []
 
 
 def test_auto_export_creates_parent_after_preflight_and_never_writes_invalid_config(tmp_path, monkeypatch, capsys):
@@ -61,6 +69,12 @@ def test_auto_export_creates_parent_after_preflight_and_never_writes_invalid_con
     assert not output.parent.exists()
     assert main(args) == 0
     assert load_mapping(output)["candidates"][0]["id"] == "wf"
+    from cap_eval import cli
+    monkeypatch.setattr(cli, "preflight", lambda *args, **kwargs: pytest.fail("Existing export must fail before preflight"))
+    capsys.readouterr()
+    assert main(args) == 1
+    result = capsys.readouterr()
+    assert "Config already exists" in result.err and "Check passed" not in result.out
 
 
 def test_cli_uses_saved_openai_key_only_as_an_environment_fallback(tmp_path, monkeypatch):
@@ -72,11 +86,18 @@ def test_cli_uses_saved_openai_key_only_as_an_environment_fallback(tmp_path, mon
     (tmp_path / "openai-api-key").write_text("local-fixture", encoding="ascii")
     observed = []
     monkeypatch.setattr(cli, "check_command", lambda _args: observed.append(os.environ.get("OPENAI_API_KEY")) or 0)
+    def report_call(_args):
+        observed.append(os.environ.get("OPENAI_API_KEY"))
+        return tmp_path / "report.md"
+    monkeypatch.setattr(cli, "update_run", report_call)
     assert cli.main(["check"]) == 0
+    assert cli.main(["report", str(tmp_path)]) == 0
+    assert cli.main(["report", str(tmp_path), "--standard"]) == 0
+    assert cli.main(["analyze-failures", str(tmp_path), "--image", "example", "--model", "example"]) == 0
     assert "OPENAI_API_KEY" not in os.environ
     monkeypatch.setenv("OPENAI_API_KEY", "explicit-fixture")
     assert cli.main(["check"]) == 0
-    assert observed == ["local-fixture", "explicit-fixture"]
+    assert observed == ["local-fixture", "local-fixture", None, "local-fixture", "explicit-fixture"]
 
 
 def use_model_profile(config, model, *, reviewer=None):
