@@ -86,12 +86,17 @@ def create_rejected(stderr):
         if connect_failure:
             return True
         prefix = b'Error response from daemon: '
-        if line.startswith(prefix) and line[len(prefix):].lower().startswith((
-            b'no such image:', b'invalid mount config for type', b'invalid reference format',
-            b'error gathering device information while adding custom device', b'could not select device driver',
-            b'conflict. the container name ',
-        )):
-            return True
+        if line.startswith(prefix):
+            message = line[len(prefix):].lower()
+            if message.startswith((
+                b'no such image:', b'invalid mount config for type', b'invalid reference format',
+                b'error gathering device information while adding custom device', b'could not select device driver',
+                b'conflict. the container name ',
+            )):
+                return True
+            # Docker rejects out-of-range CPU limits while validating HostConfig.
+            if re.fullmatch(rb'range of cpus is from [0-9.]+ to [0-9.]+, as there are only [0-9]+ cpus available', message):
+                return True
     return False
 
 token_fd, token_state = locked('token-' + token)
@@ -666,6 +671,7 @@ class ResourcePool:
         self.reservations = {}
         self.cleanup_errors = {}
         self.last = {item.host.address: item for item in self.hosts}
+        self.probes = {}
 
     def bind(self, run_dir):
         self.journal = run_dir / "resource-leases.json"
@@ -699,6 +705,16 @@ class ResourcePool:
         complete = [row for row in self.last.values() if row.capacity() >= count]
         return max(complete, key=lambda row: row.capacity(free=True)).host.address if complete else None
 
+    def available_devices(self, host, deadline):
+        now = time.monotonic()
+        cached = self.probes.get(host.address)
+        if cached is not None and now - cached[0] < 1:
+            return cached[1:]
+        hidden = allocated_keys(host, deadline=deadline)
+        current = inventory(host, deadline=deadline)
+        self.probes[host.address] = (time.monotonic(), hidden, current)
+        return hidden, current
+
     def acquire(self, count, *, prefer=None, avoid=None, reserved_host=None, deadline=None):
         choices = []
         for status in self.hosts:
@@ -709,8 +725,7 @@ class ResourcePool:
                 choices.append((int(bool(avoid and avoid[0] == host.address)), self.active[host.address], host, ()))
                 continue
             try:
-                hidden = allocated_keys(host, deadline=deadline)
-                current = inventory(host, deadline=deadline)
+                hidden, current = self.available_devices(host, deadline)
             except (EvalError, OSError, subprocess.SubprocessError):
                 self.last.pop(host.address, None)
                 continue
@@ -750,8 +765,11 @@ class ResourcePool:
                 self.reservations[token]["keys"] = lease.keys
                 self.save()
                 if cards:
-                    held = {card.key for card in inventory(host, deadline=deadline) if card.state == "free"}
-                    if not set(lease.keys).issubset(held) or set(lease.keys) & allocated_keys(host, deadline=deadline):
+                    current = inventory(host, deadline=deadline)
+                    hidden = allocated_keys(host, deadline=deadline)
+                    self.probes[host.address] = (time.monotonic(), hidden, current)
+                    held = {card.key for card in current if card.state == "free"}
+                    if not set(lease.keys).issubset(held) or set(lease.keys) & hidden:
                         self.clear(host, token, deadline=deadline)
                         continue
                 self.active[host.address] += 1
@@ -769,5 +787,6 @@ class ResourcePool:
                     if card.key in lease.keys and card.state == "fault":
                         self.quarantined.add((lease.host.address, card.key))
         finally:
+            self.probes.pop(lease.host.address, None)
             self.active[lease.host.address] -= 1
             self.clear(lease.host, lease.token)

@@ -217,8 +217,11 @@ flowchart LR
     B --> C["隔离执行候选（本机 / Docker / 多机分卡）"]
     C --> D["统计模型用量（本地代理 / 原生日志）"]
     C --> E["独立验收（脚本 / 独立验收 Agent）"]
+    C --> T["按需申请训练节点与设备"]
+    T --> E
     D --> F["归档并生成 report-latest.md / report.json"]
     E --> F
+    F --> R["按 Profile 生成 AI 报告"]
     F --> G["compare 跨运行配对对比"]
 ```
 
@@ -237,8 +240,10 @@ flowchart LR
 | [CLI 参考、报告与对比](docs/cli-and-reports.md) | 子命令用法、归档目录结构、指标解读、复用基线与 `compare` 核对 |
 | [远程 Workflow 对照与自定义报告](docs/remote-workflow-example.md) | SSH 执行机上对比 Workflow 与裸 Agent，并用 Codex 生成自定义报告 |
 | [架构设计与模块说明](docs/architecture.md) | 设计原则、数据流与源码各目录职责 |
-| [模板指南](cap_eval/templates/README.md) · [可运行示例](examples/README.md) | 5 种开箱即用模板说明与内置示例（含 [FSDPTraining 案例](examples/fsdp-onboarding/README.md)） |
+| [模板指南](cap_eval/templates/README.md) · [可运行示例](examples/README.md) | 4 种开箱即用模板说明与内置示例（含 [FSDPTraining 案例](examples/fsdp-onboarding/README.md)） |
 | [配置生成 Skill](skills/cap-eval-config/SKILL.md) · [评测操作 Skill](skills/cap-eval/SKILL.md) | 让 Agent 自动生成 `eval.yaml` 或代为执行完整评测流程 |
+
+安装 Python 包后，可在安装环境的 `share/cap-eval/skills/cap-eval-config` 找到配置 Skill。评测操作 Skill 从仓库的 `skills/cap-eval` 复制。把对应 Skill 的整个目录放到 CLI 的 Skill 目录，例如 Codex 项目的 `.agents/skills/` 或 Claude Code 项目的 `.claude/skills/`，也可在 CapEval 配置里直接引用仓库路径。
 
 ---
 

@@ -127,7 +127,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | `trusted_local_subscription` | `false` | 是否允许明确可信的本机进程复用 CLI 登录订阅（Docker 模式禁止） |
 | `mounts` / `env` / `init_shell` | 可省略 | 只读挂载目录、容器环境变量、容器启动初始化脚本 |
 | `shm_size` / `pids_limit` / `tmpfs_exec` | 可省略 | 共享内存（如 `1g`）、进程上限（64–65536）、临时目录执行权限 |
-| `host` / `remote_root` / `relay_port` | `host` 默认 `local` | 静态固定机器：SSH 地址、远端工作目录与代理端口 |
+| `host` / `remote_root` / `relay_port` | `host` 默认 `local`，SSH 默认每用户私有工作目录和自动分配的转发端口 | 可指定 SSH 地址、远端工作目录和固定端口 |
 | `devices` / `device_groups` | 可省略 | 静态固定设备列表（`/dev/...`）与设备组权限（组可设 `auto`） |
 | `network` | 自动推导 | 根据用量采集自动选择 `none` 或 `relay`，通常不用手动填 |
 
@@ -165,7 +165,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | `run/auto/check --only CANDIDATE` | 默认检查或执行全部，可重复 | 只检查指定候选的运行环境，`run/auto` 也只执行这些候选。例如 `--only workflow` |
 | `run/auto --prepare-only` | 开关 | 只锁定版本和输入快照，不实际执行 |
 | `run/auto --retry-infra` | 开关（与 `--prepare-only` 互斥） | 修复环境/网络后，仅重跑之前遇到 `infra_error` 的轮次 |
-| `check --json` | 开关 | 输出结构化 JSON 诊断结果，方便接入 CI |
+| `check --json` / `auto --dry-run --json` | 开关 | 输出结构化预检结果，便于接入 CI |
 | `auto --tasks DIR --verifier PY` | 必填 | 免写 YAML 时指定题库目录和验收脚本 |
 | `auto --workflow NAME=PY / --skill DIR` | 至少一个候选，可重复 | 免写 YAML 时指定被测候选 |
 | `auto --with-baseline / --harness / --image / --machine` | 基线默认关闭，CLI 默认 `auto`，机器默认 `local` | 加上裸 Agent 对照组、选 CLI、指定镜像及执行机 |
@@ -192,6 +192,9 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | `CAP_EVAL_CONFIG` / `CAP_EVAL_SECRETS_DIR` | 全局 Profile 文件 / 本机保存凭证的目录 |
 | `CAP_EVAL_CODEX_AUTH_FILE` / `CAP_EVAL_CLAUDE_AUTH_FILE` | 可信本机订阅模式下分别指定 Codex 或 Claude Code 的登录凭证文件 |
 | `CAP_EVAL_SSH_KNOWN_HOSTS` | 密码方式连接训练节点时使用的可信 SSH 主机密钥文件 |
+| `OPENAI_API_KEY` / `OPENAI_BASE_URL` | 在启动端配置 OpenAI 兼容代理的凭证和可选服务地址 |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL` | 在启动端配置 Anthropic 兼容代理的凭证和可选服务地址 |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GEMINI_BASE_URL` | 在启动端配置 Gemini 代理的凭证和可选服务地址 |
 | `CAP_EVAL_BENCHFLOW_BIN` | 指定 BenchFlow CLI 的路径 |
 | `CAP_EVAL_HTTPS_PROXY` | Codex HTTPS 桥接的上游 HTTP 代理地址，URL 不带凭证 |
 

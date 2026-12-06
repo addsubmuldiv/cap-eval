@@ -12,7 +12,9 @@ import subprocess
 import sys
 
 from ..sandbox.command_sandbox import IMAGE, apply_init_shell, checked_docker, probe_codex_command, probe_options
-from .config import Plan, SCHEMA_VERSION, bounded_int, build_plan, entries, load_mapping, metadata, nonempty, normalize_sandbox, command, command_files, validate_candidate_usage, workflow_input
+from .config import (Plan, SCHEMA_VERSION, bounded_int, build_plan, command, command_files, command_name, entries,
+                     env_program_index, interpreter_options, load_mapping, metadata, nonempty, normalize_sandbox,
+                     validate_candidate_usage, workflow_input)
 from .project_config import (BUDGETS, CONTAINER_OPTIONS, DEFAULT_AGENT_ID, INTERNAL_PROFILE_FIELDS, LEGACY_COMPACT_FIELDS,
                              PROJECT_FIELDS, RUNTIME_FIELDS, STATIC_OPTIONS, candidate_specs,
                              existing_path, inherited_reviewer, is_authored_project, is_unified,
@@ -572,28 +574,14 @@ def relay_ready(meter, usage):
 
 
 def workflow_entry_index(argv):
-    """Recognize a script operand without mistaking inline code or module names for files.
-
-    This is deliberately narrow: arbitrary executables keep their own argument contract.
-    """
-    interpreter = Path(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe")
-    if interpreter not in ("python", "python3", "{python}", "bash", "sh", "node"):
-        return None
-    # Common flags that take no following argument. Unknown options may have their own operands.
-    no_operand = {"python": {"-u", "-B", "-E", "-I", "-O", "-OO", "-s", "-S", "-q", "-v", "-b", "-bb"},
-                  "bash": {"-e", "-u", "-x", "-n"}, "sh": {"-e", "-u", "-x", "-n"},
-                  "node": {"--enable-source-maps", "--no-warnings", "--trace-warnings"}}
-    family = "python" if interpreter in ("python", "python3", "{python}") else interpreter
-    for index, arg in enumerate(argv[1:], 1):
-        if arg == "--":
-            return index + 1 if index + 1 < len(argv) and argv[index + 1] != "-" else None
-        if arg in no_operand[family]:
-            continue
-        if arg.startswith("-"):
-            # Includes -c, -m, -e and runtime-specific options: don't infer their operand.
+    offset = 0
+    while command_name(argv[offset]) == "env":
+        index = env_program_index(argv[offset:])
+        if index is None:
             return None
-        return index
-    return None
+        offset += index
+    return next((offset + index for kind, index, word in interpreter_options(argv[offset:])
+                 if kind == "script" and word != "-"), None)
 
 
 def workflow_command(value, base, label, *, container=False):
@@ -606,8 +594,8 @@ def workflow_command(value, base, label, *, container=False):
         if index == 0 and arg in ("python", "python3", "{python}"):
             normalized.append("{python}")
             continue
-        # Paths in YAML refer to the project, while the child runs in the trial workspace.
-        # Only whole file arguments are pinned; flags and workspace-relative outputs stay literal.
+        # Only the command and its entry point imply project paths. Other arguments
+        # stay literal unless the author uses a project or trial placeholder.
         # Literal braces are legal in paths (including Windows sandbox folders). Only
         # recognized CapEval placeholders have deferred, per-trial meanings.
         project_path = "{root}" in arg or "{config_dir}" in arg
@@ -620,7 +608,7 @@ def workflow_command(value, base, label, *, container=False):
             absolute = Path(arg).expanduser().is_absolute() or PurePosixPath(arg).is_absolute()
             if not path.is_file() and (not container or project_path or not absolute):
                 raise EvalError(f"Workflow entry file does not exist: {path}")
-        if arg and not arg.startswith("-") and not deferred and not project_path and "\n" not in arg:
+        if index in (0, script_index) and arg and not arg.startswith("-") and not deferred and not project_path and "\n" not in arg:
             try:
                 path = base / Path(arg).expanduser()
                 if path.is_file() and (index != 0 or "/" in arg or "\\" in arg or Path(arg).is_absolute()):

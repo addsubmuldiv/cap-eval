@@ -24,7 +24,8 @@ CapEval 将候选完成任务所消耗的全部模型资源（主 Agent、子 Ag
 | --- | --- | --- | --- |
 | **本地 API 代理（推荐）** | `host_relay` | 容器或进程经本地代理访问上游 API，逐条请求记录完整用量、耗时与首 token 延迟（TTFT） | 正式评测、Docker 隔离、多机调度、需要最精确账本 |
 | **原生 CLI / SDK 日志** | `native_cli` | 在配置中指定 `usage.format` 或用 `cap-eval usage` 解析候选输出 / 会话日志 | 本机订阅模式、导入外部运行日志 |
-| **候选自报文件** | `host_controller` / 自定义 | 候选向 `CAP_EVAL_USAGE_FILE` 写入标准用量 JSON；未调模型时记录 `requests: 0` | 纯本地 Python Workflow 或自研 Agent 框架 |
+| **候选自报文件** | `command_reported` | 候选向 `CAP_EVAL_USAGE_FILE` 写入标准用量 JSON | 纯本地 Python Workflow 或自研 Agent 框架 |
+| **控制器回执** | `host_controller` | 框架确认候选尚未启动时记录零请求 | 预启动故障与受控适配器 |
 
 ### 本地 API 代理支持的协议
 
@@ -34,6 +35,8 @@ CapEval 将候选完成任务所消耗的全部模型资源（主 Agent、子 Ag
 
 > 并发请求的等待时间按时间区间的并集计算。上游明确声明不计费的拒绝可与后续成功请求合并结算；若出现无响应明细的 HTTP 错误、缺 usage 或流中断，账本会明确标注缺口。
 
+执行中代理把请求追加到 `model-requests.jsonl`，结束时写入完整的 `usage.json`。Docker 试次意外中断时，可从宿主机请求日志恢复已观测用量。整轮覆盖度仍会按中断处理。
+
 ---
 
 ## 二、支持的 11 种原生日志格式
@@ -42,7 +45,7 @@ CapEval 将候选完成任务所消耗的全部模型资源（主 Agent、子 Ag
 
 | 格式 | 对应的日志 / 导出内容 |
 | --- | --- |
-| `codex` | `codex exec --json` 的 JSONL（取最新累计量），或含 `token_usage_record` 的会话 JSONL（按响应 ID 逐请求读取） |
+| `codex` | `codex exec --json` 的 JSONL（取最新汇总，若出现多个汇总则标为部分覆盖），或含 `token_usage_record` 的会话 JSONL（按响应 ID 逐请求读取） |
 | `claude-code` | `claude -p --output-format json` 或 `--output-format stream-json --verbose`。优先读含子 Agent 的 `modelUsage`；中断时从逐消息记录恢复已观测输入与缓存 |
 | `openai-api` | Chat Completions / Responses API 的 JSON、JSONL 或带 usage 的流式事件 |
 | `anthropic-api` | Messages API 的 JSON、JSONL 或带 usage 的流式事件 |
@@ -98,6 +101,8 @@ cap-eval usage claude-code claude.jsonl \
 
 > 当使用订阅套餐（如 GLM Coding Plan）时，按量价算出的金额代表 **API 等价费用**，实际支出以订阅/平台扣费记录为准；客户端自身估算金额会单独列在回报金额栏，不与 API 价目表混淆。上述 `billing: subscription` 仅是第三方计费标记，实际凭证路由仍是 API 代理；应明确填写第三方 `provider`，配置相应宿主机 API Key 和 Base URL，不复用本机 CLI 登录。
 
+运行 Claude Code 候选时，在启动端设置 `ANTHROPIC_BASE_URL`，并按服务商说明设置 `ANTHROPIC_API_KEY` 或 `ANTHROPIC_AUTH_TOKEN`。从 Profile 选择 Claude Code 和服务商支持的模型。`billing: gateway` 表示通过网关结算，费用估算仍依赖所选价目表及请求回执。
+
 参考文档：[智谱按量价](https://docs.bigmodel.cn/cn/guide/start/pricing) · [智谱 Claude Code 配置](https://docs.bigmodel.cn/cn/guide/develop/claude) · [Z.ai 价目](https://docs.z.ai/guides/overview/pricing)
 
 ---
@@ -113,6 +118,8 @@ CapEval 在创建运行时会将价格表快照锁定写入归档，确保日后
 | `pricing: official` | **默认**。内置官方价目快照，包含智谱 GLM 请求长度档位、DeepSeek 北京时间峰谷价（含节假日自动判档）、Kimi 缓存写入价以及部分 OpenAI / Anthropic 模型 |
 | `pricing: litellm` | 随包固定的 [LiteLLM 模型价目快照](https://github.com/BerriAI/litellm/blob/763e8cd56db62fc1e422ac65bde5a4fc4773c43a/model_prices_and_context_window.json)，支持上下文长度阈值、服务档位与缓存写入 TTL |
 | `pricing: ./prices.json` | 自定义 JSON 价目文件，适用于第三方网关、企业合同价或新发布模型 |
+
+内置 DeepSeek 价目已包含北京时区的 2026、2027 年节假日。后续年份工作日白天缺少日历时，费用会标为缺口。周末和夜间依公开峰谷规则判档。[DeepSeek 费率说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [2027 年放假安排](https://chinajob.mohrss.gov.cn/h5/c/2026-11-09/635850.shtml)
 
 ### 2. 常用价格命令
 

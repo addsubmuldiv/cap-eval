@@ -407,6 +407,17 @@ tasks:
     assert read(output / "report.json") == report
 
 
+def test_default_static_tasks_use_multiple_parallel_slots():
+    from collections import deque
+    from cap_eval.execution.runner import run_parallel_slots
+    from cap_eval.execution.trials import Slot
+
+    pending = deque([Slot("a", "candidate", 1), Slot("b", "candidate", 1)])
+    barrier = threading.Barrier(2, timeout=3)
+    run_parallel_slots(pending, {"a": {}, "b": {}}, 2, lambda _slot: barrier.wait())
+    assert not pending
+
+
 def test_interrupted_attempt_is_preserved_when_allowing_another(fixture):
     output = fixture / "out"
     config = configure(fixture, ["next"])

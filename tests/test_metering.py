@@ -61,6 +61,56 @@ def test_ledger_keeps_failed_and_identical_http_calls_without_upstream_request_i
     }
 
 
+@pytest.mark.parametrize("task", [{}, {"sandbox": {"image": "test"}}])
+def test_interrupted_host_ledger_recovers_observations_from_journal(tmp_path, monkeypatch, task):
+    from cap_eval.accounting import metering
+    from cap_eval.execution.trials import interrupted_usage
+
+    journal = tmp_path / "model-requests.jsonl"
+    receipt = tmp_path / "usage.json"
+    ledger = UsageLedger(journal, snapshot_path=receipt)
+    writes = []
+
+    def write(path, value):
+        writes.append(path)
+        original(path, value)
+
+    original = metering.write_json
+    monkeypatch.setattr(metering, "write_json", write)
+    response = AnthropicUsage()
+    response.read_json(b'{"id":"one","model":"example","usage":{"input_tokens":4,"output_tokens":2}}')
+    ledger.finish(ledger.begin(response), 200, response)
+    ledger.begin(AnthropicUsage())
+    assert writes == [receipt]
+
+    recovered = interrupted_usage(tmp_path, {"model": "auto"}, task, {"usage": {"metering": "anthropic-relay"}})
+    assert recovered["requests"] == 2 and recovered["unresolved_requests"] == 1
+    assert recovered["by_model"]["example"] == {"input_tokens": 4, "output_tokens": 2}
+    assert recovered["provenance"] == "host_relay" and recovered["coverage"] == "partial"
+    ledger.close()
+    assert writes == [receipt, receipt]
+    assert all("event" not in json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines())
+
+
+def test_final_receipt_is_published_even_if_log_cannot_be_replaced(tmp_path, monkeypatch):
+    from cap_eval.accounting import metering
+
+    receipt = tmp_path / "usage.json"
+    ledger = UsageLedger(tmp_path / "model-requests.jsonl", snapshot_path=receipt)
+    response = AnthropicUsage()
+    response.read_json(b'{"id":"one","model":"example","usage":{"input_tokens":4,"output_tokens":2,'
+                       b'"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}')
+    ledger.finish(ledger.begin(response), 200, response)
+
+    def held_open(*args):
+        raise PermissionError("journal is open in another reader")
+
+    monkeypatch.setattr(metering, "write_text", held_open)
+    ledger.close()
+    assert read_usage(receipt)["coverage"] == "complete"
+    assert read_usage(receipt)["by_model"]["example"]["output_tokens"] == 2
+
+
 def test_duplicate_request_and_message_ids_are_not_proof_of_a_replay(tmp_path):
     ledger = UsageLedger(tmp_path / "gateway.jsonl")
     for provider_id in ("call-1", "call-2", "call-2"):
@@ -235,8 +285,11 @@ def test_absent_model_stays_unreported_and_legacy_observations_still_load(tmp_pa
 
 
 def test_anthropic_replay_requires_one_prior_original_even_if_responses_finish_out_of_order(tmp_path):
+    from cap_eval.accounting.metering import recover_open_ledger
+
     path = tmp_path / "requests.jsonl"
-    ledger = UsageLedger(path)
+    receipt = tmp_path / "usage.json"
+    ledger = UsageLedger(path, snapshot_path=receipt)
     exchange = ("route and request digest", "complete response digest")
     calls = []
     for replayed in (False, True, False, True):
@@ -245,12 +298,16 @@ def test_anthropic_replay_requires_one_prior_original_even_if_responses_finish_o
         number = ledger.begin(response)
         ledger.response_started(number, 200, "same-request", {}, replayed=replayed)
         calls.append((number, response))
-    for number, response in reversed(calls):
-        ledger.finish(number, 200, response, exchange=exchange)
+    # Keep a real read handle open, including on Windows where it prevents replacing this file.
+    with path.open("rb"):
+        for number, response in reversed(calls):
+            ledger.finish(number, 200, response, exchange=exchange)
+        recovered = recover_open_ledger(path, read_usage(receipt))
+    assert recovered["by_model"]["m"] == {"input_tokens": 24, "output_tokens": 6}
+    assert recovered["complete_requests"] == 4 and recovered["unresolved_requests"] == 0
+    ledger.close()
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert [row.get("replay_of_request") for row in rows] == [None, 1, None, None]
-    ledger.close()
-    assert [json.loads(line) for line in path.read_text().splitlines()] == rows
     assert ledger.snapshot()["by_model"]["m"] == {"input_tokens": 24, "output_tokens": 6}
 
 

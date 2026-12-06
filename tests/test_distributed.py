@@ -142,7 +142,7 @@ def test_ssh_gpu_workers_forward_local_rdma_devices_and_groups(tmp_path, monkeyp
             assert paths == devices
             return [1000, 1100]
 
-        return SimpleNamespace(work_root="/tmp/worker", remote_ids=lambda: (1000, 1000), run=run,
+        return SimpleNamespace(work_directory=lambda **_: "/tmp/worker", remote_ids=lambda: (1000, 1000), run=run,
                                device_gids=device_gids, upload_path=lambda *_args: None)
 
     def claim(host, cards, count, token, identity, *, required):
@@ -197,7 +197,7 @@ def test_unacknowledged_ssh_create_stays_for_fenced_recovery(tmp_path, monkeypat
     group = SSHGroup({**pool, **request}, tmp_path)
     calls, cleaned = [], []
     for index, (node, status) in enumerate(zip(pool["workers"], statuses, strict=True)):
-        remote = SimpleNamespace(work_root="/tmp/worker", remote_ids=lambda: (1000, 1000),
+        remote = SimpleNamespace(work_directory=lambda **_: "/tmp/worker", remote_ids=lambda: (1000, 1000),
                                  run=lambda *_a, **_kw: None, upload_path=lambda *_a, **_kw: None)
         lease = Lease(Host(node["ssh"], remote), status.cards, str(index) * 32, status.identity)
         group.entries.append({**node, "token": lease.token, "stages": []})

@@ -232,7 +232,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .trial-tile {
   background: #f8fafc; border: 1px solid var(--border); border-radius: 6px; padding: 10px;
   display: flex; flex-direction: column; gap: 6px;
+  text-align: left; color: inherit; font: inherit;
 }
+.trial-tile > span { width: 100%; }
 .trial-tile.running { border-color: var(--info); box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.12); }
 .live-activity::before {
   content: ""; width: .75em; height: .75em; border: 1.5px solid currentColor;

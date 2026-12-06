@@ -17,6 +17,7 @@
 - [四、复用已有基线与跨运行对比（`compare`）](#四复用已有基线与跨运行对比compare)
   - [严格的可比性核对](#严格的可比性核对)
   - [退出码一览与验收异常（`verification_error`）](#退出码一览与验收异常verification_error)
+- [常见报错](#常见报错)
 
 ---
 
@@ -43,6 +44,7 @@
 启动评测、修改配置和预检需通过启动端的回环地址访问，例如 `http://127.0.0.1:18765/`。用 `--host 0.0.0.0` 或 `--host ::` 监听所有地址时，浏览器会自动打开对应的回环地址。通过机器名或局域网地址进入的页面会标注「只读访问」，可以查看归档和运行进展。若只监听一个局域网地址，需要改用回环地址或通配地址监听，才能在本机编辑。
 
 - 「仅保存」将当前可解析的 YAML 写入项目，环境尚未就绪时也能保留配置。
+- 「检查草稿」直接预检当前编辑内容。表单保存会重新生成 YAML，在「YAML 源码」中编辑并保存可以保留注释。
 - 「保存并预检」检查当前草稿，通过后写盘。继续编辑时，预检状态会变为「待预检」。
 - 「保存并开跑」会对修改过的草稿，以及「仅保存」后尚未通过预检的配置进行预检。通过后才写盘并启动 CLI。预检失败时，配置页保留草稿并列出原因，已保存的配置继续留在磁盘上。CLI 在执行前也会检查当时的环境。
 
@@ -60,7 +62,7 @@
 - `--jobs <N>`：并发槽位数；单机默认 `1`，多机自动分卡时默认等于可用机器数。
 - `--prepare-only`：只生成锁定清单 `manifest.json` 和输入快照，不实际执行。
 - `--retry-infra`：修复环境或网络问题后，仅重跑之前遇到 `infra_error` 的轮次，已有效验收的 `pass`/`fail` 结果保持不变。
-- `auto` 专属参数：`--skill <dir>`、`--workflow NAME=PATH`、`--with-baseline`、`--tasks <dir>`、`--verifier <py>`、`--harness {auto,codex,claude-code}`、`--machine <addr>`、`--image <tag>`、`--trusted-local-subscription`、`--dry-run`、`--write-config FILE`。
+- `auto` 专属参数：`--skill <dir>`、`--workflow NAME=PATH`、`--with-baseline`、`--tasks <dir>`、`--verifier <py>`、`--harness {auto,codex,claude-code}`、`--machine <addr>`、`--image <tag>`、`--trusted-local-subscription`、`--dry-run`、`--json`（需配合 `--dry-run`）、`--write-config FILE`。
 
 ### 单次评测怎么用（不用配 `compare`）
 
@@ -69,7 +71,7 @@
 单次运行结束后，报告会自动把每个候选的**通过题数、有效验收次数、总 Token、总耗时**以及自定义指标并列展示出来；报告本身不做“加权打总分”，也不需要额外再跑一次 `compare`。
 
 如果想在写 YAML 之前先用 `cap-eval auto` 试跑：
-- 先加 `--dry-run` 做免费预检，确认候选、题目和环境没问题再去掉 `--dry-run` 开跑；
+  - 先加 `--dry-run` 做免费预检，确认候选、题目和环境后去掉 `--dry-run` 开跑。用 `--dry-run --json` 可读取诊断和评测规模。
 - 加 `--write-config eval.yaml` 可在预检通过后导出可编辑 YAML。CapEval 会创建缺失的父目录，并保留已存在的文件。
   - 在原项目目录导出时，会保留题目自动扫描及 `task.yaml` 的继承关系；
   - 本机项目导出到其他目录时，会把逐题配置展开到 `tasks.entries`（仍引用原绝对路径，无需复制文件）；
@@ -78,11 +80,11 @@
 
 ### 预检（`check`）与实时进度
 
-`cap-eval check eval.yaml` 不发起真实模型请求，也不自动拉取镜像，而是一次性检查所有可发现的问题（缺失文件、验收入口误放进工作区、缺少 API Key、镜像缺失或不一致、机器卡数不足等），发现错误时返回非零退出码。加 `--json` 可输出结构化 JSON。CI 可以读取 `ok` 判断是否通过，读取 `issues` 中每项的 `field`、`severity` 和 `message` 获取原因。输出还包括 `profile`、`candidates`、`tasks`、`machines` 和 `scale`，其中 `scale` 仅在通过后给出。
+`cap-eval check eval.yaml` 会检查配置、文件、凭证、镜像和资源。预检不发模型请求，也不拉取镜像。配置结构无效时，先修复结构错误再重试。加 `--json` 可输出结构化 JSON。CI 可以读取 `ok` 判断是否通过，读取 `issues` 中每项的 `field`、`severity` 和 `message` 获取原因。输出还包括 `profile`、`candidates`、`tasks`、`machines` 和 `scale`。只有预检通过时才给出 `scale`。
 
 网页服务和 CLI 都优先使用启动环境里的 `OPENAI_API_KEY`。未设置时，评测、预检、使用 OpenAI API 的报告和失败分析会读取网页保存的 Key。Windows 报告 Agent 使用它在 Profile 里的独立凭证。凭证位置见 [Profile 安全与凭证提示](software-profiles.md#内置-profile-一览)。
 
-在交互终端运行 `cap-eval run` 时，终端会实时刷新完成进度、通过/失败/故障统计以及各机器和卡号上的执行阶段；重定向 stdout 时，stdout 仅输出最终生成的报告路径。
+`cap-eval run` 启动前会在 stderr 显示候选运行环境及计费方式。stderr 连接交互终端时还会实时刷新完成进度、通过/失败/故障统计及执行机器和卡号。stdout 输出最终报告路径。
 
 ---
 
@@ -105,14 +107,20 @@ runs/my-eval/
   resource-wait.json     # （多机分卡）因等卡超时而暂缓的试验清单
   resource-leases.json   # （多机分卡）分卡占用状态，用于断线恢复与残留容器清理
   inputs/                # 锁定的任务输入与控制文件快照
-  trials/                # 逐题、逐候选、逐轮次的运行日志、交付物、用量与验收证据
+  trials/<题目>/<候选>/<轮次>/attempt-0001/
+    record.json          # 判决、执行信息与验收用量
+    model-requests.jsonl # 启用模型代理时的宿主机请求明细
+    usage.json           # 候选用量收据
+    verdict.json         # 验收器收据
+    candidate.stdout.log # 候选终端输出
+    workspace/          # 交付工作区
 ```
 
 ---
 
 ## 三、报告指标怎么看
 
-`report-latest.md` 保存最新一版报告。新生成的报告按 `report.md`、`report-2.md` 等编号归档，Windows 报告 Agent 命中缓存时沿用对应的编号。`cap-eval report RUN_DIR --standard` 刷新标准 Markdown 和 `report.json`，跳过报告 Agent。`--offline` 只刷新 `report.json`。
+`report-latest.md` 保存当前报告。新生成的报告按 `report.md`、`report-2.md` 等编号归档，Windows 报告 Agent 命中缓存时沿用对应的编号。`cap-eval report RUN_DIR --standard` 刷新 `report-standard.md` 和 `report.json`，并输出标准报告路径。评测数据未变化时保留现有 AI 报告作为当前报告，数据变化时网页显示标准报告，并可重新生成 AI 报告。`--offline` 只刷新 `report.json`。
 
 ### 可选：让 Agent 写报告与分析失败日志
 
@@ -187,6 +195,17 @@ cap-eval compare \
 
 - **`0`**：流程正常结束，选定范围内至少有一条 `pass` 或 `fail`。仅准备归档的 `--prepare-only` 完成后也返回 `0`。
 - **`1`**：配置文件写错、命令参数有误或系统执行出错。
-- **`2`**：`run` / `auto` 选定范围内的所有试验全是 `verification_error`、`infra_error` 或缺失，没有任何有效判决（已生成的报告仍会保留）；或者 `compare` 严格可比证据不足。
+- **`2`**：命令参数错误，或评测范围内没有有效判决，或 `compare` 严格可比证据不足。评测和对比生成的报告仍会保留。
 - **`130`**：CLI 收到 Ctrl+C 后中断。
 - **什么是 `verification_error`**：指的是**验收脚本/验收器本身**崩溃、超时或没写出合法的结果文件。框架不会把它算成候选失败，也不会自动重跑候选，而是直接在终端打印错误日志尾部和完整路径，方便你先修验收脚本。只有在发生环境或网络故障（`infra_error`）时，才会按策略自动重试。
+
+## 常见报错
+
+| 终端提示 | 可以怎么处理 |
+| --- | --- |
+| `Run manifest differs` | 原目录锁定了旧配置。继续原评测时恢复相同的配置、输入和执行选项，改动后的评测使用新的 `-o` 目录。 |
+| `Run is locked` | 同一归档正在运行或被另一个命令更新。等该操作结束后再使用这个输出目录。 |
+| 验收文件位于候选工作区 | 将验收脚本或私有材料移到工作区之外，再在 YAML 指向新位置。 |
+| `Unsupported schema_version` 或清单格式不符 | 用生成这份归档的 CapEval 版本读取，或用当前版本重新评测。 |
+
+跨次对比加 `-o DIR` 后，可在该目录查看 `comparison.md` 或读取结构化的 `comparison.json`。

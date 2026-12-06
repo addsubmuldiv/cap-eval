@@ -23,6 +23,7 @@
     activeJobId: null,
     liveRunId: null,
     liveJob: null,
+    liveTiles: null,
     liveClock: null,
     pollTimer: null,
     pollVersion: 0,
@@ -195,21 +196,24 @@
     $("#ctx-config").textContent = ws.config_exists ? ws.config_path : `${ws.config_path} (未创建)`;
     state.runs = ws.runs || [];
     if (!state.selectedRunId || (state.selectedRunId !== MOCK_RUN_ID && !state.runs.some(run => run.id === state.selectedRunId))) {
-      state.selectedRunId = state.runs.length ? state.runs[0].id : MOCK_RUN_ID;
+      state.selectedRunId = state.runs[0]?.id ?? null;
     }
     renderRunSelector();
-    if (refreshDetail || state.runDetail?.id !== state.selectedRunId) await loadRunDetail(state.selectedRunId, refreshDetail);
+    if (refreshDetail || (state.runDetail?.id ?? null) !== state.selectedRunId || !state.selectedRunId) {
+      await loadRunDetail(state.selectedRunId, refreshDetail);
+    }
   }
 
   function renderRunSelector() {
     const sel = $("#run-selector");
     const realOpts = state.runs
-      .map((r) => `<option value="${esc(r.id)}">${esc(r.id)} (${r.task_count ?? "?"} 题)</option>`)
+      .map((r) => `<option value="${esc(r.id)}">${esc(r.id)} (${r.task_count ?? "?"} 题${r.report_only ? " · 仅报告" : ""})</option>`)
       .join("");
     const liveOption = state.liveRunId && state.activeJobId && !state.runs.some(r => r.id === state.liveRunId)
       ? `<option value="${esc(state.liveRunId)}">${esc(state.liveRunId)}（运行中）</option>` : "";
-    sel.innerHTML = `<option value="${MOCK_RUN_ID}">演示数据: skill-vs-workflow (Mock 6题)</option>` + liveOption + realOpts;
-    if (state.selectedRunId) sel.value = state.selectedRunId;
+    const empty = !state.selectedRunId ? '<option value="">暂无评测归档</option>' : "";
+    sel.innerHTML = empty + liveOption + realOpts + `<option value="${MOCK_RUN_ID}">演示数据: skill-vs-workflow (Mock 6题)</option>`;
+    sel.value = state.selectedRunId ?? "";
   }
 
   async function loadProfiles() {
@@ -731,6 +735,7 @@
     $("#yaml-editor").value = data.yaml || "";
     const config = data.exists ? data.config || {} : { candidates: [], tasks: { directory: "./tasks" } };
     populateFormFromConfig(config, data.task_editor);
+    renderRunActions();
   }
 
   function setSelectValue(selector, value) {
@@ -1203,12 +1208,24 @@
     return { yaml: $("#yaml-editor").value };
   }
 
+  function hasDraftEdits() {
+    if (!state.canEdit || !state.configData) return false;
+    if ($("#yaml-editor").value !== (state.configData.yaml || "")) return true;
+    if (state.editMode !== "form") return false;
+    try {
+      return JSON.stringify(collectConfigFromForm()) !== JSON.stringify(state.formBase);
+    } catch {
+      return true;
+    }
+  }
+
   function showEditMode(mode) {
     state.editMode = mode;
     $("#mode-form-btn").classList.toggle("active", mode === "form");
     $("#mode-yaml-btn").classList.toggle("active", mode === "yaml");
     $("#config-form-view").classList.toggle("hidden", mode !== "form");
     $("#config-yaml-view").classList.toggle("hidden", mode !== "yaml");
+    renderRunActions();
   }
 
   async function switchEditMode(mode) {
@@ -1261,11 +1278,16 @@
     }
     if (state.configBusy) return;
     state.configBusy = true;
+    const status = $("#config-action-error");
+    status.textContent = "";
+    status.classList.add("hidden");
     const editors = [$("#config-form-view"), $("#config-yaml-view")];
     for (const editor of editors) editor.inert = true;
     try {
       await action();
     } catch (error) {
+      status.textContent = error.message;
+      status.classList.remove("hidden");
       toast(error.message, "err");
     } finally {
       for (const editor of editors) editor.inert = false;
@@ -1288,6 +1310,7 @@
     const body = $("#preflight-body");
     body.removeAttribute("aria-busy");
     body.textContent = "配置已修改，请重新预检。";
+    renderRunActions();
   }
 
   async function requestPreflight(fetchResult, getCheck = result => result) {
@@ -1438,7 +1461,8 @@
   }
 
   function setEditActions() {
-    for (const selector of ["#profile-selector", "#btn-manage-profiles", "#btn-config-assistant", "#btn-save-config", "#btn-save-check"]) {
+    for (const selector of ["#profile-selector", "#btn-manage-profiles", "#btn-config-assistant", "#btn-save-config",
+      "#btn-save-check", "#btn-run-check"]) {
       $(selector).disabled = !state.canEdit;
     }
     renderRunActions();
@@ -1449,10 +1473,13 @@
     const running = Boolean(state.activeJobId);
     const live = $("#tab-live").classList.contains("active");
     const button = $("#btn-global-run");
-    const text = state.startingJob ? "正在启动…" : running ? (live ? "评测运行中" : "查看运行进展") : "开始评测";
+    const edits = hasDraftEdits();
+    $("#config-draft-notice").classList.toggle("hidden", !edits);
+    const text = state.startingJob ? "正在启动…" : running ? (live ? "评测运行中" : "查看运行进展")
+      : edits ? "保存并开跑" : "开始评测";
     $("#global-run-label").textContent = text;
     button.title = !state.canEdit && !running ? "请通过本机回环地址启动评测"
-      : running || state.startingJob ? text : "使用当前配置启动一次新评测";
+      : running || state.startingJob ? text : edits ? "预检并保存当前草稿，再启动评测" : "使用当前配置启动一次新评测";
     button.disabled = state.startingJob || (running && live) || (!running && !state.canEdit);
     const formButton = $("#btn-save-run");
     formButton.textContent = state.startingJob ? "正在启动…" : running ? "查看运行进展" : "保存并开跑";
@@ -1590,7 +1617,8 @@
     $("#live-progress-bar").style.width = `${pct}%`;
     $("#live-kpi-pass").textContent = counts.pass ?? 0;
     $("#live-kpi-fail").textContent = counts.fail ?? 0;
-    $("#live-kpi-other").textContent = (counts.pending ?? 0) + (counts.infra_error ?? 0) + (counts.verification_error ?? 0);
+    $("#live-kpi-other").textContent = (counts.pending ?? 0) + (counts.infra_error ?? 0)
+      + (counts.verification_error ?? 0) + (counts.interrupted ?? 0);
 
     const statusEl = $("#live-job-status");
     const running = job.status === "running";
@@ -1603,7 +1631,7 @@
       const outcome = trial.verdict ? {
         pass: "独立验收通过", fail: "独立验收未通过", infra_error: "评测环境故障",
         verification_error: "验收出错", pending: "待判定",
-      }[trial.verdict] : (trial.status === "verifying" ? "正在独立验收" : "");
+      }[trial.verdict] : ({ verifying: "正在独立验收", interrupted: "试次已中断" }[trial.status]);
       if (trial.status === "resource_timeout") {
         return [`[${trial.task_id} / ${trial.candidate_id} / #${trial.repeat}] 等待资源超时，未启动新的尝试。可用相同配置和输出目录续跑。`];
       }
@@ -1627,21 +1655,23 @@
     }
 
     const trials = p.trials || [];
-    if (trials.length) {
-      $("#live-trials-grid").innerHTML = trials
+    const tiles = trials.length ? trials
         .map((t) => `
-          <div class="trial-tile ${["running", "verifying"].includes(t.status) ? "running" : ""}">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <button type="button" class="trial-tile ${["running", "verifying"].includes(t.status) ? "running" : ""}"
+            data-task="${esc(t.task_id)}" data-cand="${esc(t.candidate_id)}" data-repeat="${esc(t.repeat)}"
+            ${t.status === "queued" ? "disabled" : ""}>
+            <span style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <span class="mono" style="font-size:12px;font-weight:600;">${esc(t.task_id)}</span>
               ${t.status === "running" ? '<span class="status-pill info live-activity">执行中</span>'
                 : t.status === "verifying" ? '<span class="status-pill info live-activity">验收中</span>'
-                : t.status === "resource_timeout" ? '<span class="status-pill warn">等待资源超时</span>' : verdictPill(t.status)}
-            </div>
-            <div class="muted-text mono" style="font-size:11px;">${esc(t.candidate_id)} · round ${t.repeat}</div>
-          </div>`)
-        .join("");
-    } else {
-      $("#live-trials-grid").textContent = "等待执行计划…";
+                : t.status === "resource_timeout" ? '<span class="status-pill warn">等待资源超时</span>'
+                : t.status === "interrupted" ? '<span class="status-pill warn">已中断</span>' : verdictPill(t.status)}
+            </span>
+            <span class="muted-text mono" style="font-size:11px;">${esc(t.candidate_id)} · round ${t.repeat}</span>
+          </button>`).join("") : "等待执行计划…";
+    if (state.liveTiles !== tiles) {
+      state.liveTiles = tiles;
+      $("#live-trials-grid").innerHTML = tiles;
     }
   }
 
@@ -1657,7 +1687,15 @@
   }
 
   async function loadRunDetail(runId, keepFilters = false) {
-    if (!runId) return;
+    if (!runId) {
+      ++state.runDetailRequest;
+      state.runDetail = null;
+      if (!$("#trial-drawer").classList.contains("hidden")) closeDrawer();
+      populateFilterOptions(null, false);
+      renderResults({ report: null });
+      $("#results-matrix-wrap").textContent = "暂无评测归档。可启动一次评测，或在顶部选择演示数据。";
+      return;
+    }
     if (state.runDetail?.id !== runId) {
       state.runDetail = null;
       if (!$("#trial-drawer").classList.contains("hidden")) closeDrawer();
@@ -1709,6 +1747,7 @@
 
   function renderResults(detail) {
     const report = detail.report;
+    $("#results-demo-notice").classList.toggle("hidden", detail.id !== MOCK_RUN_ID);
     renderAiReport(report ? detail.id : null, detail.progress?.report_agent);
     if (!report) {
       $("#results-kpi").innerHTML = "";
@@ -2306,6 +2345,7 @@
 
     $("#btn-save-config").addEventListener("click", () => configAction(() => saveConfig({ preflight: false })));
     $("#btn-save-check").addEventListener("click", () => configAction(saveConfig));
+    $("#btn-run-check").addEventListener("click", () => configAction(runPreflight));
     $("#btn-save-run").addEventListener("click", () => configAction(startEvaluationRun));
     $("#btn-config-assistant").addEventListener("click", openConfigAssistant);
     $("#btn-close-config-assistant").addEventListener("click", () => $("#config-assistant-dialog").close());
@@ -2314,6 +2354,12 @@
     $("#btn-global-run").addEventListener("click", () => configAction(startEvaluationRun));
     $("#btn-goto-results").addEventListener("click", () => {
       openFinishedRun(state.liveRunId).catch(error => toast(error.message, "err"));
+    });
+    $("#live-trials-grid").addEventListener("click", event => {
+      const button = event.target.closest("button[data-task]");
+      if (!button || !state.liveRunId) return;
+      const { task, cand, repeat } = button.dataset;
+      openTrialDrawer(state.liveRunId, task, cand, repeat, button);
     });
 
     $("#run-selector").addEventListener("change", (e) => {
@@ -2416,6 +2462,12 @@
     $("#btn-close-drawer").addEventListener("click", closeDrawer);
     $("#drawer-backdrop").addEventListener("click", closeDrawer);
     document.addEventListener("keydown", handleDrawerKey);
+    window.addEventListener("beforeunload", event => {
+      if (hasDraftEdits()) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    });
   }
 
   async function boot() {

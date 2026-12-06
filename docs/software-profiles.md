@@ -85,6 +85,8 @@ profiles:
 
 要在网页配置相同的组合，打开「管理 Profile」，选择远端 Docker Profile，在「报告生成」选「AI 报告 · 本机 Windows」，报告 CLI 选 Codex，凭证选「Windows 上已登录的 ChatGPT」。报告模型填 `auto` 可使用该 CLI 的默认模型，也可指定订阅支持的模型。点「检查报告环境」核对本机环境，再保存 Profile。若选择报告服务 API Key，则需单独填写报告模型、服务地址和报告密钥。评测 Key 与报告 Key 分别管理。
 
+报告运行位置、凭证和回退行为见[报告 Agent 设计](design-report-agent.md)。
+
 Windows 报告 Agent 的超时键为 `timeout_seconds`，范围是 1 到 600 秒，默认 180 秒。API 模式要明确指定模型，并在 `provider` 填写 `id`、`protocol`、`base_url` 和独立报告密钥的 `credential_ref`。Codex 使用 `openai_responses`，Claude Code 使用 `anthropic_messages`。容器报告 Agent 的超时键是 `timeout`。
 
 在「多机训练」里为每个节点填写 SSH 地址。使用已保存的密码时，Profile 的 `ssh_credential_ref` 引用与该地址绑定的本机密码。密码登录和密钥登录都读取启动端 SSH 配置中的主机别名和端口。节点池和题目配置示例见[运行环境与分卡](runtime-and-scheduling.md)。
@@ -139,3 +141,17 @@ cap-eval run
 5. **归档可追溯**：每次运行的 `manifest.json` 都会锁定当时用到的 Profile 名称和实际参数。之后你改了全局 Profile，不会影响以前跑过的报告；但如果你用原来的 `-o` 目录续跑时环境已经不兼容，框架会拒绝续跑并提示换一个输出目录。
 
 > **关于 `cap-eval auto`**：与标准 YAML 使用同一默认 Profile；需要覆盖时传 `--profile NAME`，纯离线运行可用 `--profile none`。用 `--write-config` 导出项目配置时，不会把全局 Profile 的默认参数硬编码进去。
+
+## 本机凭证与归档
+
+默认配置是 `~/.cap-eval/config.yaml`，保存的凭证位于 `~/.cap-eval/secrets/`。可以分别用 `CAP_EVAL_CONFIG` 和 `CAP_EVAL_SECRETS_DIR` 指定路径。
+
+| 文件或目录 | 内容 |
+| --- | --- |
+| `openai-api-key` | 网页保存的评测 OpenAI Key。本机的 `OPENAI_API_KEY` 优先。 |
+| `report-agents/` | 按服务和地址保存的独立报告 API Key。 |
+| `ssh-workers/` | 网页为训练节点保存的密码，Profile 保存的是引用。 |
+
+这些凭证保存在启动端用户的文件系统中。清理凭证前先停止使用该 Profile 的运行，再清除对应文件。API Key 需要作废时，到服务商的控制台撤销。项目的 `runs/` 目录独立保存清单、日志和结果。
+
+本机 CLI 复用登录的方式适合可信项目。需要隔离候选和私有验收材料时使用 Docker，模型 API 凭证由宿主机代理使用。

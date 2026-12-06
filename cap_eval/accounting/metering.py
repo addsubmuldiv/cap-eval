@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import socket
@@ -24,6 +25,9 @@ from ..storage import EvalError, json_digest, now, write_json, write_text
 from .usage import RELAY_MODES, count, mapping, usage_result, validate_observation
 
 
+LOGGER = logging.getLogger(__name__)
+
+
 def _protocol(value):
     name = value.removesuffix("-relay")
     if name + "-relay" not in RELAY_MODES:
@@ -39,6 +43,75 @@ def _union_seconds(intervals):
         total += max(0.0, right - (left if end is None else max(left, end)))
         end = right if end is None else max(right, end)
     return round(total, 6) if end is not None else None
+
+
+def _ledger_receipt(source, records, started, route, *, model_wait=None, closed=True):
+    rows = [record["observation"] for record in records if "observation" in record and "replay_of_request" not in record]
+    measured = sum(row["complete"] for row in records)
+    rejected = sum(row["outcome"] == "non_billable" for row in records)
+    result = usage_result(source, rows, complete=closed and started == measured + rejected)
+    if route:
+        result["route_sha256"] = route
+    if closed and rejected and rejected == started:
+        result["coverage"] = "complete"
+    elif result["coverage"] == "unknown" and any(row["outcome"] == "partial" for row in records):
+        result["coverage"] = "partial"
+    fields = ("request", "outcome", "http_status", "non_billable_evidence", "duration_seconds", "time_to_first_token_seconds")
+    timings = [{key: row[key] for key in fields if key in row} for row in records]
+    return {
+        **result, "provenance": "host_relay", "requests": started,
+        "complete_requests": measured, "non_billable_requests": rejected,
+        "unresolved_requests": started - measured - rejected,
+        "request_timing": {"model_wait_seconds": model_wait, "measured_requests": len(records),
+                           "first_token_measured_requests": sum(row.get("time_to_first_token_seconds") is not None for row in timings),
+                           "requests": timings},
+    }
+
+
+def journal_rows(value):
+    if not isinstance(value, dict):
+        return ()
+    if value.get("event") == "reconcile":
+        rows = value.get("records")
+        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else ()
+    return (value,)
+
+
+def recover_open_ledger(path: Path, receipt: dict):
+    """Read the append-only request journal for an unfinished host ledger."""
+    if receipt.get("relay_in_progress") is not True or receipt.get("provenance") != "host_relay":
+        return receipt
+    started = count(receipt.get("requests")) or 0
+    records = {}
+    try:
+        with path.open(encoding="utf-8") as journal:
+            for line in journal:
+                try:
+                    rows = journal_rows(json.loads(line))
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                for row in rows:
+                    number = count(row.get("request"))
+                    if not number:
+                        continue
+                    if row.get("event") == "begin":
+                        started = max(started, number)
+                        continue
+                    if type(row.get("complete")) is not bool:
+                        continue
+                    if row.get("outcome") not in ("measured", "non_billable", "partial", "unknown"):
+                        continue
+                    if "observation" in row:
+                        try:
+                            validate_observation(row["observation"])
+                        except (EvalError, TypeError, ValueError):
+                            continue
+                    records[number] = row
+                    started = max(started, number)
+    except (OSError, UnicodeError):
+        pass
+    return _ledger_receipt(receipt["source"], [records[key] for key in sorted(records)], started,
+                           receipt.get("route_sha256"), closed=False)
 
 
 class UsageLedger:
@@ -63,7 +136,15 @@ class UsageLedger:
             if self._closed:
                 raise EvalError("The trial relay is closed")
             self._started += 1
-            self._persist_snapshot()
+            if self.snapshot_path is not None and self._started == 1:
+                # Publish one marker. Interrupted runs recover counts from the journal.
+                write_json(self.snapshot_path, {
+                    **usage_result(f"{self.protocol}_gateway", [], complete=False),
+                    "provenance": "host_relay", "requests": 1, "relay_in_progress": True,
+                    "route_sha256": self.route_sha256,
+                })
+            if self.snapshot_path is not None:
+                self._append_log({"event": "begin", "request": self._started})
             self._pending[self._started] = {"timestamp": now(), "start": self.clock(), "usage": usage}
             return self._started
 
@@ -126,7 +207,7 @@ class UsageLedger:
                 record.update(usage.counts)
                 if usage.input_usage:
                     record["input_usage"] = usage.input_usage
-            revise_log = False
+            revised = []
             if row is not None:
                 record["observation"] = row
                 record["model_source"] = row["model_source"]
@@ -136,21 +217,17 @@ class UsageLedger:
                 if self.protocol == "anthropic" and complete and usable_id and exchange and replayed is not None:
                     if replayed:
                         record["upstream_replayed"] = True
-                    revise_log = self._match_replay((usable_id, *exchange, json_digest(headers)), record)
+                    revised = self._match_replay((usable_id, *exchange, json_digest(headers)), record)
             self._records[request] = record
-            if revise_log:
-                self._rewrite_log()
-            else:
-                with self.path.open("a", encoding="utf-8") as log:
-                    log.write(json.dumps(record) + "\n")
-            self._persist_snapshot()
+            # One journal entry keeps the correction and its triggering request together.
+            self._append_log({"event": "reconcile", "records": [*revised, record]} if revised else record)
 
     def _match_replay(self, identity, record):
         # Identical, unmarked HTTP exchanges can be separate billable calls. A marked replay
         # needs exactly one earlier matching original, even when HTTP handlers finish out of order.
         group = self._exchanges.setdefault(identity, [])
         group.append(record)
-        original_count, revise_log = 0, False
+        original_count, revised = 0, []
         original = None
         for item in sorted(group, key=lambda row: row["request"]):
             previous = item.get("replay_of_request")
@@ -162,11 +239,16 @@ class UsageLedger:
             else:
                 item.pop("replay_of_request", None)
             if item is not record and previous != item.get("replay_of_request"):
-                revise_log = True
-        return revise_log
+                revised.append(item)
+        return revised
+
+    def _append_log(self, record):
+        with self.path.open("a", encoding="utf-8") as log:
+            log.write(json.dumps(record) + "\n")
 
     def _rewrite_log(self):
-        write_text(self.path, "".join(json.dumps(self._records[key]) + "\n" for key in sorted(self._records)))
+        rows = [self._records[key] for key in sorted(self._records)]
+        write_text(self.path, "".join(json.dumps(row) + "\n" for row in rows))
 
     def _persist_snapshot(self):
         if self.snapshot_path is not None:
@@ -174,26 +256,8 @@ class UsageLedger:
 
     def _snapshot(self):
         records = [self._records[key] for key in sorted(self._records)]
-        rows = [record["observation"] for record in records if "observation" in record and "replay_of_request" not in record]
-        complete = sum(row["complete"] for row in records)
-        rejected = sum(row["outcome"] == "non_billable" for row in records)
-        result = usage_result(f"{self.protocol}_gateway", rows, complete=self._started == complete + rejected)
-        if self.route_sha256:
-            result["route_sha256"] = self.route_sha256
-        if rejected and rejected == self._started:
-            result["coverage"] = "complete"
-        elif result["coverage"] == "unknown" and any(row["outcome"] == "partial" for row in records):
-            result["coverage"] = "partial"
-        fields = ("request", "outcome", "http_status", "non_billable_evidence", "duration_seconds", "time_to_first_token_seconds")
-        timings = [{key: row[key] for key in fields if key in row} for row in records]
-        return {
-            **result, "provenance": "host_relay", "requests": self._started,
-            "complete_requests": complete, "non_billable_requests": rejected,
-            "unresolved_requests": self._started - complete - rejected,
-            "request_timing": {"model_wait_seconds": _union_seconds(self._intervals), "measured_requests": len(records),
-                               "first_token_measured_requests": sum(row["time_to_first_token_seconds"] is not None for row in timings),
-                               "requests": timings},
-        }
+        return _ledger_receipt(f"{self.protocol}_gateway", records, self._started, self.route_sha256,
+                               model_wait=_union_seconds(self._intervals))
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -209,9 +273,12 @@ class UsageLedger:
                             headers=pending.get("headers"), provider_request_id=pending.get("provider_request_id"),
                             interrupted=True)
             self._closed = True
-            # Republish the host's own ledger after the candidate exits.
-            self._rewrite_log()
+            # Publish the receipt even if a log reader prevents replacing the journal on Windows.
             self._persist_snapshot()
+            try:
+                self._rewrite_log()
+            except OSError as error:
+                LOGGER.warning("Could not replace the model request journal: %s", error)
 
 
 _MODEL_ENV = {
@@ -229,7 +296,29 @@ def gateway_credentials(env: Mapping[str, str]) -> tuple[str, tuple[str, str]]:
     raise EvalError("No local Anthropic-compatible gateway credential is configured")
 
 
+def gateway_url(base_url):
+    message = "The model gateway must be an HTTP(S) base URL without credentials, query or fragment."
+    try:
+        if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in base_url):
+            raise ValueError(message)
+        parsed = urlsplit(base_url)
+        port = parsed.port
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname or port == 0
+                or parsed.username is not None or parsed.password is not None
+                or parsed.query or parsed.fragment or "\\" in base_url or "?" in base_url or "#" in base_url):
+            raise ValueError(message)
+        return parsed
+    except ValueError as exc:
+        raise EvalError(message) from exc
+
+
 def _gateway(env, protocol, provider):
+    base, auth = _gateway_credentials(env, protocol, provider)
+    gateway_url(base)
+    return base, auth
+
+
+def _gateway_credentials(env, protocol, provider):
     if protocol == "anthropic":
         if provider not in (None, "anthropic") and not env.get("ANTHROPIC_BASE_URL"):
             raise EvalError("Set ANTHROPIC_BASE_URL to the configured provider before starting the relay")
@@ -256,7 +345,7 @@ def local_metering(env: dict, directory: Path, usage_path: Path, *, protocol="an
     protocol = _protocol(protocol)
     base, auth = _gateway(env, protocol, provider)
     official = {"api.openai.com": "openai", "api.anthropic.com": "anthropic", "generativelanguage.googleapis.com": "google"}
-    parsed = urlsplit(base)
+    parsed = gateway_url(base)
     route_provider = provider or (official.get(parsed.netloc) if parsed.scheme == "https" else None)
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     route = hashlib.sha256(json.dumps((protocol, parsed.scheme, parsed.hostname, port, parsed.path.rstrip("/")),
@@ -277,11 +366,13 @@ def local_metering(env: dict, directory: Path, usage_path: Path, *, protocol="an
     try:
         yield child
     finally:
-        server.shutdown()
-        server.server_close()
-        if capture is not None:
-            capture.clear()
-            capture.update(ledger.snapshot())
+        try:
+            server.shutdown()
+            server.server_close()
+        finally:
+            if capture is not None:
+                capture.clear()
+                capture.update(ledger.snapshot())
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -469,10 +560,7 @@ def start_relay(base_url: str, upstream_auth: tuple[str, str], trial_token: str,
                 block_web_search: bool = False, cache_key: str | None = None) -> ThreadingHTTPServer:
     """Start a loopback relay. server_close freezes its trusted ledger for the caller."""
     base_url = base_url.rstrip("/")
-    parsed = urlsplit(base_url)
-    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
-            or parsed.password is not None or parsed.query or parsed.fragment or "\\" in base_url):
-        raise ValueError("The model gateway must be an HTTP(S) base URL without credentials, query or fragment.")
+    parsed = gateway_url(base_url)
     if (not re.fullmatch(r"[A-Za-z0-9-]+", upstream_auth[0]) or not upstream_auth[1]
             or not upstream_auth[1].isascii() or not upstream_auth[1].isprintable()):
         raise ValueError("Invalid model gateway credential header")

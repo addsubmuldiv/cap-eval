@@ -22,6 +22,10 @@ CLIENT_PATH = "/usr/local/bin/capeval-job"
 MAX_REQUEST = 32768
 
 
+class TrainingBrokerError(EvalError):
+    """An infrastructure failure while executing a job on the workers."""
+
+
 def validate_pool(pool):
     if isinstance(pool, dict) and pool.get("backend") == "ssh-docker":
         from .distributed_ssh import validate_ssh_pool
@@ -209,12 +213,12 @@ class Worker:
 def wait_for_group(spec, run_dir, on_wait, *, connections=None):
     deadline = time.monotonic() + spec["wait_seconds"]
     warned = False
+    if spec.get("backend") == "ssh-docker":
+        from .distributed_ssh import SSHGroup
+        group = SSHGroup(spec, run_dir / "distributed-leases", connections)
+    else:
+        group = Group(spec, run_dir / "distributed-leases")
     while True:
-        if spec.get("backend") == "ssh-docker":
-            from .distributed_ssh import SSHGroup
-            group = SSHGroup(spec, run_dir / "distributed-leases", connections)
-        else:
-            group = Group(spec, run_dir / "distributed-leases")
         if group.claim():
             return group
         if time.monotonic() >= deadline:
@@ -281,10 +285,10 @@ class TrainingPhase:
                             attach_status = process.poll()
                             if attach_status is None:
                                 continue
-                            if worker.remote and attach_status == 255:
-                                raise EvalError(f"Lost the SSH training stream from {worker.name}")
                             state, code = worker.state()
                             if state != "exited":
+                                if worker.remote and attach_status == 255:
+                                    raise EvalError(f"Lost the SSH training stream from {worker.name}")
                                 raise EvalError(f"Worker {worker.name} lost its Docker job (container state: {state})")
                             if code != 0:
                                 log(f"[{worker.name}] exited with code {code}; stopping the job")
@@ -323,7 +327,12 @@ def training_broker(group, context, phase, timeout):
                     pass  # The archive keeps receiving logs after a client detaches.
 
             try:
-                payload = self.rfile.readline(MAX_REQUEST + 1)
+                try:
+                    payload = self.rfile.readline(MAX_REQUEST + 1)
+                except (TimeoutError, ConnectionError):
+                    return  # This connection has not submitted a training job.
+                if not payload:
+                    return
                 if len(payload) > MAX_REQUEST:
                     raise ValueError("Training request exceeds the size limit")
                 request = json.loads(payload)
@@ -352,4 +361,4 @@ def training_broker(group, context, phase, timeout):
                 server.shutdown()
                 server_thread.join()
         if phase_job.infrastructure_error:
-            raise EvalError(phase_job.infrastructure_error)
+            raise TrainingBrokerError(phase_job.infrastructure_error)

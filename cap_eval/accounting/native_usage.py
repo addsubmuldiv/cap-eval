@@ -12,7 +12,7 @@ from .relay_protocols import AnthropicUsage
 from ..storage import EvalError
 from .usage import (
     anthropic_sample, cache_ttl, count, decimal_amount, mapping, observation, openai_sample,
-    reported_amount, route_observation, usage_result, write_count,
+    reported_amount, route_observation, usage_result, validate_observation, write_count,
 )
 
 
@@ -99,6 +99,19 @@ def last_usage(events: list[dict], kind: str) -> dict:
     return next((event for event in reversed(events) if event.get("type") == kind), {})
 
 
+def measured_rows(items, sample, *, complete):
+    rows = []
+    for item in items:
+        try:
+            row = sample(item)
+            validate_observation(row)
+        except (EvalError, KeyError, OverflowError, TypeError, ValueError):
+            complete = False
+        else:
+            rows.append(row)
+    return Measurement(rows, complete)
+
+
 def codex_sample(model: str, usage: dict, settings: dict, **metadata) -> dict:
     return observation(
         model, input_value=usage.get("input_tokens"), output=usage.get("output_tokens"),
@@ -156,10 +169,16 @@ def codex_rollout(events: list[dict], settings: dict) -> Measurement:
             missing_ids = True
             continue
         complete = False
-        rows[identifier] = codex_sample(
-            model_id(payload.get("model"), {"model": model}), usage, settings, scope="request",
-            request_id=identifier, timestamp=stamp, service_tier=payload.get("service_tier") or tier,
-        )
+        try:
+            row = codex_sample(
+                model_id(payload.get("model"), {"model": model}), usage, settings, scope="request",
+                request_id=identifier, timestamp=stamp, service_tier=payload.get("service_tier") or tier,
+            )
+            validate_observation(row)
+        except (EvalError, TypeError, ValueError, OverflowError):
+            missing_ids = True
+        else:
+            rows[identifier] = row
     return Measurement(list(rows.values()), complete and not missing_ids)
 
 
@@ -173,7 +192,7 @@ def codex(events: list[dict], settings: dict) -> Measurement:
         return Measurement()
     usage = result["usage"]
     row = codex_sample(model_id(result.get("model"), settings), usage, settings, scope="session", **event_metadata(result))
-    return Measurement([row], result is terminal[-1])
+    return Measurement([row], result is terminal[-1] and sum(e["type"] == "turn.completed" for e in terminal) == 1)
 
 
 def codex_session_usage(stdout: Path, codex_home: Path, settings: dict, *, partial=False) -> dict | None:
@@ -248,12 +267,13 @@ def model_usage(result: dict, settings: dict) -> list[dict]:
 
 
 def claude(events: list[dict], settings: dict) -> Measurement:
-    result = last_usage(events, "result")
+    results = [event for event in events if event.get("type") == "result"]
+    result = results[-1] if results else {}
     amounts = reported_amount(result.get("total_cost_usd"), "client_estimate", "USD", "claude-code")
     rows = model_usage(result, settings)
     terminal = result.get("subtype") in ("success", "error_max_budget_usd", "error_max_turns")
     if rows:
-        return Measurement(rows, terminal, amounts)
+        return Measurement(rows, terminal and len(results) == 1, amounts)
     if terminal and (usage := mapping(result.get("usage"))):
         return Measurement(
             [anthropic_sample(model_id(result.get("model"), settings), usage, settings=settings, scope="session")],
@@ -293,12 +313,12 @@ def api_payloads(events: list[dict]) -> tuple[list[dict], bool]:
 
 def openai_api(events: list[dict], settings: dict) -> Measurement:
     payloads, all_responses = api_payloads(events)
-    complete = all_responses and all(payload.get("status") not in {"incomplete", "failed", "cancelled"} for payload in payloads)
-    return Measurement([
-        openai_sample(model_id(payload.get("model"), settings), payload["usage"], settings=settings,
-                      headers=mapping(payload.get("headers")), **event_metadata(payload))
-        for payload in payloads
-    ], complete)
+    complete = all_responses and all("status" not in payload or payload["status"] == "completed" for payload in payloads)
+
+    def sample(payload):
+        return openai_sample(model_id(payload.get("model"), settings), payload["usage"], settings=settings,
+                             headers=mapping(payload.get("headers")), **event_metadata(payload))
+    return measured_rows(payloads, sample, complete=complete)
 
 
 def anthropic_api(events: list[dict], settings: dict) -> Measurement:
@@ -309,20 +329,19 @@ def anthropic_api(events: list[dict], settings: dict) -> Measurement:
                 messages.append((AnthropicUsage(), event_metadata(event)))
             if messages:
                 messages[-1][0].take_event(event)
-        rows = [
-            anthropic_sample(
+        def sample(item):
+            message, meta = item
+            return anthropic_sample(
                 model_id(message.model, settings), message.raw_usage, settings=settings, scope="request",
                 output_known=message.final_output, **{**meta, "request_id": message.message_id},
             )
-            for message, meta in messages
-        ]
-        return Measurement(rows, all(message.complete for message, _ in messages))
+        return measured_rows(messages, sample, complete=all(message.complete for message, _ in messages))
     payloads, all_responses = api_payloads(events)
-    return Measurement([
-        anthropic_sample(model_id(payload.get("model"), settings), payload["usage"], settings=settings,
-                         scope="request", **event_metadata(payload))
-        for payload in payloads
-    ], all_responses and all(payload.get("stop_reason") is not None for payload in payloads))
+    def sample(payload):
+        return anthropic_sample(model_id(payload.get("model"), settings), payload["usage"], settings=settings,
+                                scope="request", **event_metadata(payload))
+    complete = all_responses and all(payload.get("stop_reason") is not None for payload in payloads)
+    return measured_rows(payloads, sample, complete=complete)
 
 
 def grok(events: list[dict], settings: dict) -> Measurement:

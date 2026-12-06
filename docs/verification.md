@@ -44,6 +44,8 @@ verifier:
 
 多个题目可以共用同一个验收脚本，通过 `CAP_EVAL_TASK_ID` 区分当前题目；特殊题目可以用 `tasks.entries.<id>.verifier` 配置独立验收器。已有验收命令也可以用 `kind: script` 和 `command: [program, ...]` 接入，只需按约定写出结果 JSON 文件。
 
+使用 Docker 时，验收入口应来自镜像或位于候选工作区之外的固定脚本。启动命令如果需要包装器或额外解释器选项，可以把它们放到该脚本里。验收脚本可以读取工作区里的交付物。交付文件缺失、格式错误或路径实际是目录时，可以返回 `fail`，并在 `reason` 里写明原因。
+
 ### 最小验收脚本示例
 
 ```python
@@ -182,3 +184,5 @@ cap-eval import runs/external results.json
 ```
 
 其中 `native_usage` 中的文件路径相对于导入文件所在目录，导入时会随记录一起归档。
+
+一条记录的题目、候选和轮次必须与清单一致。`verdict` 支持 `pass`、`fail`、`infra_error`、`verification_error`。可选字段包括 `reason`、`evidence`、`execution`、`verification`、`verifier_execution`、`isolation`、`started_at`、`finished_at` 和 `verifier_usage`。候选用量可提供 `usage` 或 `native_usage`。证据文件必须位于导入包所在目录内。重复导入同一条记录会跳过，已有环境故障的试次可以追加后续结果。

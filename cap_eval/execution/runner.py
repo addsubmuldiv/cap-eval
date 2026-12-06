@@ -268,7 +268,10 @@ def run_command(
                     # A missing or unusable session log leaves stdout as the source of usage.
                     pass
     except (OSError, EvalError, subprocess.SubprocessError, ValueError) as exc:
-        outcome.update(status="start_error", reason=str(exc))
+        if outcome["returncode"] is not None or outcome["status"] == "timeout":
+            outcome.setdefault("cleanup_error", str(exc))
+        else:
+            outcome.update(status="start_error", reason=str(exc))
     outcome["duration_seconds"] = round(time.monotonic() - started, 3)
     return outcome
 
@@ -278,7 +281,9 @@ def collect_verdict(execution: dict, verdict_path: Path) -> dict:
         return {"verdict": "verification_error", "reason": execution.get("reason") or f"Verifier {execution['status']}; no verdict"}
     code = execution.get("returncode")
     if not verdict_path.is_file():
-        return {"verdict": "verification_error", "reason": f"Verifier exited with code {code}; expected verdict.json was not written"}
+        reason = execution.get("receipt_error") or execution.get("post_execution_error")
+        return {"verdict": "verification_error",
+                "reason": reason or f"Verifier exited with code {code}; expected verdict.json was not written"}
     try:
         reported = read_json(verdict_path)
     except EvalError as exc:
@@ -396,7 +401,10 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         usage = {**route_usage(validate_usage(capture), settings), "provenance": "host_relay"}
         if partial:
             usage = incomplete_usage(usage)
-        write_json(context.attempt_dir / "usage.json", usage)
+        try:
+            write_json(context.attempt_dir / "usage.json", usage)
+        except OSError as error:
+            execution["usage_error"] = str(error)
     elif session_usage is not None:
         usage = session_usage
     else:
@@ -418,10 +426,14 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     startup_failure = None
     if candidate.get("harness") == "codex" and execution["status"] == "exited":
         startup_failure = codex_startup_failure(context.attempt_dir / "candidate.stdout.log")
-    if execution["status"] == "start_error" or reported_infra_error or startup_failure:
+    delivery_error = execution.get("delivery_error")
+    phase_error = execution.get("phase_infra_error")
+    if execution.get("cleanup_error") and execution.get("returncode") is None and execution.get("candidate_started") is not False:
+        delivery_error = delivery_error or "Candidate container shutdown could not be confirmed"
+    if execution["status"] == "start_error" or reported_infra_error or startup_failure or delivery_error or phase_error:
         execution.setdefault("failure_phase", "delivery")
-        if startup_failure:
-            execution["reason"] = startup_failure
+        if startup_failure or delivery_error or phase_error:
+            execution.setdefault("reason", phase_error or startup_failure or delivery_error)
         receipt = context.attempt_dir / "candidate-verdict.json"
         detail = read_json(receipt) if task.get("adapter") and receipt.is_file() else {}
         return {**result, "verdict": "infra_error", "reason": execution.get("reason") or detail.get("reason") or
@@ -447,8 +459,9 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     else:
         verifier_execution = execute(task["verifier"], task["verifier_files"], "verifier", timeout)
         verification = collect_verdict(verifier_execution, verdict_path)
-    if (sandbox or {}).get("_distributed") and verifier_execution["status"] == "start_error":
-        return {**result, "verdict": "infra_error", "reason": verifier_execution.get("reason"),
+    phase_error = verifier_execution.get("phase_infra_error")
+    if phase_error or ((sandbox or {}).get("_distributed") and verifier_execution["status"] == "start_error"):
+        return {**result, "verdict": "infra_error", "reason": phase_error or verifier_execution.get("reason"),
                 "verifier_execution": verifier_execution}
     if sandbox and execution.get("isolation") and verifier_execution.get("isolation"):
         isolation = {"engine": "docker", "image": sandbox["image"], "network": execution["isolation"]["network"],
@@ -598,7 +611,7 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
             status = f"Released all {node_type} nodes"
         except (EvalError, OSError, subprocess.SubprocessError) as exc:
             status = f"Distributed cleanup is pending: {exc}"
-            record.update(verdict="infra_error", reason=status)
+            record["cleanup_error"] = status
         with (directory / "distributed.log").open("a", encoding="utf-8") as stream:
             stream.write(f"[lease] {status}\n")
         if "distributed.log" not in record["evidence"]:
@@ -686,13 +699,14 @@ def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(),
 
 def run_parallel_slots(pending, tasks, jobs, run_slot):
     active = {}
+    resource_groups = {key: frozenset(task.get("resources", ())) for key, task in tasks.items()}
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         while pending or active:
             for slot in list(pending):
-                resources = tasks[slot.task_id].get("resources")
+                resources = resource_groups[slot.task_id]
                 if len(active) == jobs:
                     break
-                if active and (resources is None or any(r is None or set(resources).intersection(r) for r in active.values())):
+                if any(resources & held for held in active.values()):
                     continue
                 active[pool.submit(run_slot, slot)] = resources
                 pending.remove(slot)

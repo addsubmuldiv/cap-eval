@@ -289,6 +289,7 @@ def password_session(host, *, saved_password=None):
             try:
                 client.connect(hostname=key_name, port=port, username=username, password=password, sock=sock,
                                timeout=12, auth_timeout=12, banner_timeout=12, allow_agent=False, look_for_keys=False)
+                client.get_transport().set_keepalive(20)
             finally:
                 del password
         except (paramiko.SSHException, OSError) as error:

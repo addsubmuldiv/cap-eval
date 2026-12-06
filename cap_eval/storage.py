@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +19,16 @@ class EvalError(Exception):
 
 class LockBusy(EvalError):
     """A different operation holds the file lock."""
+
+
+def secrets_directory() -> Path:
+    override = os.environ.get("CAP_EVAL_SECRETS_DIR")
+    if override:
+        try:
+            return Path(override).expanduser()
+        except RuntimeError as error:
+            raise EvalError("CAP_EVAL_SECRETS_DIR refers to an unknown home directory.") from error
+    return Path.home() / ".cap-eval" / "secrets"
 
 
 def now() -> str:
@@ -51,15 +62,32 @@ def read_json(path: Path):
         raise EvalError(f"Cannot read {path}: {exc}") from exc
 
 
-def write_text(path: Path, content: str) -> None:
+def write_text(path: Path, content: str, *, preserve_mode: bool = False) -> None:
     temp_path = None
     try:
+        mode = None
+        if preserve_mode and os.name != "nt":
+            try:
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode):
+                    mode = info.st_mode & 0o777
+            except FileNotFoundError:
+                pass
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False,
         ) as temporary:
             temp_path = Path(temporary.name)
             temporary.write(content)
-        temp_path.replace(path)
+        if mode is not None:
+            temp_path.chmod(mode)
+        for delay in (0.02, 0.05, 0.15, None):
+            try:
+                temp_path.replace(path)
+                break
+            except PermissionError as error:
+                if os.name != "nt" or getattr(error, "winerror", None) not in (5, 32, 33) or delay is None:
+                    raise
+                time.sleep(delay)
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)

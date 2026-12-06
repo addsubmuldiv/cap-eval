@@ -1,16 +1,12 @@
 """Store report credentials independently of evaluation credentials."""
 
-import os
-from pathlib import Path
-
 from ..planning.report_metrics import report_provider_origin
-from ..storage import EvalError, json_digest, write_text
+from ..storage import EvalError, json_digest, secrets_directory, write_text
 
 
 def credential_path(provider):
-    root = Path(os.environ.get("CAP_EVAL_SECRETS_DIR") or Path.home() / ".cap-eval" / "secrets")
     scope = json_digest([provider["credential_ref"], report_provider_origin(provider["base_url"])])
-    return root / "report-agents" / scope
+    return secrets_directory() / "report-agents" / scope
 
 
 def save_report_key(provider, key):

@@ -28,8 +28,8 @@ from markdown_it import MarkdownIt
 
 from ..accounting.evaluation_credentials import OPENAI_KEY_NAME, openai_key_path, read_saved_openai_key
 from ..execution.external import known_slot
-from ..execution.trials import ATTEMPT_NAME, Slot, read_attempts, resource_waits
-from ..planning.config import ConfigLoader, bounded_int, load_manifest, load_mapping, nonempty
+from ..execution.trials import ATTEMPT_NAME, Slot, read_attempts, read_usage, resource_waits
+from ..planning.config import SAFE_ID, ConfigLoader, bounded_int, load_manifest, load_mapping, nonempty
 from ..planning.profiles import (
     BUILTIN, config_path as software_config_path, load_software, resolve_project_config,
     save_software, software_lock, use_profile, validate_profile, validate_profile_name, validate_software,
@@ -74,6 +74,16 @@ TRIAL_LOG_STREAMS = (
     ("review/reviewer.stderr.log", "验收 Agent stderr"),
     ("review/model-requests.jsonl", "验收模型请求"),
 )
+
+
+class UIHTTPServer(ThreadingHTTPServer):
+    allow_reuse_port = False
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 @dataclass
@@ -170,7 +180,8 @@ class UIState:
             report_file = run_dir / "report.json"
             manifest_file = run_dir / "manifest.json"
             mtime = (report_file if report_file.is_file() else manifest_file).stat().st_mtime
-            summary = {"id": run_dir.name, "path": str(run_dir), "mtime": mtime, "has_report": report_file.is_file()}
+            summary = {"id": run_dir.name, "path": str(run_dir), "mtime": mtime, "has_report": report_file.is_file(),
+                       "report_only": not manifest_file.is_file()}
             if report_file.is_file():
                 try:
                     report = read_json(report_file)
@@ -325,7 +336,7 @@ def _archive_report_status(run_dir: Path) -> dict:
     return status
 
 
-def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False, running: bool = False) -> dict:
+def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False, running: bool | None = None) -> dict:
     """Inspect manifest.json and trials/ directory for live run progress."""
     manifest_file = run_dir / "manifest.json"
     try:
@@ -341,7 +352,8 @@ def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False, running: 
     trials_state = []
     log_sources = []
     completed = 0
-    counts = {"pass": 0, "fail": 0, "pending": 0, "infra_error": 0, "verification_error": 0, "running": 0}
+    counts = {"pass": 0, "fail": 0, "pending": 0, "infra_error": 0, "verification_error": 0,
+              "running": 0, "interrupted": 0}
     blocked = {} if running else resource_waits(run_dir)
 
     archived_manifest = None
@@ -382,10 +394,22 @@ def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False, running: 
                                         reason = judged.record["judgment"].get("reason")
                                 except (EvalError, OSError, ValueError):
                                     pass  # An invalid archive judgment cannot override the recorded status.
-                        elif (latest / "verifier.stdout.log").is_file() or (latest / "review").is_dir():
-                            status = "verifying"
                         else:
-                            status = "running"
+                            if running is None:
+                                try:
+                                    with run_lock(run_dir, create=False):
+                                        running = False
+                                except (FileNotFoundError, PermissionError):
+                                    running = False
+                                except (LockBusy, OSError, EvalError):
+                                    running = True  # The archive may still have a writer.
+                            if not running:
+                                status = "interrupted"
+                                reason = "试次已中断，没有写入判决。"
+                            elif (latest / "verifier.stdout.log").is_file() or (latest / "review").is_dir():
+                                status = "verifying"
+                            else:
+                                status = "running"
                         if include_logs:
                             log_sources.extend(_trial_log_sources(run_dir, latest, tid, cid, rep))
                 if status in ("pass", "fail", "pending", "infra_error", "verification_error"):
@@ -393,6 +417,8 @@ def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False, running: 
                     counts[status] += 1
                 elif status in ("running", "verifying"):
                     counts["running"] += 1
+                elif status == "interrupted":
+                    counts["interrupted"] += 1
                 waiting = blocked.get(Slot(tid, cid, rep))
                 if waiting and status in ("queued", "infra_error"):
                     status = "resource_timeout"
@@ -512,7 +538,7 @@ def _run_preflight(config_path: Path, profile: str | None = None) -> dict:
                 config_path.parent,
                 probe_standard=True,
                 config_path=config_path,
-                connections=machine_connections(config, stack),
+                connections=machine_connections(config, stack, interactive=False),
                 profile_name=name,
                 task_collection=collection,
             )
@@ -664,16 +690,38 @@ def make_handler(state: UIState):
             raw = self.rfile.read(length) if length > 0 else b"{}"
             return json.loads(raw.decode("utf-8"))
 
-        def _local_address(self) -> bool:
+        def _host_matches(self, names: set[str]) -> bool:
+            hosts = self.headers.get_all("Host") or []
+            if len(hosts) != 1:
+                return False
             port = self.server.server_port
+            allowed = {f"{name.lower()}:{port}" for name in names}
+            if port == 80:
+                allowed.update(name.lower() for name in names)
+            return hosts[0].lower() in allowed
+
+        def _local_address(self) -> bool:
             names = {"127.0.0.1", "localhost", "[::1]"}
             bound = ip_address(self.server.server_address[0])
             if bound.is_loopback:
                 names.add(f"[{bound}]" if bound.version == 6 else str(bound))
-            local_hosts = {f"{name}:{port}" for name in names}
-            if port == 80:
-                local_hosts.update(names)
-            return ip_address(self.client_address[0]).is_loopback and self.headers.get("Host") in local_hosts
+            return ip_address(self.client_address[0]).is_loopback and self._host_matches(names)
+
+        def _allow_read(self) -> bool:
+            address = ip_address(self.connection.getsockname()[0])
+            names = {f"[{address}]" if address.version == 6 else str(address), socket.gethostname()}
+            if address.version == 6 and address.ipv4_mapped:
+                names.add(str(address.ipv4_mapped))
+            if binding := getattr(self.server, "capeval_bind_name", None):
+                names.add(binding)
+            origins = self.headers.get_all("Origin") or []
+            if (self._local_address() or self._host_matches(names)) and (
+                not origins or origins == [f"http://{self.headers.get('Host')}"]
+            ):
+                return True
+            self._send_json({"error": "请通过 CapEval 启动时显示的地址或执行机的局域网地址访问。"},
+                            HTTPStatus.FORBIDDEN)
+            return False
 
         def _local_origin(self) -> bool:
             return self._local_address() and self.headers.get("Origin") == f"http://{self.headers.get('Host')}"
@@ -729,6 +777,8 @@ def make_handler(state: UIState):
             self.wfile.write(data)
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._allow_read():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             query = parse_qs(parsed.query)
@@ -837,28 +887,40 @@ def make_handler(state: UIState):
                         run_dir = state.resolve_run_dir(run_id)
                         task_id = query.get("task", [""])[0]
                         cand_id = query.get("candidate", [""])[0]
-                        repeat = query.get("repeat", ["1"])[0]
+                        repeat_text = query.get("repeat", ["1"])[0]
                         attempt_name = query.get("attempt", [None])[0]
+                        if (not SAFE_ID.fullmatch(task_id) or not SAFE_ID.fullmatch(cand_id)
+                                or not re.fullmatch(r"[1-9][0-9]{0,8}", repeat_text)
+                                or (attempt_name is not None and not ATTEMPT_NAME.fullmatch(attempt_name))):
+                            self._send_json({"error": "题目、候选、轮次或尝试编号无效。"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        repeat = int(repeat_text)
+                        manifest = load_manifest(run_dir) if (run_dir / "manifest.json").is_file() else None
+                        if manifest is not None:
+                            try:
+                                slot = known_slot(manifest, task_id, cand_id, repeat)
+                            except EvalError as exc:
+                                raise FileNotFoundError("试次归档不存在。") from exc
                         slot_dir = (run_dir / "trials" / task_id / cand_id / str(repeat)).resolve()
-                        if not slot_dir.is_relative_to(run_dir):
+                        if not slot_dir.is_relative_to(run_dir / "trials"):
                             self._send_json({"error": "Invalid path"}, HTTPStatus.BAD_REQUEST)
                             return
                         attempt_dir = None
                         if attempt_name is not None:
                             selected_attempt = slot_dir / attempt_name
-                            if (not ATTEMPT_NAME.fullmatch(attempt_name) or not selected_attempt.is_dir()
-                                    or not selected_attempt.resolve().is_relative_to(slot_dir)):
+                            if not selected_attempt.is_dir() or not selected_attempt.resolve().is_relative_to(slot_dir):
                                 raise FileNotFoundError("试次归档不存在。")
                             attempt_dir = selected_attempt
                         elif slot_dir.is_dir():
                             attempts = sorted(
-                                [d for d in slot_dir.iterdir() if d.is_dir() and d.name.startswith("attempt-")],
-                                key=lambda p: p.name,
+                                [d for d in slot_dir.iterdir() if ATTEMPT_NAME.fullmatch(d.name) and d.is_dir()
+                                 and d.resolve().is_relative_to(slot_dir)],
+                                key=lambda p: int(p.name.removeprefix("attempt-")),
                             )
                             if attempts:
                                 attempt_dir = attempts[-1]
-                        manifest = load_manifest(run_dir) if (run_dir / "manifest.json").is_file() else None
                         prompt_name = f"tasks/{task_id}/prompt/prompt.md"
+                        task = None
                         if manifest is not None:
                             task = next((task for task in manifest["tasks"] if task["id"] == task_id), None)
                             prompt_name = (task or {}).get("prompt", {}).get("path")
@@ -886,12 +948,21 @@ def make_handler(state: UIState):
                         record = read_json(record_path) if record_path and record_path.is_file() else None
                         judgment = None
                         if manifest is not None and record and (attempt_dir / "judgment.json").is_file():
-                            slot = known_slot(manifest, task_id, cand_id, int(repeat))
                             attempt = next(item for item in read_attempts(run_dir, manifest, slot)
                                            if item.path.name == attempt_dir.name)
                             judgment = attempt.record.get("judgment")
                             if judgment:
                                 record = {**attempt.record, "verdict": attempt.verdict, "reason": judgment.get("reason")}
+                        usage = (record or {}).get("usage")
+                        if usage is None and attempt_dir and (usage_path := _archived_file(attempt_dir, "usage.json")):
+                            usage = read_usage(usage_path)
+                            candidate = next((row for row in manifest["candidates"] if row["id"] == cand_id), {}) if manifest else {}
+                            settings = candidate.get("usage", {})
+                            if task and (task.get("sandbox") or (settings.get("metering") and not task.get("adapter"))) and (
+                                journal := _archived_file(attempt_dir, "model-requests.jsonl")
+                            ):
+                                from ..accounting.metering import recover_open_ledger
+                                usage = recover_open_ledger(journal, usage)
                         delivery_files = [{"path": f.relative_to(delivery).as_posix()} for f in sorted(delivery.rglob("*"))
                                           if f.is_file() and f.resolve().is_relative_to(delivery.resolve())] if delivery else []
                         def trial_log(name: str) -> str | None:
@@ -901,13 +972,13 @@ def make_handler(state: UIState):
                         self._send_json({
                             "task_id": task_id,
                             "candidate_id": cand_id,
-                            "repeat": int(repeat),
+                            "repeat": repeat,
                             "prompt": _read_text_safe(prompt_file) if prompt_file else None,
                             "record": record,
                             "timing": trial_timing(record) if record else None,
                             "verdict": judgment or (read_json(attempt_dir / "verdict.json") if attempt_dir and (attempt_dir / "verdict.json").is_file() else None),
                             "judgment": judgment,
-                            "usage": (record or {}).get("usage") or (read_json(attempt_dir / "usage.json") if attempt_dir and (attempt_dir / "usage.json").is_file() else None),
+                            "usage": usage,
                             "candidate_stdout": trial_log("candidate.stdout.log"),
                             "candidate_stderr": trial_log("candidate.stderr.log"),
                             "verifier_stdout": trial_log("verifier.stdout.log"),
@@ -977,7 +1048,7 @@ def make_handler(state: UIState):
                             return
                         saved = check is None or check["ok"]
                         if saved and (not current[0] or current[1].replace("\r\n", "\n") != text.replace("\r\n", "\n")):
-                            write_text(state.config_path, text)
+                            write_text(state.config_path, text, preserve_mode=True)
                         _, saved_yaml, saved_revision = _config_snapshot(state.config_path)
                     self._send_json({
                         "saved": saved, "path": str(state.config_path), "check": check,
@@ -1153,18 +1224,19 @@ def serve_ui(
     cfg = (config_path or (ws / "eval.yaml")).resolve()
     runs = (runs_root or (ws / "runs")).resolve()
     state = UIState(ws, cfg, runs)
-    server_type = ThreadingHTTPServer
+    server_type = UIHTTPServer
     if ":" in host:
-        class IPv6Server(ThreadingHTTPServer):
+        class IPv6Server(UIHTTPServer):
             address_family = socket.AF_INET6
 
         server_type = IPv6Server
     server = server_type((host, port), make_handler(state))
+    server.capeval_bind_name = f"[{host}]" if ":" in host else host
     if not state.openai_key_from_environment:
         try:
             if key := read_saved_openai_key():
                 os.environ[OPENAI_KEY_NAME] = key
-        except (OSError, ValueError):
+        except (EvalError, OSError, ValueError):
             print("Could not read the saved OpenAI API key.")
     address = server.server_address[0]
     authority = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}.get(address)

@@ -384,6 +384,7 @@ case "$1" in
             capeval-conflict) echo 'Error response from daemon: Conflict. The container name is already in use' >&2; exit 1 ;;
             capeval-missing) echo 'Error response from daemon: No such image: sha256:missing' >&2; exit 1 ;;
             capeval-bad-mount) echo 'docker: Error response from daemon: invalid mount config for type "bind"' >&2; exit 1 ;;
+            capeval-bad-cpu) echo 'Error response from daemon: range of CPUs is from 0.01 to 20.00, as there are only 20 CPUs available' >&2; exit 1 ;;
         esac ;;
     ps) if [ -f "$CAPEVAL_TEST_STATE" ]; then cat "$CAPEVAL_TEST_STATE"; fi ;;
     rm) rm -f "$CAPEVAL_TEST_STATE" ;;
@@ -431,7 +432,7 @@ esac
 
     rejected_creates = (("f" * 32, "capeval-missing"), ("0" * 32, "capeval-bad-mount"),
                         ("9" * 32, "capeval-conflict"), ("8" * 32, "capeval-permission"),
-                        ("7" * 32, "capeval-refused"))
+                        ("7" * 32, "capeval-refused"), ("6" * 32, "capeval-bad-cpu"))
     for token, name in rejected_creates:
         assert json.loads(command("acquire", identity, token, "0").stdout) == []
         denied = ("create", "--name", name, "--label", "capeval.lease=" + token)
@@ -588,6 +589,12 @@ def test_windows_password_proxy_preserves_paths_and_generated_jump_arguments(mon
 
         def connect(self, **kwargs):
             assert kwargs["sock"] == "proxy socket"
+
+        def get_transport(self):
+            return self
+
+        def set_keepalive(self, seconds):
+            assert seconds == 20
 
         def close(self):
             pass

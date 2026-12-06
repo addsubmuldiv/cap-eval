@@ -4,6 +4,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from ipaddress import IPv4Address
+import logging
 import os
 import re
 import subprocess
@@ -13,7 +14,7 @@ from ..planning.config import normalize_sandbox
 from ..storage import EvalError, read_json, write_json
 from .command_sandbox import apply_init_shell, bind, create_container, resolve_device_gids
 from .distributed import Worker, env_flags, worker_env, worker_flags
-from .remote_docker import parse_remote_host
+from .remote_docker import LEGACY_WORK_ROOT, parse_remote_host
 from .resource_pool import (
     Card, Host, Lease, allocated_keys, clear_lease, device_flags, infiniband_device_paths, probe_host,
     selected_sandbox, try_lease, verify_visible,
@@ -21,6 +22,7 @@ from .resource_pool import (
 
 
 FAULTS = (EvalError, OSError, ValueError, subprocess.SubprocessError)
+LOGGER = logging.getLogger(__name__)
 DEFAULT_PORT = 29400
 PROBE_NETWORK = """
 import json, os, socket, threading, time
@@ -189,17 +191,19 @@ def compile_ssh_group(pool, request, wait_seconds, frozen_image, connections=Non
             "wait_seconds": wait_seconds, **worker_options(pool)}
 
 
-def stage_path(host, name):
+def stage_path(root, name):
     if not re.fullmatch(r"capeval-training-[0-9a-f]{32}", name):
         raise EvalError("Invalid distributed staging directory")
-    return f"{host.remote.work_root.rstrip('/')}/{name}"
+    return f"{root.rstrip('/')}/{name}"
 
 
 def clean_node(entry, connections=None):
     host = host_for(entry, connections)
     clear_lease(host, entry["token"], entry["keys"], entry["identity"])
-    for name in entry.get("stages", ()):
-        host.remote.run(["rm", "-rf", "--", stage_path(host, name)], timeout=30)
+    if stages := entry.get("stages"):
+        root = host.remote.work_directory(create=True) if entry.get("private_work_directory") else LEGACY_WORK_ROOT
+        for name in stages:
+            host.remote.run(["rm", "-rf", "--", stage_path(root, name)], timeout=30)
 
 
 def clean_ssh_lease(path, connections=None):
@@ -226,6 +230,7 @@ class SSHGroup:
         self.selected = []
         self.entries = []
         self.connections = connections
+        self.last_probe_issue = None
 
     @property
     def nodes(self):
@@ -241,7 +246,11 @@ class SSHGroup:
         count, needed = self.spec["devices_per_node"], self.spec["nodes"]
         if len({status.identity for _, status, _ in results if status}) < needed:
             details = "; ".join(f"{node['ssh']}: {issue}" for node, _, issue in results if issue)
-            raise EvalError(f"Fewer than {needed} healthy SSH training workers remain. {details}".strip())
+            if details != self.last_probe_issue:
+                LOGGER.warning("Waiting for %s healthy SSH training workers. %s", needed, details)
+                self.last_probe_issue = details
+            return False
+        self.last_probe_issue = None
         options = defaultdict(list)
         seen = set()
         for node, status, issue in results:
@@ -327,10 +336,11 @@ class SSHGroup:
             workers = []
             for index, (node, lease, sandbox) in enumerate(self.selected):
                 entry = next(item for item in self.entries if item["token"] == lease.token)
+                remote = lease.host.remote
+                path = stage_path(remote.work_directory(create=True), stage)
+                entry["private_work_directory"] = True
                 entry["stages"].append(stage)
                 self.save()
-                remote = lease.host.remote
-                path = stage_path(lease.host, stage)
                 name = f"capeval-training-{job}-{index}"
                 remote.run(["mkdir", "-p", "-m", "700", f"{path}/output"], timeout=20)
                 remote.upload_path(snapshot, f"{path}/workspace")

@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import sandbox_network
+from .distributed import TrainingBrokerError
 from ..native_harness import skill_installation
 from ..accounting.metering import local_metering
 from .remote_docker import RemoteHost, parse_remote_host
@@ -131,7 +132,7 @@ def command_args(argv, context, phase, locations, artifact):
             continue
         portable = arg.replace("{root}", str(context.config_dir)).replace("{config_dir}", str(context.config_dir))
         # Only argv words corresponding to an explicitly pinned file are mapped to host inputs.
-        if portable and "\n" not in portable:
+        if portable and "\n" not in portable and Path(portable).is_absolute():
             try:
                 path = (context.config_dir / portable).resolve()
             except (OSError, ValueError):
@@ -153,8 +154,12 @@ def apply_init_shell(args: list[str], init_shell: str | None) -> list[str]:
 
 def container_limit_flags(sandbox):
     tmp_mode = "rw,exec" if sandbox.get("tmpfs_exec") else "rw"
+    if size := sandbox.get("_tmpfs_limit"):
+        tmp_mode += f",size={size}"
     flags = [f"--pids-limit={sandbox.get('pids_limit', 1024)}",
              "--tmpfs", f"/tmp:{tmp_mode},nosuid,nodev,mode=1777"]
+    if memory := sandbox.get("_memory_limit"):
+        flags.extend(("--memory", memory, "--memory-swap", memory))
     if shm_size := sandbox.get("shm_size"):
         flags.extend(("--shm-size", shm_size))
     return flags
@@ -373,9 +378,9 @@ def execute_container(create, name, image, env, timeout, stdin, stdout, stderr, 
             try:
                 options = {"timeout": 5} if deadline is not None else {}
                 run_docker(["rm", "-f", name], **options)
-            except EvalError as exc:
-                if created or "no such container" not in str(exc).lower():
-                    raise
+            except (EvalError, OSError, subprocess.SubprocessError) as exc:
+                if "no such container" not in str(exc).lower():
+                    outcome["cleanup_error"] = str(exc)
 
 
 def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=None, meter=None,
@@ -383,6 +388,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
     started = time.monotonic()
     clocks = {}
     outcome = {"argv": list(argv), "status": "exited", "returncode": None, "candidate_started": False}
+    training_phase = None
     directory = context.attempt_dir
     try:
         image = sandbox.get("image")
@@ -502,7 +508,7 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                 create += mounts
                 if (group := sandbox.get("_distributed")) is not None:
                     from .distributed import BROKER_PATH, CLIENT_PATH, training_broker
-                    endpoint, _ = stack.enter_context(training_broker(group, context, phase, timeout))
+                    endpoint, training_phase = stack.enter_context(training_broker(group, context, phase, timeout))
                     client = entries / "capeval-job"
                     client.write_text(Path(__file__).with_name("job_client.py").read_text(encoding="utf-8"),
                                       encoding="utf-8", newline="\n")
@@ -565,16 +571,19 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                 if phase == "candidate":
                     try:
                         remote.download_dir(f"{remote_dir}/workspace", context.workspace)
-                    except (EvalError, OSError, subprocess.SubprocessError):
+                    except (EvalError, OSError, subprocess.SubprocessError) as exc:
                         outcome["failure_phase"] = "read_delivery"
-                        raise
+                        outcome["delivery_error"] = str(exc)
                     try:
                         remote.download_file(f"{remote_dir}/output/diagnostics.json", stage / "diagnostics.json",
                                              max_bytes=MAX_DIAGNOSTICS)
                     except (EvalError, OSError, subprocess.SubprocessError) as exc:
                         outcome["diagnostics_warning"] = str(exc)
                 elif verifier_exited:
-                    remote.download_file(f"{remote_dir}/output/verdict.json", stage / "verdict.json", max_bytes=MAX_RECEIPT)
+                    try:
+                        remote.download_file(f"{remote_dir}/output/verdict.json", stage / "verdict.json", max_bytes=MAX_RECEIPT)
+                    except (EvalError, OSError, subprocess.SubprocessError) as exc:
+                        outcome["receipt_error"] = str(exc)
                 if phase == "candidate" or verifier_exited:
                     try:
                         remote.download_file(f"{remote_dir}/output/usage.json", stage / "usage.json", max_bytes=MAX_RECEIPT)
@@ -622,8 +631,15 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                     output_receipt(stage / "usage.json", directory / "verifier-usage.json")
                 except (OSError, ValueError, EvalError, RecursionError) as exc:
                     outcome["usage_error"] = str(exc)
+    except TrainingBrokerError as exc:
+        outcome["phase_infra_error"] = str(exc)
     except (AttributeError, OSError, ValueError, EvalError, subprocess.SubprocessError, RecursionError) as exc:
-        outcome.update(status="start_error", reason=str(exc))
+        if outcome["returncode"] is not None or outcome["status"] == "timeout":
+            outcome.setdefault("post_execution_error", str(exc))
+        else:
+            outcome.update(status="start_error", reason=str(exc))
+    if training_phase is not None and training_phase.infrastructure_error:
+        outcome["phase_infra_error"] = training_phase.infrastructure_error
     if phase != "candidate":
         outcome.pop("candidate_started", None)
     finished = time.monotonic()

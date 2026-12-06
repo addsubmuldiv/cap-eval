@@ -69,12 +69,32 @@ def test_auto_export_creates_parent_after_preflight_and_never_writes_invalid_con
     assert not output.parent.exists()
     assert main(args) == 0
     assert load_mapping(output)["candidates"][0]["id"] == "wf"
-    from cap_eval import cli
-    monkeypatch.setattr(cli, "preflight", lambda *args, **kwargs: pytest.fail("Existing export must fail before preflight"))
     capsys.readouterr()
-    assert main(args) == 1
-    result = capsys.readouterr()
-    assert "Config already exists" in result.err and "Check passed" not in result.out
+    original = output.read_bytes()
+    assert main([*args, "--json"]) == 1
+    summary = json.loads(capsys.readouterr().out)
+    assert not summary["ok"] and summary["tasks"][0]["id"] == "one"
+    assert any(issue["field"] == "--write-config" and "Config already exists" in issue["message"]
+               for issue in summary["issues"])
+    assert output.read_bytes() == original
+
+
+@pytest.mark.parametrize(("prefix", "program", "script"), [
+    (["python"], "{python}", "workflow.py"),
+    (["python", "-X", "dev"], "{python}", "workflow.py"),
+    (["bash", "-eu"], "bash", "workflow.sh"),
+    (["env", "python"], "env", "workflow.py"),
+    (["env", "LANG=C", "python"], "env", "workflow.py"),
+])
+def test_workflow_pins_its_entry_but_keeps_other_paths_relative(tmp_path, prefix, program, script):
+    from cap_eval.planning.config import checked_verifier_entry
+
+    (tmp_path / script).write_text("fixture entry", encoding="utf-8")
+    (tmp_path / "README.md").write_text("project documentation", encoding="utf-8")
+    argv = [*prefix, script, "--out", "README.md", "--in", "{root}/README.md"]
+    expected = [program, *prefix[1:], f"{{root}}/{script}", "--out", "README.md", "--in", "{root}/README.md"]
+    assert quickstart.workflow_command(argv, tmp_path, "workflow") == expected
+    assert checked_verifier_entry(expected) == expected
 
 
 def test_cli_uses_saved_openai_key_only_as_an_environment_fallback(tmp_path, monkeypatch):
@@ -781,4 +801,4 @@ def test_auto_export_root_dependent_configs_are_not_relocated(tmp_path, monkeypa
         (root / "tasks/one/task.yaml").write_text("adapter: test-adapter\n", encoding="utf-8")
     assert main(args) == 1
     assert not output.exists()
-    assert "original project directory" in capsys.readouterr().err
+    assert "original project directory" in capsys.readouterr().out

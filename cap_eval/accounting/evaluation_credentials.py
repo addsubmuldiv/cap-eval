@@ -1,16 +1,15 @@
 """The OpenAI API credential saved by the local CapEval service."""
 
-import os
 from pathlib import Path
+
+from ..storage import secrets_directory
 
 
 OPENAI_KEY_NAME = "OPENAI_API_KEY"
 
 
 def openai_key_path() -> Path:
-    directory = os.environ.get("CAP_EVAL_SECRETS_DIR")
-    root = Path(directory).expanduser() if directory else Path.home() / ".cap-eval" / "secrets"
-    return root / "openai-api-key"
+    return secrets_directory() / "openai-api-key"
 
 
 def read_saved_openai_key() -> str:

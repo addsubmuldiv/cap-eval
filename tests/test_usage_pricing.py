@@ -186,6 +186,10 @@ def test_claude_interruption_keeps_input_without_using_placeholder_output(tmp_pa
     ("2026-11-30T01:00:00Z", "0.01008"),
     ("2026-11-30T11:00:00Z", "0.00504"),
     ("2026-10-01T01:00:00Z", "0.00504"),
+    ("2027-01-01T01:00:00Z", "0.00504"),
+    ("2027-01-04T01:00:00Z", "0.01008"),
+    ("2027-01-04T11:00:00Z", "0.00504"),
+    ("2028-01-04T01:00:00Z", None),
 ])
 def test_deepseek_prices_each_completed_request_at_beijing_time(tmp_path, time, amount):
     source, output = tmp_path / "deepseek.json", tmp_path / "usage.json"
@@ -197,7 +201,37 @@ def test_deepseek_prices_each_completed_request_at_beijing_time(tmp_path, time, 
         "usage", "openai-api", str(source), "--provider", "deepseek", "--prices", "official",
         "-o", str(output),
     ]) == 0
-    assert read_json(output)["pricing"]["estimated"]["total"] == {"CNY": amount}
+    assert read_json(output)["pricing"]["estimated"]["total"] == ({"CNY": amount} if amount is not None else None)
+
+
+def test_one_bad_api_usage_sample_keeps_other_requests(tmp_path):
+    from cap_eval.accounting.native_usage import read_native_usage
+
+    source = tmp_path / "api.jsonl"
+    write_events(
+        source,
+        {"id": "good", "model": "test-model", "usage": {"input_tokens": 12, "output_tokens": 5}},
+        {"id": "bad", "model": "test-model", "usage": {
+            "input_tokens": 1, "input_tokens_details": {"cached_tokens": 7}, "output_tokens": 5,
+        }},
+    )
+    measured = read_native_usage(source, {"format": "openai-api"})
+    assert measured["coverage"] == "partial"
+    assert measured["by_model"]["test-model"]["input_tokens"] == 12
+    assert len(measured["observations"]) == 1
+
+
+@pytest.mark.parametrize("status", ["in_progress", {"invalid": True}, []])
+def test_nonterminal_openai_response_keeps_counts_but_leaves_coverage_partial(tmp_path, status):
+    from cap_eval.accounting.native_usage import read_native_usage
+
+    source = tmp_path / "api.jsonl"
+    counts = {"input_tokens": 12, "output_tokens": 5}
+    write_events(source, {"id": "one", "model": "test-model", "usage": counts},
+                 {"id": "two", "model": "test-model", "usage": counts, "status": status})
+    measured = read_native_usage(source, {"format": "openai-api"})
+    assert measured["coverage"] == "partial"
+    assert measured["by_model"]["test-model"]["input_tokens"] == 24
 
 
 def test_kimi_prices_two_write_lifetimes_without_recounting_input(tmp_path):
@@ -267,7 +301,9 @@ def test_codex_does_not_add_cumulative_turn_summaries(tmp_path):
         "input_tokens": 200, "cached_input_tokens": 70, "cache_write_input_tokens": 0, "output_tokens": 30,
     }})
     assert main(["usage", "codex", str(source), "--model", "actual", "-o", str(output)]) == 0
-    assert read_json(output)["by_model"]["actual"]["input_tokens"] == 200
+    usage = read_json(output)
+    assert usage["by_model"]["actual"]["input_tokens"] == 200
+    assert usage["coverage"] == "partial"
 
 
 def test_codex_request_ledger_can_be_priced_by_request(tmp_path):

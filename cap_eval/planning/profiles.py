@@ -142,7 +142,8 @@ def load_software(path=None):
 def selected_profile(data, selected):
     name = data["default_profile"] if selected in (None, "default") else selected
     if not isinstance(name, str) or name not in data["profiles"]:
-        raise EvalError(f"Unknown profile {name!r}; run cap-eval config show to list configured profiles")
+        profiles = ", ".join(sorted(data["profiles"]))
+        raise EvalError(f"Unknown profile {name!r}. Available profiles: {profiles or '(none)'}")
     return name, deepcopy(data["profiles"][name])
 
 
@@ -288,7 +289,7 @@ def software_lock(path):
 
 def save_software(path, config, *, exists):
     if exists:
-        write_text(path, yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
+        write_text(path, yaml.safe_dump(config, sort_keys=False, allow_unicode=True), preserve_mode=True)
     else:
         create_software_config(path, config)
 

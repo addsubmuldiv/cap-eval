@@ -18,7 +18,7 @@ from ..accounting.native_usage import read_events, read_native_usage
 from ..metrics import verifier_metrics
 from ..storage import EvalError, checked_mode, copy_pinned, path_digest, write_text
 from .trials import evidence_path
-from ..accounting.usage import route_usage, validate_usage
+from ..accounting.usage import route_usage, unknown_usage, validate_usage
 
 
 def review_argv(reviewer):
@@ -62,7 +62,15 @@ def latest_review_message(path, agent):
     raise EvalError("The independent reviewer did not emit a successful final result.")
 
 
-def assess_message(message, workspace, tools, original):
+def citation_path(filename: str, root: Path, mount: str | None):
+    if mount and filename.startswith(mount + "/"):
+        filename = filename.removeprefix(mount + "/")
+    elif (path := Path(filename)).is_absolute():
+        filename = path.relative_to(root).as_posix()
+    return evidence_path(filename)
+
+
+def assess_message(message, workspace, tools, original, *, container=False):
     invalid = {"verdict": "verification_error",
                "reason": "The reviewer did not provide a pass or fail verdict with verifiable evidence."}
     if not isinstance(message, str) or len(message) > 32_768:
@@ -82,29 +90,33 @@ def assess_message(message, workspace, tools, original):
     citations = response.get("citations")
     if not isinstance(citations, list) or not 0 < len(citations) <= 32:
         return invalid
+    normalized = []
     for citation in citations:
         if not isinstance(citation, str) or len(citation) > 520:
             return invalid
         if citation.startswith("tool:"):
             if citation[5:] not in tools:
                 return invalid
+            normalized.append(citation)
             continue
         if citation.startswith("deleted:"):
             try:
-                parts = evidence_path(citation[len("deleted:"):]).parts
-                path = original.joinpath(*parts)
-                delivered = workspace.joinpath(*parts)
+                relative = citation_path(citation[len("deleted:"):], original, "/opt/capeval/original" if container else None)
+                path = original.joinpath(*relative.parts)
+                delivered = workspace.joinpath(*relative.parts)
                 if not path.resolve().is_relative_to(original.resolve()) or not stat.S_ISREG(checked_mode(path)):
                     return invalid
                 if delivered.exists() or delivered.is_symlink():
                     return invalid
             except (OSError, EvalError, ValueError):
                 return invalid
+            normalized.append(f"deleted:{relative.as_posix()}")
             continue
         match = re.search(r":([1-9][0-9]*)$", citation)
         filename = citation[:match.start()] if match else citation
         try:
-            path = workspace.joinpath(*evidence_path(filename).parts)
+            relative = citation_path(filename, workspace, "/workspace" if container else None)
+            path = workspace.joinpath(*relative.parts)
             if not path.resolve().is_relative_to(workspace.resolve()) or not stat.S_ISREG(checked_mode(path)):
                 return invalid
             if match:
@@ -116,7 +128,8 @@ def assess_message(message, workspace, tools, original):
                         return invalid
         except (OSError, EvalError, ValueError):
             return invalid
-    return {"verdict": response["verdict"], "reason": reason, "citations": citations}
+        normalized.append(relative.as_posix() + (match[0] if match else ""))
+    return {"verdict": response["verdict"], "reason": reason, "citations": normalized}
 
 
 def workspace_diff(before, after):
@@ -325,12 +338,16 @@ def run_reviewer(task, context, timeout, candidate_isolation):
                                          meter=reviewer["usage"], capture=capture, review_skills=skills,
                                          review_base=original, deadline=deadline)
         stdout = root / "reviewer.stdout.log"
-        if capture:
-            usage = {**route_usage(validate_usage(capture), reviewer["usage"]), "provenance": "host_relay"}
-        elif stdout.is_file():
-            usage = {**read_native_usage(stdout, reviewer["usage"], partial=execution["status"] != "exited"),
-                     "provenance": "native_cli"}
-        over_budget = time.monotonic() >= deadline
+        review_finished = time.monotonic()
+        try:
+            if capture:
+                usage = {**route_usage(validate_usage(capture), reviewer["usage"]), "provenance": "host_relay"}
+            elif stdout.is_file():
+                usage = {**read_native_usage(stdout, reviewer["usage"], partial=execution["status"] != "exited"),
+                         "provenance": "native_cli"}
+        except (EvalError, OSError, ValueError, RecursionError) as error:
+            usage = unknown_usage(f"Cannot read reviewer usage: {error}")
+        over_budget = review_finished >= deadline
         if usage and (over_budget or execution["status"] != "exited"):
             from .trials import incomplete_usage
             usage = incomplete_usage(usage)
@@ -344,7 +361,7 @@ def run_reviewer(task, context, timeout, candidate_isolation):
                       or path_digest(original) != task["workspace"]["sha256"]):
             raise EvalError("Local reviewer changed a frozen submission or original workspace.")
         message = latest_review_message(stdout, reviewer["agent"])
-        return verified(assess_message(message, delivered, checks, original), "reviewer"), execution, usage
+        return verified(assess_message(message, delivered, checks, original, container=not local), "reviewer"), execution, usage
     except (EvalError, OSError, ValueError, RecursionError) as error:
         return verified({"verdict": "verification_error", "reason": str(error)}, "runner"), execution, usage
     finally:

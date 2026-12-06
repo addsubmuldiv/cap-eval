@@ -4,6 +4,8 @@ import json
 import re
 import shlex
 
+from ..accounting.metering import journal_rows
+
 
 def event_object(line):
     try:
@@ -131,11 +133,16 @@ def display_live_line(line):
 def summarize_model_requests(lines):
     last_success = ""
     issues = []
+    records = {}
     for line in lines:
-        record = event_object(line)
+        for record in journal_rows(event_object(line)):
+            request = record.get("request")
+            if type(request) is not int or request <= 0 or record.get("event") == "begin":
+                continue
+            records.pop(request, None)
+            records[request] = record
+    for record in records.values():
         request, status = record.get("request"), record.get("http_status")
-        if type(request) is not int or request <= 0:
-            continue
         if type(status) is int and 200 <= status < 300 and record.get("complete") is True:
             model = record.get("model")
             model = f" · {model}" if isinstance(model, str) and re.fullmatch(r"[\w./:@+-]{1,120}", model, re.ASCII) else ""

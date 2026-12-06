@@ -7,6 +7,28 @@ from cap_eval.execution.trials import Slot
 from cap_eval.sandbox import command_sandbox
 
 
+@pytest.mark.parametrize("failed_phase", ["candidate", "verifier"])
+def test_training_broker_failure_is_an_environment_fault_even_with_a_valid_receipt(tmp_path, monkeypatch, failed_phase):
+    ctx = ExecutionContext(tmp_path, tmp_path, tmp_path, tmp_path / "prompt.md", "test", Slot("task", "raw", 1))
+    phases = []
+
+    def run(argv, files, context, phase, timeout, **kwargs):
+        phases.append(phase)
+        if phase == "verifier":
+            (tmp_path / "verdict.json").write_text('{"verdict":"pass"}', encoding="utf-8")
+        execution = {"status": "exited", "returncode": 0}
+        if phase == failed_phase:
+            execution["phase_infra_error"] = "Worker unavailable during training"
+        return execution
+
+    monkeypatch.setattr(command_sandbox, "run_docker_phase", run)
+    result = command_trial({"timeout_seconds": 2, "verifier_timeout_seconds": 2},
+                           {"verifier": ["verify"], "verifier_files": [], "sandbox": {"image": "fixture", "_distributed": True}},
+                           {"entry": ["workflow"], "entry_files": []}, ctx)
+    assert result["verdict"] == "infra_error" and result["reason"] == "Worker unavailable during training"
+    assert phases[-1] == failed_phase
+
+
 @pytest.mark.parametrize("error", [
     {"message": "unexpected status 401 Unauthorized"},
     {"message": "unexpected status 403 quota exceeded"},

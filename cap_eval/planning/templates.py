@@ -12,7 +12,8 @@ def init_project(directory: Path, template: str) -> Path:
     source = Path(__file__).resolve().parents[1] / "templates" / template
     if destination.is_relative_to(source):
         raise EvalError("Destination must be outside the template")
-    if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
+    metadata = {".DS_Store", ".idea"}
+    if destination.exists() and (not destination.is_dir() or any(path.name not in metadata for path in destination.iterdir())):
         raise EvalError(f"Project directory must be new or empty: {destination}")
     shutil.copytree(source, destination, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
     ignore = destination / ".gitignore"

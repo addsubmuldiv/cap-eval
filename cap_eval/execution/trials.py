@@ -124,13 +124,16 @@ def unstarted_usage():
 
 def interrupted_usage(path, manifest, task, candidate):
     settings = candidate.get("usage", {})
-    if task.get("sandbox"):
+    docker = bool(task.get("sandbox"))
+    local_relay = settings.get("metering") and not task.get("adapter")
+    if docker or local_relay:
         relay = read_usage(path / "usage.json")
-        if relay.get("provenance") == "host_relay" or relay.get("requests") or relay["coverage"] != "unknown":
+        if relay.get("provenance") == "host_relay" or (docker and (relay.get("requests") or relay["coverage"] != "unknown")):
+            from ..accounting.metering import recover_open_ledger
+            relay = recover_open_ledger(path / "model-requests.jsonl", relay)
             return incomplete_usage({**route_usage(relay, settings), "provenance": "host_relay"})
-        return candidate_usage(path, candidate.get("model", manifest["model"]), settings, partial=True, docker=True)
     return candidate_usage(path, candidate.get("model", manifest["model"]), settings, partial=True,
-                           trusted_file=bool(task.get("adapter")))
+                           trusted_file=bool(task.get("adapter")), docker=docker)
 
 
 def evidence_path(value) -> PurePosixPath:

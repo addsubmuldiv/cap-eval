@@ -53,6 +53,7 @@ def create_parser() -> argparse.ArgumentParser:
     auto.add_argument("--machine", action="append", help="Execution machine: local or ssh://host; repeat if needed")
     auto.add_argument("--image", help="Docker runtime image for strict evaluation")
     auto.add_argument("--write-config", type=Path, help="Export equivalent editable YAML to a new file; does not overwrite")
+    auto.add_argument("--json", action="store_true", help="Print structured preflight output with --dry-run")
     for command in (run, auto):
         command.add_argument("--profile", help="Software runtime profile (none disables inherited defaults)")
         command.add_argument("--only", action="append", default=[], metavar="CANDIDATE", help="Execute only the named candidate (repeatable)")
@@ -176,7 +177,9 @@ def auto_config(args):
     return config
 
 
-def machine_connections(config, stack, *, include_report_agent=True):
+def machine_connections(config, stack, *, include_report_agent=True, interactive=None):
+    if interactive is None:
+        interactive = sys.stdin.isatty()
     machines = config.get("machines", [])
     connections = {}
     addresses = list(machines) if is_authored_project(config) and isinstance(machines, list) and config.get("image") else []
@@ -188,7 +191,7 @@ def machine_connections(config, stack, *, include_report_agent=True):
             continue
         try:
             host = parse_remote_host(address, user_config=True)
-            connections[address] = stack.enter_context(host.session(interactive=sys.stdin.isatty()))
+            connections[address] = stack.enter_context(host.session(interactive=interactive))
         except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
             connections[address] = error
     workers = config.get("multinode", {}).get("workers", ())
@@ -234,8 +237,23 @@ def check_command(args):
     return display_check(result, json_output=args.json, only=args.only)
 
 
+def check_passed(result):
+    return result.plan is not None and not any(row["severity"] == "error" for row in result.issues)
+
+
+def candidate_billing(candidate, requested_model):
+    usage = candidate.get("usage", {})
+    modeled = bool(candidate.get("harness") or candidate.get("model") or usage
+                   or (candidate.get("kind") == "workflow" and requested_model not in (None, "auto", "unknown-model"))
+                   or candidate.get("benchflow_agent") not in (None, "oracle", "nop"))
+    if subscription_gateway(usage):
+        return modeled, "subscription (API relay)"
+    return modeled, (candidate.get("credential_mode") or usage.get("billing")
+                     or ("api" if usage.get("metering") else "unknown" if modeled else "-"))
+
+
 def display_check(result, *, json_output=False, only=()):
-    ok = result.plan is not None and not any(row["severity"] == "error" for row in result.issues)
+    ok = check_passed(result)
     scale = plan_scale(result.plan.manifest, only) if ok else None
     if json_output:
         print(json.dumps({**result.summary(), "ok": ok, "scale": scale, "profile": result.profile_name}, ensure_ascii=False, indent=2))
@@ -246,19 +264,16 @@ def display_check(result, *, json_output=False, only=()):
 
         if result.profile_name:
             print(f"Profile: {result.profile_name}")
+        for issue in result.issues:
+            print(f"{issue['severity'].upper()} {issue['field']}  {issue['message']}")
         if result.candidates:
             print("CANDIDATE | KIND | MODEL (REQUESTED) | BILLING | VERSION | ENTRY | METERING")
         for row in result.candidates:
             usage = row.get("usage", {})
             meter = usage.get("metering") or usage.get("format") or "none"
             entry = " ".join(row.get("entry") or [])
-            modeled = bool(row.get("harness") or row.get("model") or usage
-                           or (row.get("kind") == "workflow" and result.requested_model not in (None, "auto", "unknown-model"))
-                           or row.get("benchflow_agent") not in (None, "oracle", "nop"))
+            modeled, billing = candidate_billing(row, result.requested_model)
             model = (row.get("model") or result.requested_model or "auto") if modeled else "-"
-            billing = row.get("credential_mode") or usage.get("billing") or ("api" if usage.get("metering") else "unknown" if modeled else "-")
-            if subscription_gateway(usage):
-                billing = "subscription (API relay)"
             print(f"{row['id']} | {row.get('kind', 'command')} | {model} | {billing} | {row['artifact_ref']} | {entry} | {meter}")
         if result.reviewer:
             review = result.reviewer
@@ -282,8 +297,6 @@ def display_check(result, *, json_output=False, only=()):
         for row in result.machines:
             counts = f"{row['free']}/{row['capacity']}" if "capacity" in row else "—"
             print(f"{row['host']} | {row['status']} | {counts} | {row.get('image', '—')}")
-        for issue in result.issues:
-            print(f"{issue['severity'].upper()} {issue['field']}  {issue['message']}")
         print("Check passed: " + scale_text(scale) if ok else "Check failed: fix the errors above before running.")
     return 0 if ok else 1
 
@@ -397,17 +410,19 @@ def auto_dry_run(args):
         raise EvalError("--jobs must be at least 1")
     authored = auto_config(args)
     path = (Path.cwd() / "auto.yaml").resolve()
-    destination = auto_export_destination(args.write_config) if args.write_config else None
     config, name, collection = resolve_project_config(authored, path.parent, args.profile)
     with ExitStack() as stack:
         result = preflight(config, path.parent, only=set(args.only), credentials=True, probe_standard=True,
                            config_path=path, connections=machine_connections(config, stack), profile_name=name, task_collection=collection)
-    exit_code = display_check(result, only=args.only)
-    if destination is not None:
-        export = prepare_auto_export(destination, authored, base=path.parent, collection=collection, effective=config)
-        if exit_code == 0:
-            export_auto_config(*export)
-    return exit_code
+    if args.write_config:
+        try:
+            destination = auto_export_destination(args.write_config)
+            export = prepare_auto_export(destination, authored, base=path.parent, collection=collection, effective=config)
+            if check_passed(result):
+                export_auto_config(*export)
+        except (EvalError, OSError, ValueError) as error:
+            result.issue("--write-config", error)
+    return display_check(result, json_output=args.json, only=args.only)
 
 
 def resume_legacy_auto(plan, existing, config):
@@ -468,6 +483,13 @@ def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
                      if plan.manifest.get("quickstart", {}).get("scheduler") else None)
         jobs = args.jobs or (len(check.hosts) if resources is not None else 1)
         print("Plan: " + scale_text(plan_scale(plan.manifest, args.only)) + f"; output: {run_dir}", file=sys.stderr)
+        if not args.prepare_only:
+            runtimes = sorted({"Docker" if task.get("sandbox") else "host process" for task in plan.manifest["tasks"]})
+            billing = [f"{row['id']} ({mode})" for row in plan.manifest["candidates"]
+                       if not args.only or row["id"] in args.only
+                       if (mode := candidate_billing(row, plan.manifest.get("model"))[1]) != "-"]
+            print("Candidate runtime: " + ", ".join(runtimes) + "; billing: " + (", ".join(billing) or "no model configured"),
+                  file=sys.stderr)
         try:
             return execute_plan(args, plan, run_dir, jobs, resources, worker_connections=connections)
         except KeyboardInterrupt:
@@ -716,10 +738,13 @@ def software_config_command(args):
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = create_parser().parse_args(argv)
+    parser = create_parser()
+    args = parser.parse_args(argv)
+    if args.command == "auto" and args.json and not args.dry_run:
+        parser.error("auto --json requires --dry-run")
     saved_key = ""
     original_key = os.environ.get(OPENAI_KEY_NAME)
-    uses_api = (args.command in ("check", "run", "auto", "analyze-failures")
+    uses_api = (args.command in ("check", "run", "auto", "analyze-failures", "import")
                 or (args.command == "report" and not args.standard and not args.offline)
                 or (args.command == "config" and args.config_command == "check"))
     if not original_key and uses_api:
@@ -727,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
             saved_key = read_saved_openai_key()
             if saved_key:
                 os.environ[OPENAI_KEY_NAME] = saved_key
-        except (OSError, ValueError):
+        except (EvalError, OSError, ValueError):
             print("cap-eval: could not read the saved OpenAI API key.", file=sys.stderr)
     try:
         if args.command == "config":
@@ -739,6 +764,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"Created {project}; edit eval.yaml, tasks and acceptance files for your evaluation.")
             print(f'Next: cap-eval check "{project / "eval.yaml"}"')
+            print(f'Then: cap-eval run "{project / "eval.yaml"}"')
+            print("Open the report path printed after the run.")
             return 0
         if args.command == "compare":
             result = compare_runs(args.arm, args.baseline, load_prices(args.prices) if args.prices else None,
@@ -792,7 +819,8 @@ def main(argv: list[str] | None = None) -> int:
             report_path, exit_code = run_from_config(args)
         else:
             report_path, exit_code = update_run(args), 0
-        if report_path.suffix == ".md" and (latest := report_path.parent / "report-latest.md").is_file():
+        if (not (args.command == "report" and args.standard) and report_path.suffix == ".md"
+                and (latest := report_path.parent / "report-latest.md").is_file()):
             report_path = latest
     except (EvalError, OSError, ValueError) as exc:
         print(f"cap-eval: {exc}", file=sys.stderr)

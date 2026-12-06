@@ -213,6 +213,7 @@ def _generate(options, prompt, schema, timeout, label):
         (401, "服务拒绝了报告凭证"), (403, "报告凭证没有权限"),
         (429, "报告请求达到服务限额"), (402, "报告服务额度不足"),
     ):
-        if re.search(rf"\b{status}\b", diagnostic):
+        if re.search(rf'\b(?:http(?:/\d(?:\.\d)?)?|status(?: code)?)[\s:=]+{status}\b'
+                     rf'|["\x27]status(?:_code)?["\x27]\s*:\s*{status}\b', diagnostic):
             raise EvalError(f"{hint.replace('报告', label)}（HTTP {status}）。")
     raise EvalError(f"{label} CLI 没有生成可校验的 JSON。请检查运行环境与模型权限。")

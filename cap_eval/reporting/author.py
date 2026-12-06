@@ -121,7 +121,7 @@ def validate_draft(markdown, template, headers, facts):
     for line_number, line in enumerate(table[2:], 1):
         location = f"总表第 {line_number} 行"
         if not line.startswith("|"):
-            continue
+            raise EvalError(f"{location} 应只包含表格数据")
         cells = [value.strip() for value in separator.split(line)[1:-1]]
         if not line.endswith("|") or len(cells) != len(headers):
             raise EvalError("数据行的列数不符合模板")
@@ -195,7 +195,8 @@ def run_report_script(source, template, facts, profile, host):
         runner = Path(__file__).with_name("script_runner.py").resolve()
         files = [{"path": str(path), "sha256": file_digest(path)} for path in (runner, script)]
         context = ExecutionContext(root, root, workspace, workspace / "template.md", "local", Slot("report", "script", 1))
-        sandbox = {"image": profile["image"], "network": "none", "pids_limit": 16}
+        sandbox = {"image": profile["image"], "network": "none", "pids_limit": 16,
+                   "_memory_limit": "256m", "_tmpfs_limit": "32m"}
         if host is not None:
             sandbox["_host"] = host
         timeout = min(profile["timeout"], 30)

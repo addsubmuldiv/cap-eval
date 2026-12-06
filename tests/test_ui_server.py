@@ -102,6 +102,34 @@ def test_ui_end_to_end_flow(tmp_path: Path) -> None:
         assert trial["record"] is not None and trial["record"]["verdict"] in ("pass", "fail")
         assert trial["timing"]["candidate_seconds"] >= 0
         assert trial["timing"]["verifier_seconds"] >= 0
+        route = f"{base}/api/runs/{started['run_id']}/trial?task={first_task}&candidate={first_cand}"
+        with pytest.raises(HTTPError) as invalid:
+            _req(f"{route}&repeat=x")
+        assert invalid.value.code == 400
+        with pytest.raises(HTTPError) as missing:
+            _req(f"{route}&repeat=999")
+        assert missing.value.code == 404
+
+
+def test_archive_reads_require_a_local_or_bound_host_and_compatible_origin(tmp_path):
+    with _ui_server(tmp_path) as base:
+        for header in [{"Host": f"unrelated.invalid:{urlsplit(base).port}"},
+                       {"Origin": "https://unrelated.invalid"}]:
+            with pytest.raises(HTTPError) as error:
+                urlopen(Request(f"{base}/api/project-config", headers=header), timeout=5)
+            assert error.value.code == 403
+        assert _req(f"{base}/api/workspace")[0] == 200
+
+
+def test_unrecorded_archive_attempt_is_interrupted_without_a_writer(tmp_path):
+    from cap_eval.storage import run_lock
+    from cap_eval.ui.server import _scan_trial_progress
+
+    write_json(tmp_path / "manifest.json", {"tasks": [{"id": "one"}], "candidates": [{"id": "test"}], "repeats": 1})
+    (tmp_path / "trials" / "one" / "test" / "1" / "attempt-0001").mkdir(parents=True)
+    with run_lock(tmp_path):
+        assert _scan_trial_progress(tmp_path)["counts"]["running"] == 1
+    assert _scan_trial_progress(tmp_path)["counts"]["interrupted"] == 1
 
 
 def test_run_and_configuration_actions_require_local_origin(tmp_path):
@@ -690,7 +718,7 @@ def test_ui_server_starts_with_explicit_key_even_if_a_key_was_saved(tmp_path, mo
         def server_close(self):
             pass
 
-    monkeypatch.setattr(server, "ThreadingHTTPServer", TestServer)
+    monkeypatch.setattr(server, "UIHTTPServer", TestServer)
     server.serve_ui(tmp_path, open_browser=False)
     assert observed == ["explicit-fixture"]
 

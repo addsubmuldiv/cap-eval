@@ -31,9 +31,12 @@ flowchart LR
     C --> D["execution：按调度与分卡策略展开轮次"]
     D --> E["sandbox：本机 / Docker / SSH 多机动态分卡"]
     E --> F["执行候选（经 accounting 代理/原生日志统计用量）"]
+    F --> T["多机任务调用训练控制器启动节点"]
+    T --> G
     F --> G["独立验收（脚本或只读验收 Agent）"]
     G --> H["归档逐次结果、证据与用量"]
     H --> I["reporting：生成单次报告与跨运行 compare"]
+    I --> J["可选 AI 报告：使用 Profile 中的独立配置"]
 ```
 
 ---
@@ -48,7 +51,8 @@ flowchart LR
 | [`cap_eval/execution/`](../cap_eval/execution/) | 轮次调度（`runner.py`、`trials.py`、`dynamic.py`）、独立验收 Agent（`reviewer.py`）、终端进度渲染（`progress.py`）、外部导入与历史裁决读取（`external.py`） |
 | [`cap_eval/sandbox/`](../cap_eval/sandbox/) | Docker 容器隔离（`command_sandbox.py`）、远端 SSH Docker 与密码复用（`remote_docker.py`、`ssh_password.py`）、设备探测与跨机分卡（`resource_pool.py`）、多机训练和节点凭证（`distributed.py`、`distributed_ssh.py`、`worker_ssh.py`）、代理网络与 Windows 作业控制（`sandbox_network.py`、`windows_job.py`） |
 | [`cap_eval/accounting/`](../cap_eval/accounting/) | 本地 API 代理统计（`metering.py`、`relay_protocols.py`）、11 种原生日志解析（`native_usage.py`、`usage.py`）、官方与 LiteLLM 价目快照及计费引擎（`pricing.py`、`litellm.py`） |
-| [`cap_eval/reporting/`](../cap_eval/reporting/) | 单次评测报告（`report.py`、`decision.py`）、AI 报告（`author.py`、`windows_agent.py`）、跨运行配对对比（`crossrun.py`）、可比性条件检查（`conditions.py`）、统计区间与 pass@k/pass^k（`task_stats.py`） |
+| [`cap_eval/reporting/`](../cap_eval/reporting/) | 单次评测报告（`report.py`、`decision.py`、`overview.py`）、AI 报告（`author.py`、`windows_agent.py`、`report_credentials.py`）、跨运行配对对比（`crossrun.py`）、可比条件和统计区间（`conditions.py`、`task_stats.py`） |
+| [`cap_eval/metrics.py`](../cap_eval/metrics.py) · [`cap_eval/report_columns.py`](../cap_eval/report_columns.py) | 验收指标与报告自定义列的共享校验、显示和格式化 |
 | [`cap_eval/adapters/`](../cap_eval/adapters/) | 外部评测适配器契约（`adapter_contract.py`）与 BenchFlow 后端集成（`benchflow_backend.py`） |
 | [`cap_eval/native_harness.py`](../cap_eval/native_harness.py) | Codex / Claude Code 的 Skill 安装、触发检测与订阅凭证定位 |
 | [`cap_eval/storage.py`](../cap_eval/storage.py) | 文件锁定、SHA-256 摘要、原子 JSON/文本读写与快照复制 |

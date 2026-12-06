@@ -80,6 +80,8 @@
           <div>
             <h1 class="panel-title">评测配置与预检</h1>
             <p class="panel-subtitle">修改候选、题库、验收方式和预算。模型在「管理 Profile」中设置。开跑前会检查配置和环境。</p>
+            <p id="config-draft-notice" class="muted-text hidden" role="status">草稿未保存。表单保存会重新生成 YAML。要保留注释，请在 YAML 源码中编辑。</p>
+            <p id="config-action-error" class="hidden" role="alert"></p>
           </div>
           <div class="toolbar-actions">
             <div class="segmented" role="group" aria-label="编辑模式">
@@ -240,13 +242,14 @@
             <div class="card sticky-card">
               <div class="card-header">
                 <div>
-                  <h2 class="card-title">实时预检 (check)</h2>
+                  <h2 class="card-title">配置预检 (check)</h2>
                   <p class="card-desc">验证文件、题库、环境与预期规模</p>
                 </div>
                 <span id="preflight-status-pill" class="status-pill muted">未检查</span>
+                <button id="btn-run-check" type="button" class="btn btn-sm btn-secondary">检查草稿</button>
               </div>
               <div id="preflight-body" class="stack-sm">
-                <p class="muted-text">点击“保存并预检”查看候选、题目和环境校验结果。</p>
+                <p class="muted-text">「检查草稿」会验证当前配置，可以在保存前查看结果。</p>
               </div>
             </div>
           </aside>
@@ -315,6 +318,7 @@
       <section id="tab-results" class="tab-panel">
         <div class="panel-toolbar">
           <h1 class="panel-title">评测结果看板</h1>
+          <span id="results-demo-notice" class="status-pill muted hidden">演示数据</span>
           <div class="toolbar-actions">
             <select id="filter-task" class="select-compact" aria-label="按题目筛选">
               <option value="">全部题目</option>

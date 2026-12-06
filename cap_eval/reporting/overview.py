@@ -36,7 +36,8 @@ def metric_cell(metrics, parts):
     values = []
     for key, style in parts:
         value = metrics.get(key)
-        values.append((format(value, style.get("format", "g")) + style.get("unit", ""))
+        display_format = style.get("format", "d" if type(value) is int else "g")
+        values.append((format(value, display_format) + style.get("unit", ""))
                       if valid_metric(value) else "—")
     return " → ".join(values) if any(value != "—" for value in values) else "—"
 

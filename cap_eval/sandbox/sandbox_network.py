@@ -84,9 +84,8 @@ def fixed_cli_argv(argv):
 def transfer(left, right):
     peers = {left: right, right: left}
     while peers:
-        readable, _, _ = select.select(list(peers), [], [], 300)
-        if not readable:
-            return
+        # The caller owns the phase deadline. Long model responses may deliver no bytes for minutes.
+        readable, _, _ = select.select(list(peers), [], [])
         for source in readable:
             chunk = source.recv(65536)
             if chunk:
@@ -224,12 +223,23 @@ def serve_bridge(socket_path, relay_port=None):
     path = Path(socket_path)
     path.unlink(missing_ok=True)
     with Server(str(path), Handler) as server:
+        def close_on_disconnect():
+            try:
+                stream = sys.stdin.buffer
+                while stream.read(1):
+                    pass
+            finally:
+                server.shutdown()
+
         os.chmod(path, 0o600)
+        threading.Thread(target=close_on_disconnect, daemon=True).start()
         print("READY", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

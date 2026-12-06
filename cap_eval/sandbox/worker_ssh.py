@@ -2,18 +2,15 @@
 
 from contextlib import ExitStack
 from dataclasses import replace
-import os
-from pathlib import Path
 from threading import Lock
 
-from ..storage import EvalError, json_digest, write_text
+from ..storage import EvalError, json_digest, secrets_directory, write_text
 from .remote_docker import parse_remote_host
 from .ssh_password import password_session
 
 
 def password_path(ssh, reference):
-    root = Path(os.environ.get("CAP_EVAL_SECRETS_DIR") or Path.home() / ".cap-eval" / "secrets")
-    return root / "ssh-workers" / json_digest([ssh, reference])
+    return secrets_directory() / "ssh-workers" / json_digest([ssh, reference])
 
 
 def save_worker_password(ssh, reference, password):

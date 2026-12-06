@@ -26,13 +26,14 @@ LOGGER = logging.getLogger(__name__)
 USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$")
 POSIX_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@:+-]+$")
+LEGACY_WORK_ROOT = "/tmp/cap-eval-remote"
 
 
 @dataclass(frozen=True)
 class RemoteHost:
     target: str
     port: int = 22
-    work_root: str = "/tmp/cap-eval-remote"
+    work_root: str | None = None
     relay_port: int = 17897
     user_config: bool = False
     port_from_config: bool = False
@@ -123,10 +124,11 @@ class RemoteHost:
             raise EvalError(f"Remote command {remote_argv[0]} failed: {detail}")
         return proc
 
-    def spawn(self, argv):
+    def spawn(self, argv, *, keep_stdin=False):
         if self.transport:
             return self.transport.spawn(argv)
-        return subprocess.Popen(self.ssh_argv(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stdin = subprocess.PIPE if keep_stdin else subprocess.DEVNULL
+        return subprocess.Popen(self.ssh_argv(argv), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def docker(self, args: list[str], *, timeout: int | float = 30) -> str:
         proc = self.run(["docker", *args], timeout=timeout, check=False)
@@ -155,6 +157,20 @@ class RemoteHost:
             raise EvalError("Could not resolve remote device group IDs")
         return list(dict.fromkeys(int(item) for item in out))
 
+    def work_directory(self, *, create: bool = False) -> str:
+        if self.work_root is not None:
+            return self.work_root
+        uid, _ = self.remote_ids()
+        path = f"{LEGACY_WORK_ROOT}-{uid}"
+        if create:
+            script = (
+                'p=$1; mkdir -m 700 -- "$p" 2>/dev/null || true; '
+                'if [ -L "$p" ] || [ ! -d "$p" ] || [ "$(stat -c %u:%a -- "$p")" != "$2:700" ]; then '
+                'echo "Expected a private work directory owned by the SSH user at $p" >&2; exit 1; fi'
+            )
+            self.run(["sh", "-c", script, "capeval", path, str(uid)], timeout=15)
+        return path
+
     def upload_path(self, local_path: Path, remote_dir: str, *, arcname: str | None = None) -> None:
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w") as archive:
@@ -174,11 +190,10 @@ class RemoteHost:
 
     def download_dir(self, remote_dir: str, local_dir: Path) -> None:
         proc = self.run(["tar", "-cf", "-", "-C", remote_dir, "."], timeout=120)
-        staging = local_dir.parent / f".{local_dir.name}.download-{os.getpid()}"
-        if staging.exists():
-            shutil.rmtree(staging)
-        staging.mkdir(parents=True, mode=0o700)
-        try:
+        local_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=f".{local_dir.name}.download-", dir=local_dir.parent) as temporary:
+            staging = Path(temporary) / "download"
+            staging.mkdir(mode=0o700)
             with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:*") as archive:
                 for member in archive.getmembers():
                     clean = PurePosixPath(member.name)
@@ -195,13 +210,23 @@ class RemoteHost:
                         destination.parent.mkdir(parents=True, exist_ok=True)
                         stream = archive.extractfile(member)
                         if stream is not None:
-                            destination.write_bytes(stream.read())
+                            with stream, destination.open("wb") as output:
+                                shutil.copyfileobj(stream, output)
+            backup = None
             if local_dir.exists():
-                shutil.rmtree(local_dir)
-            staging.replace(local_dir)
-        finally:
-            if staging.exists():
-                shutil.rmtree(staging, ignore_errors=True)
+                backup = Path(temporary + ".previous")
+                local_dir.replace(backup)
+            try:
+                staging.replace(local_dir)
+            except OSError:
+                if backup is not None:
+                    try:
+                        backup.replace(local_dir)
+                    except OSError as error:
+                        raise EvalError(f"Could not restore the previous workspace. It is available at {backup}.") from error
+                raise
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
 
     def download_file(self, remote_path: str, local_path: Path, *, max_bytes: int) -> bool:
         script = (
@@ -234,16 +259,26 @@ class RemoteHost:
             "    if commonpath((source, scratch)) in (source, scratch):\n"
             "        sys.exit('Mount source overlaps CapEval remote work directory: ' + path)\n"
         )
-        self.run(["python3", "-I", "-c", script, self.work_root, *(m["source"] for m in mounts)], timeout=15)
+        self.run(["python3", "-I", "-c", script, self.work_directory(), *(m["source"] for m in mounts)], timeout=15)
 
     @contextmanager
     def phase_dir(self, name: str):
-        path = f"{self.work_root.rstrip('/')}/{name}"
-        self.run(["mkdir", "-p", "-m", "700", path], timeout=20)
+        path = f"{self.work_directory(create=True).rstrip('/')}/{name}"
+        self.run(["mkdir", "-p", "-m", "700", str(PurePosixPath(path).parent)], timeout=20)
+        self.run(["mkdir", "-m", "700", "--", path], timeout=20)
+        failure = None
         try:
             yield path
+        except BaseException as error:
+            failure = error
+            raise
         finally:
-            self.run(["rm", "-rf", path], timeout=30, check=False)
+            try:
+                self.run(["rm", "-rf", "--", path], timeout=30)
+            except (EvalError, OSError, subprocess.SubprocessError) as cleanup_error:
+                if failure is None:
+                    raise
+                failure.add_note(f"Remote phase directory cleanup failed: {cleanup_error}")
 
     @contextmanager
     def remote_socket(self, remote_script: str, remote_socket: str, *, local_relay_port: int | None):
@@ -266,7 +301,7 @@ class RemoteHost:
                 target_arg = str(self.relay_port)
             else:
                 target_arg = "codex"
-            bridge = self.spawn(["python3", "-I", remote_script, "bridge", remote_socket, target_arg])
+            bridge = self.spawn(["python3", "-I", remote_script, "bridge", remote_socket, target_arg], keep_stdin=True)
             wait_bridge(bridge)
             if tunnel is not None and tunnel.poll() is not None:
                 raise EvalError("SSH reverse relay tunnel failed to start.")
@@ -274,15 +309,14 @@ class RemoteHost:
         finally:
             for process in (bridge, tunnel):
                 if process is not None:
-                    stop_process(process)
-                    if process.stdout is not None:
-                        process.stdout.close()
+                    with process:
+                        stop_process(process)
 
     @contextmanager
     def dynamic_socket(self, remote_script, remote_socket, *, local_relay_port):
         with reverse_relay(self, local_relay_port) as port:
             target = str(port) if port else "codex"
-            with self.spawn(["python3", "-I", remote_script, "bridge", remote_socket, target]) as bridge:
+            with self.spawn(["python3", "-I", remote_script, "bridge", remote_socket, target], keep_stdin=True) as bridge:
                 try:
                     wait_bridge(bridge)
                     yield remote_socket
@@ -408,9 +442,9 @@ def parse_remote_host(
         raise EvalError(f"Invalid SSH sandbox port: {spec!r}") from error
     if not 1 <= port <= 65535:
         raise EvalError(f"Invalid SSH sandbox port: {port}")
-    root = "/tmp/cap-eval-remote" if remote_root is None else validate_posix_path(remote_root, "sandbox.remote_root")
+    root = None if remote_root is None else validate_posix_path(remote_root, "sandbox.remote_root")
     rport = 17897 if relay_port is None else relay_port
     if type(rport) is not int or not 1024 <= rport <= 65535:
         raise EvalError("sandbox.relay_port must be an integer between 1024 and 65535")
     return RemoteHost(target=target, port=port, work_root=root, relay_port=rport, user_config=user_config,
-                      port_from_config=user_config and explicit_port is None, dynamic_relay=user_config and relay_port is None)
+                      port_from_config=user_config and explicit_port is None, dynamic_relay=relay_port is None)

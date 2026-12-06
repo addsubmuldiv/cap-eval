@@ -74,13 +74,14 @@ def excerpts(path, record):
             # Reject links and local substitutions before reading outside the archived attempt.
             if source.resolve() != source or not stat.S_ISREG(checked_mode(source)):
                 continue
-            selected = [(index, line.rstrip("\r")) for index, line in log_tail(source) if line.strip()]
+            selected = [(index, line.rstrip("\r")) for index, line in log_tail(source)]
         except (OSError, EvalError, RuntimeError):
             continue
         if filename == "candidate.stderr.log":
             # Pass only a line that independently matches the final error recorded by the runner.
             selected = [(index, line) for index, line in selected if line.strip() == terminal_reason.strip()]
-        data[filename] = {index: SECRET.sub("[redacted]", line)[:320] for index, line in selected}
+        if any(line.strip() for _, line in selected):
+            data[filename] = {index: SECRET.sub("[redacted]", line)[:320] for index, line in selected}
     return {filename: lines for filename, lines in data.items() if lines}
 
 

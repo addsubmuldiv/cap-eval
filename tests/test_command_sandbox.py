@@ -190,7 +190,7 @@ def test_review_docker_create_and_attach_share_the_deadline(monkeypatch):
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
-def test_timeout_removes_container_and_cleanup_failure_is_infra(context, monkeypatch, cleanup_fails):
+def test_timeout_keeps_execution_status_when_container_cleanup_fails(context, monkeypatch, cleanup_fails):
     calls = []
 
     def docker(args, **kwargs):
@@ -205,9 +205,9 @@ def test_timeout_removes_container_and_cleanup_failure_is_infra(context, monkeyp
     monkeypatch.setattr(sandbox, "checked_docker", docker)
     monkeypatch.setattr(sandbox.subprocess, "run", timeout)
     outcome = run(context, "candidate")
-    assert calls == (["create", "rm"] if cleanup_fails else ["create", "rm", "info"])
-    assert outcome["status"] == ("start_error" if cleanup_fails else "timeout")
-    assert ("isolation" in outcome) == (not cleanup_fails)
+    assert calls == ["create", "rm", "info"]
+    assert outcome["status"] == "timeout"
+    assert outcome.get("cleanup_error") == ("cannot remove stopped container" if cleanup_fails else None)
 
 
 def test_container_start_failure_preserves_daemon_error_and_removes_container(context, monkeypatch):
@@ -663,6 +663,34 @@ def test_remote_download_dir_rejects_tar_path_traversal(tmp_path):
     with pytest.raises(EvalError, match="Unsafe path"):
         MaliciousRemote("host").download_dir("/tmp/remote", dest)
     assert not (tmp_path / "escape.txt").exists()
+
+
+def test_remote_download_keeps_previous_workspace_if_publication_fails(tmp_path, monkeypatch):
+    import io
+    import tarfile
+    from cap_eval.sandbox.remote_docker import RemoteHost
+
+    content = io.BytesIO()
+    with tarfile.open(fileobj=content, mode="w") as archive:
+        info = tarfile.TarInfo("new.txt")
+        info.size = 3
+        archive.addfile(info, io.BytesIO(b"new"))
+    monkeypatch.setattr(RemoteHost, "run", lambda *_a, **_kw: subprocess.CompletedProcess([], 0, content.getvalue()))
+    destination = tmp_path / "workspace"
+    destination.mkdir()
+    (destination / "original.txt").write_bytes(b"original")
+    replace = Path.replace
+
+    def fail_publication(path, target):
+        if path.name == "download":
+            raise PermissionError("test publication failure")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_publication)
+    with pytest.raises(PermissionError, match="publication failure"):
+        RemoteHost("host").download_dir("/tmp/remote", destination)
+    assert (destination / "original.txt").read_bytes() == b"original"
+    assert not (destination / "new.txt").exists()
 
 
 @pytest.mark.parametrize(("engine_state", "started"), [

@@ -6,7 +6,7 @@
 
 用户应能在同一个 Profile 里为评测和报告各自选择 CLI、模型服务商、模型、服务地址和凭证。例如，评测在 A2 Docker 里用 Codex 和 OpenAI API，报告在 Windows 上用已经登录的 Codex。需要换模型时，报告仍可用 Claude Code 或 OpenCode 之类的 CLI，由 GLM、DeepSeek 或 MiniMax 提供模型。
 
-目前 CapEval 总会先生成结构化的 `report.json`。未启用 AI 报告时，框架用固定逻辑输出 Markdown。项目 YAML 可启用容器版 `report_agent`，它继承评测 Profile 的模型。最近的 A2 归档使用了内置报表，未启动报告 Agent。 [现有写报表逻辑](../cap_eval/reporting/report.py) · [现有报告模型解析](../cap_eval/planning/quickstart.py)
+CapEval 先生成结构化的 `report.json` 和标准 Markdown。启用 Windows 报告 Agent 的 Profile 使用它自己的模型及凭证。项目 YAML 也可启用容器版 `report_agent`，继承评测 Profile 的模型。[报告生成代码](../cap_eval/reporting/report.py) · [报告模型解析](../cap_eval/planning/quickstart.py)
 
 ## Profile 设置
 
@@ -19,10 +19,10 @@
 | 模型服务商 | 按所选 CLI 支持的协议展示原生服务、GLM、DeepSeek、MiniMax 和「自定义服务」。预设填好协议和对应的 Base URL，地区与套餐不同的地址分别列出。 |
 | 凭证方式 | 可复用适配器支持的原生登录，例如「Windows 上已登录的 ChatGPT」。用第三方模型时选择该报告服务的 API Key。 |
 | 服务地址 | API Key 模式下可编辑 Base URL。「自定义服务」需同时选择协议。切换服务后，重新核对报告凭证与服务地址的绑定。 |
-| 报告模型 | 用所选服务的模型列表下拉或手填；切换服务时重新选择。原生登录可用「自动」跟随该 CLI 的默认模型，自定义服务明确填写模型 ID。 |
+| 报告模型 | 填写服务支持的模型 ID。原生 Codex 登录可用 `auto` 跟随该 CLI 的默认模型。 |
 | 生成超时 | 默认 180 秒，计算整个报告阶段的时间。 |
 
-保存设置时校验字段组合，并检查 CLI、登录模式或密钥是否可用。用户可以主动点「测试模型连接」，按钮旁说明会发出一次模型请求。预检显示评测和报告各自的状态，报告端配置异常时，用户仍可运行评测并生成标准报告。
+保存设置时会校验字段组合。点「检查报告环境」可核对 CLI、登录状态或密钥配置，该检查只读取本机环境。报告端配置异常时，用户仍可运行评测并查看标准报告。
 
 ### 配置示例
 

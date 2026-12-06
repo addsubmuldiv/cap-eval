@@ -278,6 +278,13 @@ def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict |
         evidence = [*record["evidence"], *(judgment["evidence"] if judgment else [])]
         execution = record.get("execution")
         diagnostics = execution.get("diagnostics") if isinstance(execution, dict) else None
+        verification = record.get("verification")
+        metric_warnings = verification.get("metric_warnings") if isinstance(verification, dict) else None
+        warnings = [item for item in metric_warnings if isinstance(item, str)] if isinstance(metric_warnings, list) else []
+        for stage in (record, execution, record.get("verifier_execution")):
+            if isinstance(stage, dict):
+                warnings.extend(stage[key] for key in ("cleanup_error", "post_execution_error")
+                                if isinstance(stage.get(key), str))
         why = failure(record)
         if why and (analysis := saved_analysis(attempt.path, record)) and analysis["status"] == "explained":
             why["analysis"] = {**analysis, "evidence": [
@@ -287,6 +294,7 @@ def matrix_rows(run_dir: Path, trials: dict[Slot, list[Attempt]], prices: dict |
             **attempt_conditions(record, (tasks or {}).get(slot.task_id)),
             "failure": why,
             "diagnostics": normalize_candidate_diagnostics(diagnostics),
+            **({"warnings": list(dict.fromkeys(warnings))} if warnings else {}),
             "attempts": len(attempts),
             "attempt": record["attempt"],
             "reason": judgment.get("reason") if judgment else record.get("reason"),
@@ -864,10 +872,11 @@ def decision_markdown(decision):
                 facts.append(f"已观测 Token {number(r['observed_tokens'])}（部分）")
         lines.append(f"- **{r['id']}**：" + "；".join(facts) + "。")
     lines.append("")
-    if len(rows) > 1 and not any(r["passed"] for r in rows):
-        lines.append("尚无已通过的试次，无法比较成功交付效率。")
-    else:
-        lines.append("较低的原始总消耗不等于较高交付效率。")
+    if len(rows) > 1:
+        if not any(r["passed"] for r in rows):
+            lines.append("尚无已通过的试次，无法比较成功交付效率。")
+        else:
+            lines.append("须结合通过结果判断资源消耗。")
     if decision["status"] == "limited":
         lines.append("试验覆盖不完整或条件不一致：仅展示各自实测值，不据此推断可比的效率差异。")
     if len(rows) > 1:
@@ -986,7 +995,7 @@ def metrics_markdown(report):
     if not metrics:
         return []
     lines = ["", "## 验收指标", "", "| 任务 | 轮次 | 候选 | 指标 | 实测值 |", "| --- | ---: | --- | --- | ---: |"]
-    lines.extend(f"| {table_value(task)} | {repeat} | {table_value(arm)} | {plain_cell(key)} | {value:g} |"
+    lines.extend(f"| {table_value(task)} | {repeat} | {table_value(arm)} | {plain_cell(key)} | {number(value)} |"
                  for task, repeat, arm, key, value in metrics)
     return lines
 
@@ -1204,6 +1213,13 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
     if any(report.get("metric_layouts", {}).values()):
         lines += trial_overview_markdown(report)
     lines += metrics_markdown(report)
+    warnings = [(row["task_id"], row["repeat"], candidate, message)
+                for row in report["matrix"] for candidate, trial in row["results"].items()
+                for message in trial.get("warnings", [])]
+    if warnings:
+        lines += ["", "## 执行与验收提示", ""]
+        lines.extend(f"- {plain_cell(task)} / {plain_cell(candidate)} #{repeat}：{plain_cell(message)}"
+                     for task, repeat, candidate, message in warnings)
     if show_model:
         lines += pricing_markdown(report)
     lines += ["", "## 运行记录", "", f"运行清单指纹 `{report['manifest_fingerprint']}`。"]
@@ -1235,11 +1251,29 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
     # Keep numbered archives intact, and publish a stable current view.
     latest = destination / "report-latest.md"
     standard = markdown(report, run_dir)
-    write_text(destination / STANDARD_MARKDOWN, standard)
+    standard_path = destination / STANDARD_MARKDOWN
+    status_path = destination / REPORT_AGENT_STATUS
+    keep_latest = False
     if standard_only:
+        if status_path.is_file():
+            # Keep a valid AI report or existing retry state after a standard refresh.
+            try:
+                status = read_json(status_path)
+            except (EvalError, OSError, ValueError):
+                status = {}
+            try:
+                unchanged = standard_path.read_text(encoding="utf-8") == standard
+            except (OSError, ValueError):
+                unchanged = False
+            if isinstance(status, dict) and status.get("state") == "done":
+                keep_latest = unchanged and latest.is_file()
+                if not keep_latest:
+                    write_json(status_path, {"state": "fallback", "previous_markdown": status.get("markdown"),
+                                             "reason": "当前显示新生成的标准报告，可以重试生成 AI 报告。"})
         author = None
     elif author is None and (run_dir / CONFIG).is_file():
         author = read_json(run_dir / CONFIG)
+    write_text(standard_path, standard)
     windows_author = isinstance(author, dict) and author.get("runtime") == "windows"
     if windows_author:
         write_text(latest, standard)
@@ -1249,8 +1283,8 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
             return authored
         except (EvalError, OSError, ValueError) as error:
             print(f"cap-eval: report Agent failed; using standard Markdown: {error}", file=sys.stderr)
-    elif author is None:
-        (destination / REPORT_AGENT_STATUS).unlink(missing_ok=True)
+    elif author is None and not standard_only:
+        status_path.unlink(missing_ok=True)
     if author is not None and not windows_author:
         conclusion = "\n".join(decision_markdown(report["single_run_decision"]))
         write_json(destination / REPORT_AGENT_STATUS, {"state": "running"})
@@ -1266,5 +1300,6 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
             print(f"cap-eval: report Agent failed; using standard Markdown: {error}", file=sys.stderr)
     markdown_path, _ = next_report_paths(destination)
     write_text(markdown_path, standard)
-    write_text(latest, standard)
-    return markdown_path
+    if not keep_latest:
+        write_text(latest, standard)
+    return standard_path if standard_only else markdown_path

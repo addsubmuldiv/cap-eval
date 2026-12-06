@@ -109,9 +109,9 @@ repeats: 3
 
 | `kind` | 最少需要的字段 | 常用可选字段 |
 | --- | --- | --- |
-| `skill` | `path`（目录或 `SKILL.md`） | `id`、`harness`、`trigger_mode` |
-| `workflow` | `id`，以及 `command` 或 `path`（单文件 Python） | `stdin`、`prompt_file`、`env`、`usage` |
-| `agent` | 无其他必填字段，自动使用选定的原生 CLI | `id`、`harness` |
+| `skill` | `path`（目录或 `SKILL.md`） | `id`、`harness`、`trigger_mode`、`prompt_suffix`、`command`、`artifact_ref`、`usage`、`environment` |
+| `workflow` | `id`，以及 `command` 或 `path`（单文件 Python） | `stdin`、`prompt_file`、`env`、`artifact`、`artifact_ref`、`usage`、`environment` |
+| `agent` | 无其他必填字段，自动使用选定的原生 CLI | `id`、`harness`、`command`、`artifact`、`artifact_ref`、`usage`、`environment` |
 | `benchflow` | `id`、`agent`。使用模型的 Agent 需要在 Profile 中指定模型 | `artifact_ref`、`usage` |
 
 #### ID 与 CLI / 模型设置
@@ -141,7 +141,7 @@ tasks/
     prompt.md
 ```
 
-目录名就是题目 ID（建议以 ASCII 字母或数字开头，可包含 `-_.`）。如果某个子目录缺少 `prompt.md`，预检会直接报错，不会悄悄跳过。
+目录名就是题目 ID。题目和候选 ID 都必须以 ASCII 字母或数字开头，最多 80 个字符，可以使用 ASCII 字母、数字和 `-_.`。末尾不能是点，也不能使用 Windows 保留文件名。题目目录缺少 `prompt.md` 时，预检会指出对应目录。
 
 #### 单题覆盖与目录外题目
 
@@ -200,6 +200,7 @@ Agent 验收使用 Profile 的模型。需要独立的验收模型时，在 Prof
 - **共享指标**写在 `eval.yaml` 顶层；**单题独有指标**写在对应题目的 `task.yaml` 或 `tasks.entries.<id>` 里。
 - 同名指标或自定义列与内置列重名时，`cap-eval check` 会直接报错提醒。
 - 多道题想在总表里共用同一列，要求它们的指标键、数字格式和单位完全一致。
+- 指标名限 1 到 64 个字符，可用 ASCII 字母、数字、点、下划线和连字符。`format` 可写 `g`，或用 `.0f` 到 `.8f` 这类格式指定精度，也支持 `g` 和 `%` 后缀。
 
 ```yaml
 metrics:
@@ -301,6 +302,7 @@ verifier:
 - **Skill** 会连同它所在目录下的配套资源一起被快照归档。
 - **Workflow** 会记录入口脚本的内容摘要（如果还依赖同仓库其他模块，需确保运行环境或镜像里也能访问到这些依赖）。
 - 支持相对路径（以 `eval.yaml` 所在目录为准）、绝对路径和 `~`（用户主目录）；Windows 下路径建议统一使用正斜杠 `/`。
+- Workflow 的程序和脚本入口按项目路径解析，其他相对参数原样传入并由 Workflow 在试次工作区解析。例如 `--out README.md` 保留原值。若参数要引用项目文件，使用 `{root}/README.md`。
 
 ### Workflow 黑盒接入（推荐）
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import platform
+import posixpath
 import re
 import sys
 import tempfile
@@ -177,42 +178,116 @@ def task_documents(config: dict, config_dir: Path) -> tuple[dict, Path]:
     return suite, suite_path.parent
 
 
+def command_name(program):
+    return PurePosixPath(program.replace("\\", "/")).name.lower().removesuffix(".exe")
+
+
+def env_program_index(argv):
+    for index, word in enumerate(argv[1:], 1):
+        if word == "--":
+            return index + 1 if index + 1 < len(argv) else None
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word, re.DOTALL):
+            continue
+        return index if not word.startswith("-") else None
+    return None
+
+
+def interpreter_options(argv):
+    """Yield options that affect the script operand in supported interpreter commands."""
+    name = command_name(argv[0])
+    is_python = name == "{python}" or bool(re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", name))
+    is_shell = name in {"sh", "bash", "dash"}
+    if not (is_python or is_shell or name in {"node", "nodejs", "perl", "ruby"}):
+        return
+    options = iter(enumerate(argv[1:], 1))
+    for index, word in options:
+        if word == "--":
+            if script := next(options, None):
+                yield "script", *script
+            return
+        if not word.startswith("-") or word == "-":
+            yield "script", index, word
+            return
+        if is_python:
+            if word in {"-W", "-X"}:
+                next(options, None)
+            elif re.fullmatch(r"-[bBEiIOPqsSuvx]+", word):
+                if "I" in word:
+                    yield "isolated", index, word
+            elif word.startswith(("-m", "-c")):
+                yield "python_inline", index, word
+                return
+            elif not word.startswith(("-W", "-X")):
+                yield "unsupported", index, word
+                return
+        elif is_shell:
+            if word in {"-o", "-O"}:
+                next(options, None)
+            elif re.fullmatch(r"-[abcefhiklmnprstuvxBECPT]+", word):
+                if "c" in word:
+                    return  # Inline source supplied by the project.
+            else:
+                yield "unsupported", index, word
+                return
+        elif word in {"-e", "--eval"} or word.startswith("--eval="):
+            return
+        elif name in {"node", "nodejs"} and word in {"--no-warnings", "--enable-source-maps", "--trace-warnings"}:
+            continue
+        elif name in {"perl", "ruby"} and (word == "-I" or word.startswith("-I")):
+            yield "include_path", index, next(options, (index, ""))[1] if word == "-I" else word[2:]
+        elif name not in {"perl", "ruby"} or not re.fullmatch(r"-[wnTW]+", word):
+            yield "unsupported", index, word
+            return
+
+
 def checked_verifier_entry(argv: list[str] | None) -> list[str] | None:
-    """A grader may read submissions as data. Its entry point must survive candidate writes."""
+    """Keep the Docker verifier's executable and source separate from its submission."""
     if not argv:
         return argv
     program, *args = argv
+    path_error = "The Docker verifier must run code from its image or a private pinned file outside the workspace"
+    wrapper_error = "Put the Docker verifier's launch wrapper or unsupported options in a private pinned script"
 
-    def workspace_path(value):
-        return value in ("/workspace", "{workspace}") or value.startswith(("/workspace/", "{workspace}/"))
-    if workspace_path(program) or ("/" in program and not program.startswith(("/", "{root}/", "{config_dir}/"))):
-        raise EvalError("The Docker verifier executable must come from its image or a private pinned file")
-    name = PurePosixPath(program).name.lower()
+    def check_path(value, *, allow_image_command=False):
+        # Check the effective paths inside the container, including normalized dot components.
+        path = value.replace("{workspace}", "/workspace").replace("{attempt_dir}", "/output")
+        path = path.replace("{root}", "/opt/capeval/entry").replace("{config_dir}", "/opt/capeval/entry")
+        path = path.replace("{verdict}", "/output/verdict.json").replace("{usage}", "/output/usage.json")
+        if path.startswith("/"):
+            path = posixpath.normpath("/" + path.lstrip("/"))
+            if any(path == root or path.startswith(root + "/") for root in ("/workspace", "/output", "/tmp")):
+                raise EvalError(path_error)
+            return
+        if Path(path).is_absolute() or (allow_image_command and "/" not in path and "\\" not in path and "{" not in path):
+            return
+        raise EvalError(path_error)
+
+    name = command_name(program)
+    if program != "{python}":
+        check_path(program, allow_image_command=True)
     if name == "env":
-        for index, word in enumerate(args):
-            if word.startswith("-") or "=" in word or index and args[index - 1] in ("-u", "--unset"):
-                continue
-            return [program, *args[:index], *checked_verifier_entry(args[index:])]
-        return argv
-    python = name == "{python}" or re.fullmatch(r"python[0-9.]*", name)
-    if not python and name not in ("sh", "bash", "dash", "node", "nodejs", "perl", "ruby"):
-        return argv
-    options = iter(args)
+        index = env_program_index(argv)
+        if index is None:
+            raise EvalError(wrapper_error)
+        for assignment in argv[1:index]:
+            key = assignment.partition("=")[0]
+            if key in {"PATH", "PYTHONPATH", "PYTHONHOME", "ENV", "BASH_ENV", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT"} or key.startswith("LD_"):
+                raise EvalError(wrapper_error)
+        return [*argv[:index], *checked_verifier_entry(argv[index:])]
+    if name in {"timeout", "nice", "nohup", "stdbuf", "time", "setsid", "taskset", "ionice", "chrt", "chroot",
+                "busybox", "tini", "dumb-init", "xargs", "su", "sudo", "runuser", "setpriv"}:
+        raise EvalError(wrapper_error)
+
     isolated = False
-    for word in options:
-        if word in ("-W", "-X", "--require"):
-            next(options, None)
-        elif python and word == "-I":
+    for kind, _, word in interpreter_options(argv):
+        if kind in ("script", "include_path"):
+            check_path(word)
+        elif kind == "isolated":
             isolated = True
-        elif python and (word.startswith("-m") or word.startswith("-c")):
-            # Image modules and inline checks must not import from the submitted workspace.
+        elif kind == "python_inline":
             return argv if isolated else [program, "-I", *args]
-        elif word in ("-c", "-e", "--eval", "-m") or (name in ("sh", "bash", "dash") and word.startswith("-") and "c" in word):
-            return argv
-        elif word != "--" and not word.startswith("-"):
-            if workspace_path(word) or not (word.startswith(("/", "{root}/", "{config_dir}/")) or Path(word).is_absolute()):
-                raise EvalError("The Docker verifier script must come from its image or a private pinned file outside the workspace")
-            return argv
+        elif kind == "unsupported":
+            raise EvalError(wrapper_error)
     return argv
 
 
@@ -224,10 +299,14 @@ def normalize_sandbox(sandbox, prefix: Path, *, require_image=True) -> dict:
         "devices", "device_groups", "mounts", "env", "init_shell",
         "shm_size", "pids_limit", "tmpfs_exec",
     }
-    if (not isinstance(sandbox, dict) or sandbox.keys() - allowed_keys
-            or (require_image and not re.fullmatch(r"sha256:[0-9a-f]{64}", str(sandbox.get("image", ""))))
-            or sandbox.get("network", "none") not in ("none", "codex", "relay")):
-        raise EvalError(f"{prefix} sandbox needs an immutable Docker image and a supported network mode")
+    if not isinstance(sandbox, dict):
+        raise EvalError(f"{prefix} sandbox must be a mapping")
+    if unknown := sandbox.keys() - allowed_keys:
+        raise EvalError(f"{prefix} unsupported sandbox fields: {', '.join(sorted(map(str, unknown)))}")
+    if require_image and not re.fullmatch(r"sha256:[0-9a-f]{64}", str(sandbox.get("image", ""))):
+        raise EvalError(f"{prefix} sandbox.image needs an immutable Docker image ID (sha256:...)")
+    if sandbox.get("network", "none") not in ("none", "codex", "relay"):
+        raise EvalError(f"{prefix} sandbox.network must be none, codex, or relay")
     normalized: dict = {"network": sandbox.get("network", "none")}
     if require_image:
         normalized["image"] = sandbox["image"]
@@ -542,12 +621,12 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None, c
         if any(t["backend"] == "benchflow" for t in tasks) and (
                 candidate.get("artifact") or candidate.get("prompt_suffix") or config.get("cache_policy") == "trial_prefix"):
             raise EvalError("BenchFlow reads its native task and agent package. Configure skills and prompts there.")
-        triggers = [candidate["trigger"]] if candidate.get("trigger") else []
+        triggers = [rf"(?<![\w-]){re.escape(candidate['trigger'])}(?![\w-])"] if candidate.get("trigger") else []
         if candidate.get("trigger_mode") == "implicit" and candidate.get("kind") == "skill" and candidate.get("artifact"):
             artifact = sources[Path(candidate["artifact"]["path"])][0]
             install = skill_installation(candidate, artifact, PurePosixPath("/home/candidate"))
             if install is not None:
-                triggers.extend(("$" + install.name, "/" + install.name))
+                triggers.append(rf"(?<![\w./:-])(?:\$|/){re.escape(install.name)}(?![\w./-])")
         if candidate.get("trigger_mode") == "implicit" and triggers:
             for task in tasks:
                 if task["backend"] == "benchflow":
@@ -557,7 +636,7 @@ def build_plan(config: dict, config_dir: Path, *, compact: dict | None = None, c
                 else:
                     prompt_path = sources[Path(task["prompt"]["path"])][0]
                 prompt = prompt_path.read_text(encoding="utf-8-sig")
-                if any(marker in prompt for marker in triggers):
+                if any(re.search(marker, prompt) for marker in triggers):
                     raise EvalError(f"Implicit trigger for {candidate['id']} occurs in public prompt {task['id']}")
     manifest = {
         "schema_version": SCHEMA_VERSION,

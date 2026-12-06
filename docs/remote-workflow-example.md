@@ -74,11 +74,11 @@ cat > report-prompt.txt <<'PROMPT'
 脚本从 sys.argv[1] 读取 CapEval report.json，用标准库生成 Markdown 到 stdout。
 顶层 matrix 是列表。每项含 task_id、repeat 和 results。
 results 是以候选 ID 为键的字典。遍历 matrix 中每项的 results.items()，
-每个候选写一行，以该候选对象中的 verdict 原值（如 pass 或 fail）作为判定。
+每个候选写一行，以 candidate.get("verdict", "missing") 作为判定。候选尚未执行时仍保留这行。
 列顺序为任务、轮次、候选、判定、候选耗时、独立验收耗时、输入和输出
 token、框架重试次数、验收指标、最终失败原因。
-分别读取 timing.candidate_seconds 和 timing.verifier_seconds。输入和输出 token 各自
-累加 usage.by_model 的用量，保留覆盖状态。框架重试次数为 max(attempts - 1, 0)。
+timing、usage 或 metrics 缺失时视为空字典。分别读取 timing.candidate_seconds 和 timing.verifier_seconds。输入和输出 token 各自
+累加 usage.by_model 的用量，保留覆盖状态。框架重试次数为 max(candidate.get("attempts", 0) - 1, 0)。
 验收指标取 metrics，失败原因取该行最终判定的 reason。缺测写 —，零保留 0。
 PROMPT
 
