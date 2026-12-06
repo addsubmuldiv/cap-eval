@@ -508,7 +508,7 @@ def docker_program(sandbox, executable, *, remote=None):
     return True
 
 
-def native_template(config, sandbox, check, existing):
+def native_template(config, sandbox, check, existing, *, probe_harness=True):
     requested = config.get("harness", "auto")
     if not isinstance(requested, str) or requested not in ("auto", *HARNESSES):
         check.issue("harness", "Use auto, codex, or claude-code.")
@@ -523,7 +523,8 @@ def native_template(config, sandbox, check, existing):
         return {}
     if requested == "auto" and frozen in choices:
         choices = (frozen,)
-    available = [kind for kind in choices if check_harness(kind, sandbox, check, all_targets=True)]
+    available = (choices if not probe_harness and len(choices) == 1
+                 else [kind for kind in choices if check_harness(kind, sandbox, check, all_targets=True)])
     if not available:
         check.issue("harness", f"Install {' or '.join(choices)} on the execution host or in the selected image.")
         return {}
@@ -758,7 +759,7 @@ def resolve_verifiers(config, tasks, base, sandbox, check, *, unified, credentia
 
 
 def resolve_candidates(config, base, template, check, *, specs, unified=False, sandbox=None, existing=None,
-                       allow_native=True):
+                       allow_native=True, only=()):
     candidates = []
     native_cache = {}
 
@@ -780,9 +781,10 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
                 prior = {"candidates": [saved], "quickstart": {"harness": saved["harness"], "credential_mode": mode}}
         cache_key = json_digest({"harness": effective.get("harness", "auto"), "model": effective.get("model", "auto"),
                                  "usage": settings, "prior": (prior or {}).get("quickstart", {}),
-                                 "prior_entries": [c.get("entry") for c in (prior or {}).get("candidates", [])]})
+                                 "prior_entries": [c.get("entry") for c in (prior or {}).get("candidates", [])],
+                                 "probe_harness": not only or identifier in only})
         if cache_key not in native_cache:
-            resolved = native_template(effective, sandbox, check, prior)
+            resolved = native_template(effective, sandbox, check, prior, probe_harness=not only or identifier in only)
             if resolved:
                 harness = resolved["harness"]
                 if settings.get("format", harness) != harness or settings.get("metering", HARNESSES[harness][1]) != HARNESSES[harness][1]:
@@ -986,7 +988,7 @@ def describe_task_verifiers(check):
             row["verifier_timeout_seconds"] = None
 
 
-def inspect_standard_runtime(check):
+def inspect_standard_runtime(check, only=()):
     manifest = check.plan.manifest
     known = set()
     candidates = manifest["candidates"]
@@ -1020,6 +1022,8 @@ def inspect_standard_runtime(check):
             if sandbox.get("network") in ("relay", "codex") and sys.platform != "linux":
                 check.issue("image", "A local model tunnel requires Linux Docker.")
         for candidate in candidates:
+            if only and candidate["id"] not in only:
+                continue
             usage = candidate.get("usage", {})
             meter = usage.get("metering")
             mode = sandbox.get("network", "none")
@@ -1104,6 +1108,13 @@ def probe_report_agent(check, connections):
             check.issue("report_agent.image", f"Install {program} in the report Agent image.")
 
 
+def check_candidate_subset(check, only):
+    if unknown := set(only) - {candidate["id"] for candidate in check.candidates}:
+        check.issue("only", f"Unknown --only candidate: {', '.join(sorted(unknown))}")
+        return False
+    return True
+
+
 def preflight(config, base, *, existing=None, only=(), credentials=True, probe_standard=False, connections=None,
               config_path=None, probe_report=False, profile_name=_UNRESOLVED_PROFILE, task_collection=None):
     check = Check()
@@ -1121,6 +1132,8 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
         try:
             check.plan = build_plan(config, base, config_path=config_path)
             check.candidates = check.plan.manifest["candidates"]
+            if not check_candidate_subset(check, only):
+                return check
             manifest = check.plan.manifest
             check.requested_model = manifest.get("model")
             check.tasks = [{"id": task["id"], "timeout_seconds": manifest["timeout_seconds"],
@@ -1128,7 +1141,7 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
                             "resources": task.get("resources")} for task in manifest["tasks"]]
             describe_task_verifiers(check)
             if probe_standard:
-                inspect_standard_runtime(check)
+                inspect_standard_runtime(check, only)
             if credentials and (probe_standard or probe_report):
                 probe_report_agent(check, connections)
         except (OSError, EvalError, ValueError) as error:
@@ -1175,13 +1188,15 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
                            or issue["field"].endswith(".image")) for issue in check.issues)
     template = native_template(config, sandbox, check, existing) if not unified and needs_harness and allow_native else {}
     candidates = resolve_candidates(config, base, template, check, specs=specs, unified=unified,
-                                    sandbox=sandbox, existing=existing, allow_native=allow_native)
+                                    sandbox=sandbox, existing=existing, allow_native=allow_native, only=only)
     check.candidates = candidates
+    if not any(issue["severity"] == "error" for issue in check.issues) and not check_candidate_subset(check, only):
+        return check
     for candidate in candidates:
         if "workflow_input" not in candidate:
             continue
         adaptation = candidate["workflow_input"]
-        if not sandbox and "image" not in config:
+        if not sandbox and "image" not in config and (not only or candidate["id"] in only):
             program = candidate["entry"][0]
             if program != "{python}" and not shutil.which(program.replace("{root}", str(base))):
                 check.issue(f"{'candidates' if unified else 'workflows'}/{candidate['id']}", f"Executable not found: {program}. Install it on the host or select a Docker profile.")

@@ -3,6 +3,8 @@
 from itertools import count
 from pathlib import Path
 
+STANDARD_MARKDOWN = "report-standard.md"
+
 
 def next_report_paths(destination: Path) -> tuple[Path, Path]:
     # A directory lock is held by the caller while selecting and writing the files.

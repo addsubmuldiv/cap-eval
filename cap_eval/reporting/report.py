@@ -1193,10 +1193,10 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
 
 
 def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, destination: Path | None = None,
-                 exploratory=False, author=None, offline=False) -> Path:
+                 exploratory=False, author=None, offline=False, standard_only=False) -> Path:
     from ..planning.report_metrics import report_agent_profile
     from .author import CONFIG, WINDOWS_AUTHOR_STATUS, write_agent_report, write_windows_agent_report
-    from .report_files import next_report_paths
+    from .report_files import STANDARD_MARKDOWN, next_report_paths
 
     report = build_report(run_dir, manifest, prices=prices, exploratory=exploratory)
     destination = destination or run_dir
@@ -1216,12 +1216,15 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
         return json_path
     # Keep numbered archives intact, and publish a stable current view.
     latest = destination / "report-latest.md"
-    if author is None and (run_dir / CONFIG).is_file():
+    standard = None
+    if standard_only:
+        author = None
+    elif author is None and (run_dir / CONFIG).is_file():
         author = read_json(run_dir / CONFIG)
-    if isinstance(author, dict) and author.get("runtime") == "windows":
+    windows_author = isinstance(author, dict) and author.get("runtime") == "windows"
+    if windows_author:
         standard = markdown(report, run_dir)
-        standard_path, _ = next_report_paths(destination)
-        write_text(standard_path, standard)
+        write_text(destination / STANDARD_MARKDOWN, standard)
         write_text(latest, standard)
         try:
             authored = write_windows_agent_report(report, destination, report_agent_profile(author), standard)
@@ -1229,19 +1232,22 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
             return authored
         except (EvalError, OSError, ValueError) as error:
             print(f"cap-eval: report Agent failed; using standard Markdown: {error}", file=sys.stderr)
-            return standard_path
-    (destination / WINDOWS_AUTHOR_STATUS).unlink(missing_ok=True)
-    if author is not None:
+    else:
+        (destination / WINDOWS_AUTHOR_STATUS).unlink(missing_ok=True)
+    if author is not None and not windows_author:
         conclusion = "\n".join(decision_markdown(report["single_run_decision"]))
         try:
             authored = write_agent_report(report, destination, report_agent_profile(author))
             title, _, body = authored.read_text(encoding="utf-8").rstrip().partition("\n")
             write_text(latest, title + "\n" + conclusion + "\n" + body + "\n")
+            (destination / STANDARD_MARKDOWN).unlink(missing_ok=True)
             return authored
         except (EvalError, OSError, ValueError) as error:
             print(f"cap-eval: report Agent failed; using standard Markdown: {error}", file=sys.stderr)
     markdown_path, _ = next_report_paths(destination)
-    rendered = markdown(report, run_dir)
-    write_text(markdown_path, rendered)
-    write_text(latest, rendered)
+    if standard is None:
+        standard = markdown(report, run_dir)
+        write_text(destination / STANDARD_MARKDOWN, standard)
+    write_text(markdown_path, standard)
+    write_text(latest, standard)
     return markdown_path

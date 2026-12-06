@@ -9,6 +9,7 @@
     distributedEdits: new Map(),
     editMode: "form",
     configBusy: false,
+    preflightRequest: 0,
     configAssistantBusy: false,
     configAssistantDraft: null,
     startingJob: false,
@@ -704,7 +705,8 @@
   function loadConfigIntoEditor(data) {
     state.configData = data;
     $("#yaml-editor").value = data.yaml || "";
-    populateFormFromConfig(data.config || {}, data.task_editor);
+    const config = data.exists ? data.config || {} : { candidates: [], tasks: { directory: "./tasks" } };
+    populateFormFromConfig(config, data.task_editor);
   }
 
   function setSelectValue(selector, value) {
@@ -723,11 +725,19 @@
     const cands = Array.isArray(cfg.candidates) ? cfg.candidates : [];
     renderCandidates(cands);
     const tasks = cfg.tasks || {};
-    $("#cfg-tasks-dir").value = tasks.directory || "./tasks";
+    $("#cfg-tasks-dir").value = typeof tasks === "string" ? tasks : tasks.directory || "./tasks";
+    $("#cfg-tasks-dir").disabled = Array.isArray(tasks) || Boolean(tasks.file);
     $("#cfg-reference").value = cfg.reference || "";
-    const ver = cfg.verifier || {};
-    setSelectValue("#cfg-verifier-kind", ver.kind || "script");
-    $("#cfg-verifier-target").value = ver.kind === "agent" ? (ver.rubric || "") : (ver.path || "");
+    const ver = cfg.verifier;
+    const legacy = legacyCompactConfig(cfg);
+    const kind = ver?.kind || (legacy && ver && typeof ver === "object" ? "agent" : "script");
+    const kindControl = $("#cfg-verifier-kind");
+    const targetControl = $("#cfg-verifier-target");
+    setSelectValue("#cfg-verifier-kind", kind);
+    kindControl.disabled = legacy;
+    targetControl.value = kind === "agent" ? ver?.rubric || ""
+      : typeof ver === "string" ? ver : Array.isArray(ver?.command) ? formatCommand(ver.command) : ver?.path || "";
+    resetTargetOnKindChange(kindControl, targetControl, updateVerifierTargetLabel);
     updateVerifierTargetLabel();
 
     const defs = cfg.defaults || {};
@@ -876,9 +886,8 @@
     const directory = $("#cfg-tasks-dir").value.trim();
     const tasks = state.formBase.tasks;
     const config = { ...state.formBase };
-    if ((!tasks || (!Array.isArray(tasks) && typeof tasks === "object" && !tasks.file)) &&
-        $("#cfg-tasks-dir").value !== state.formValues["cfg-tasks-dir"]) {
-      config.tasks = { ...tasks, directory };
+    if (!$("#cfg-tasks-dir").disabled && $("#cfg-tasks-dir").value !== state.formValues["cfg-tasks-dir"]) {
+      config.tasks = withTaskDirectory(config, directory);
     }
     button.disabled = true;
     try {
@@ -930,10 +939,21 @@
       lbl.textContent = "使用题包内的验收器";
       inp.disabled = true;
     } else {
-      lbl.innerHTML = `验收路径 (<code class="mono">verifier.path</code>)`;
-      inp.placeholder = "./verify.py";
+      lbl.textContent = legacyCompactConfig(state.formBase) ? "验收脚本路径" : "验收路径或启动命令";
+      inp.placeholder = legacyCompactConfig(state.formBase) ? "./verify.py" : './verify.py 或 ["bash", "verify.sh"]';
       inp.disabled = false;
     }
+  }
+
+  function legacyCompactConfig(config) {
+    return !Object.hasOwn(config, "candidates") && !config.verifier?.kind &&
+      (typeof config.tasks === "string" || ["skills", "workflows", "baseline"].some(key => Object.hasOwn(config, key)));
+  }
+
+  function withTaskDirectory(config, directory) {
+    if (legacyCompactConfig(config)) return directory;
+    const tasks = config.tasks;
+    return { ...(tasks && typeof tasks === "object" ? tasks : {}), directory };
   }
 
   function formatCommand(args) {
@@ -963,6 +983,38 @@
     return Object.fromEntries(["id", "kind", "target"].map(key => [key, row.querySelector(".cand-" + key).value]));
   }
 
+  const candidateFieldsByKind = {
+    skill: ["path", "harness", "command", "trigger_mode", "trigger", "prompt_suffix"],
+    workflow: ["path", "command", "stdin", "prompt_file", "env", "artifact"],
+    agent: ["harness", "command", "artifact"],
+    benchflow: ["agent"],
+  };
+
+  function updateCandidateTarget(row) {
+    const kind = row.querySelector(".cand-kind").value;
+    const input = row.querySelector(".cand-target");
+    const [label, placeholder] = {
+      skill: ["Skill 路径", "../path/to/skill"],
+      workflow: ["路径或启动命令", './workflow.py 或 ["node", "workflow.js"]'],
+      agent: ["启动命令（可留空）", "留空使用 Profile 和运行环境的默认命令"],
+      benchflow: ["使用题包内的 Agent 配置", ""],
+    }[kind] || ["路径或启动命令", ""];
+    row.querySelector(".cand-target-label").textContent = label;
+    input.placeholder = placeholder;
+    input.disabled = kind === "benchflow";
+  }
+
+  function resetTargetOnKindChange(kind, target, updateTarget) {
+    let previous = kind.value;
+    const drafts = new Map();
+    kind.onchange = () => {
+      drafts.set(previous, target.value);
+      target.value = drafts.get(kind.value) || "";
+      previous = kind.value;
+      updateTarget();
+    };
+  }
+
   function renderCandidates(cands) {
     const list = $("#candidates-list");
     if (!cands.length) {
@@ -972,9 +1024,7 @@
     list.innerHTML = cands
       .map((c, idx) => {
         const kind = c.kind || "workflow";
-        const target = Array.isArray(c.command)
-          ? formatCommand(c.command)
-          : (c.path || "");
+        const target = c.path || (Array.isArray(c.command) ? formatCommand(c.command) : "");
         return `
         <div class="cand-row" data-idx="${idx}">
           <div class="cand-row-top">
@@ -992,8 +1042,8 @@
               </select>
             </div>
             <div class="field">
-              <label>${kind === "workflow" ? "路径或启动命令" : "Skill 路径 (agent 可留空)"}</label>
-              <input type="text" class="text-input mono cand-target" value="${esc(target)}" placeholder="${kind === "agent" ? "(裸 Agent 无需路径)" : "../path/to/skill_or_script"}" title="复杂启动命令可输入 JSON 字符串数组" />
+              <label class="cand-target-label" for="cand-target-${idx}"></label>
+              <input id="cand-target-${idx}" type="text" class="text-input mono cand-target" value="${esc(target)}" title="复杂启动命令可输入 JSON 字符串数组" />
             </div>
             <button type="button" class="btn btn-sm btn-danger cand-del" title="删除此候选">删除</button>
           </div>
@@ -1003,7 +1053,12 @@
 
     $$(".cand-row").forEach((row, index) => {
       candidateSources.set(row, { original: cands[index], values: candidateValues(row) });
-      row.querySelector(".cand-del").addEventListener("click", () => row.remove());
+      updateCandidateTarget(row);
+      resetTargetOnKindChange(row.querySelector(".cand-kind"), row.querySelector(".cand-target"), () => updateCandidateTarget(row));
+      row.querySelector(".cand-del").addEventListener("click", () => {
+        row.remove();
+        if (!list.querySelector(".cand-row")) renderCandidates([]);
+      });
     });
   }
 
@@ -1017,18 +1072,27 @@
       const { original, values } = candidateSources.get(row);
       const current = candidateValues(row);
       const updated = copyConfig(original);
+      const changedKind = current.kind !== values.kind;
       for (const key of ["id", "kind"]) {
         if (current[key] !== values[key]) patchValue(updated, key, current[key].trim());
       }
-      if (current.target !== values.target) {
-        const target = current.target.trim();
+      if (changedKind) {
+        const compatible = candidateFieldsByKind[current.kind] || [];
+        for (const fields of Object.values(candidateFieldsByKind)) {
+          for (const field of fields) if (!compatible.includes(field)) delete updated[field];
+        }
         delete updated.path;
         delete updated.command;
-        if (!target) return updated;
-        if (current.kind === "skill" && !target.startsWith("[")) updated.path = target;
-        else {
+      }
+      if (changedKind || current.target !== values.target) {
+        const target = current.target.trim();
+        if (current.kind === "skill") patchValue(updated, "path", target);
+        if (["workflow", "agent"].includes(current.kind)) {
+          delete updated.path;
+          delete updated.command;
+          if (!target) return updated;
           const args = commandArgs(target);
-          if (args.length === 1 && current.kind === "workflow" && !original.command && !target.startsWith("[")) updated.path = args[0];
+          if (args.length === 1 && current.kind === "workflow" && !target.startsWith("[")) updated.path = args[0];
           else updated.command = args;
         }
       }
@@ -1045,7 +1109,7 @@
     if (Array.isArray(base.candidates) || cands.length) base.candidates = cands;
     if (changed("cfg-tasks-dir")) {
       if (Array.isArray(base.tasks)) throw new Error("这个题库使用逐题配置，请在 YAML 中修改。");
-      base.tasks = { ...base.tasks, directory: value("cfg-tasks-dir") };
+      base.tasks = withTaskDirectory(base, value("cfg-tasks-dir"));
     }
     if (changed("cfg-project-profile")) {
       const projectProfile = value("cfg-project-profile");
@@ -1060,15 +1124,25 @@
       if (changed(id)) patchValue(base.defaults ??= {}, key, numeric(id));
     }
     if (changed("cfg-verifier-kind") || changed("cfg-verifier-target")) {
-      const verifier = base.verifier ??= {};
       const kind = value("cfg-verifier-kind");
-      if (changed("cfg-verifier-kind")) {
-        const oldKey = verifier.kind === "agent" ? "rubric" : verifier.kind === "script" ? "path" : null;
-        if (oldKey) delete verifier[oldKey];
-        verifier.kind = kind;
+      const target = value("cfg-verifier-target");
+      if (legacyCompactConfig(state.formBase)) {
+        if (kind === "agent") patchValue(base.verifier, "rubric", target);
+        else patchValue(base, "verifier", target);
+      } else {
+        const sameKind = base.verifier?.kind === kind;
+        const verifier = base.verifier = sameKind ? base.verifier : { kind };
+        if (kind === "agent") patchValue(verifier, "rubric", target);
+        if (kind === "script") {
+          delete verifier.path;
+          delete verifier.command;
+          if (target) {
+            const args = commandArgs(target);
+            if (args.length === 1 && !target.startsWith("[")) verifier.path = args[0];
+            else verifier.command = args;
+          }
+        }
       }
-      if (kind === "agent") patchValue(verifier, "rubric", value("cfg-verifier-target"));
-      if (kind === "script") patchValue(verifier, "path", value("cfg-verifier-target"));
     }
     return base;
   }
@@ -1076,7 +1150,7 @@
   function draftPayload() {
     if (state.editMode === "form") {
       const config = collectConfigFromForm();
-      if (JSON.stringify(config) !== JSON.stringify(state.formBase)) return { config };
+      if (!$("#yaml-editor").value.trim() || JSON.stringify(config) !== JSON.stringify(state.formBase)) return { config };
     }
     return { yaml: $("#yaml-editor").value };
   }
@@ -1104,9 +1178,9 @@
 
   async function saveConfig() {
     const payload = { ...draftPayload(), revision: state.configData.revision };
-    const res = await api("/api/project-config", { method: "PUT", body: JSON.stringify(payload) });
+    const res = await requestPreflight(() => api("/api/project-config", { method: "PUT", body: JSON.stringify(payload) }),
+      result => result.check);
     if (res.saved) loadConfigIntoEditor({ ...res, exists: true });
-    renderPreflight(res.check);
     toast(res.saved ? "配置已保存，预检通过" : "预检未通过，草稿尚未写入文件", res.saved ? "ok" : "err");
     return res.check;
   }
@@ -1127,9 +1201,28 @@
   }
 
   async function runPreflight() {
-    const res = await api("/api/project-config/check", { method: "POST", body: JSON.stringify({}) });
-    renderPreflight(res);
-    return res;
+    return requestPreflight(() => api("/api/project-config/check", { method: "POST", body: JSON.stringify({}) }));
+  }
+
+  async function requestPreflight(fetchResult, getCheck = result => result) {
+    const request = ++state.preflightRequest;
+    const pill = $("#preflight-status-pill");
+    const body = $("#preflight-body");
+    pill.className = "status-pill warn";
+    pill.textContent = "正在预检…";
+    body.setAttribute("aria-busy", "true");
+    try {
+      const result = await fetchResult();
+      if (request === state.preflightRequest) renderPreflight(getCheck(result));
+      return result;
+    } catch (error) {
+      if (request === state.preflightRequest) {
+        renderPreflight({ ok: false, issues: [{ field: "预检", severity: "error", message: error.message }] });
+      }
+      throw error;
+    } finally {
+      if (request === state.preflightRequest) body.removeAttribute("aria-busy");
+    }
   }
 
   function renderPreflight(res, pill = $("#preflight-status-pill"), body = $("#preflight-body")) {
@@ -1500,55 +1593,49 @@
       return;
     }
 
-    const cands = report.candidates || [];
-    const coveredTokens = cands.map(candidateTokens).filter(value => value != null);
+    const { task: fTask, candidate: fCand, verdict: fVerdict } = state.filters;
+    const scope = (report.matrix || []).filter(row => !fTask || row.task_id === fTask);
+    const cands = (report.candidates || []).filter(candidate => !fCand || candidate.id === fCand).map(candidate => {
+      const trials = scope.map(row => row.results?.[candidate.id]);
+      const tokens = trials.map(trial => trial?.usage?.observed_total_tokens).filter(Number.isFinite);
+      return {
+        id: candidate.id,
+        planned: scope.length,
+        passed: trials.filter(trial => trial?.verdict === "pass").length,
+        failed: trials.filter(trial => trial?.verdict === "fail").length,
+        tokens: fTask ? tokens.length ? tokens.reduce((sum, value) => sum + value, 0) : null : candidateTokens(candidate),
+      };
+    });
+    const coveredTokens = cands.map(candidate => candidate.tokens).filter(Number.isFinite);
     const totalTokens = coveredTokens.length ? coveredTokens.reduce((sum, value) => sum + value, 0).toLocaleString() : "—";
-    const planned = report.task_count * report.repeats;
-    const comparable = planned > 0 && cands.length > 0 && report.single_run_decision?.grade !== "incompatible"
-      && cands.every(c => c.valid_runs === planned && (c.planned_runs ?? planned) === planned);
-    const bestCount = comparable ? cands.reduce((max, c) => Math.max(max, c.passed_runs), 0) : null;
-    const highest = comparable ? cands.filter(c => c.passed_runs === bestCount) : [];
-    const best = highest.length === 1 && bestCount > 0 ? highest[0] : null;
-    const candidateMedian = best ? medianPassedTime(report.matrix, best) : null;
-    const bestLatency = candidateMedian != null ? candidateMedian.toFixed(2) + "s" : "—";
-    const costPerPass = best?.all_attempts?.cost_per_pass ??
-      (best?.cost_usd != null && best.passed_runs ? { USD: best.cost_usd / best.passed_runs } : {});
-
-    const bestRate = comparable ? `${bestCount}/${planned} (${Math.round(bestCount / planned * 100)}%)` : "";
+    const planned = scope.length * cands.length;
+    const passed = cands.reduce((sum, candidate) => sum + candidate.passed, 0);
+    const failed = cands.reduce((sum, candidate) => sum + candidate.failed, 0);
+    const decided = passed + failed;
     $("#results-kpi").innerHTML = `
       <div class="kpi-card">
-        <div class="kpi-label">最高通过率候选</div>
-        <div class="kpi-value mono text-pass">${highest.length === 1 ? esc(highest[0].id) : highest.length > 1 ? `${highest.length} 个候选并列` : "—"}</div>
-        <div class="kpi-sub">${highest.length > 1 ? highest.map(c => esc(c.id)).join("、") + " · " : ""}${bestRate || "当前结果不足以比较通过率"}</div>
+        <div class="kpi-label">通过试次 / 计划试次</div>
+        <div class="kpi-value mono">${passed} / ${planned}</div>
+        <div class="kpi-sub">${passed} 通过 · ${failed} 未通过</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">题库与轮次</div>
-        <div class="kpi-value mono">${report.task_count || 0} 题 × ${report.repeats || 1} 轮</div>
+        <div class="kpi-value mono">${new Set(scope.map(row => row.task_id)).size} 题 × ${report.repeats || 1} 轮</div>
         <div class="kpi-sub">${cands.length} 个候选同场对比</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">累计实测 Token</div>
         <div class="kpi-value mono">${totalTokens}</div>
-        <div class="kpi-sub">${coveredTokens.length === cands.length ? "跨全部候选尝试总和" : "已记录 " + coveredTokens.length + "/" + cands.length + " 个候选"}</div>
+        <div class="kpi-sub">${fTask ? "所选题目各试次末次尝试的已记录用量" : "所选候选所有尝试的已记录用量"}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">耗时 / 单题成本</div>
-        <div class="kpi-value mono">${bestLatency}</div>
-        <div class="kpi-sub">${best ? `每次通过成本: ${esc(formatCosts(costPerPass))}` : "各候选的耗时与费用见明细"}</div>
+        <div class="kpi-label">已判定试次 / 计划试次</div>
+        <div class="kpi-value mono">${decided} / ${planned}</div>
+        <div class="kpi-sub">${planned - decided} 个试次待判、故障或缺失</div>
       </div>`;
 
-    const fullMatrix = report.matrix || [];
-    const allCandIds = cands.map((c) => c.id);
-    const { task: fTask, candidate: fCand, verdict: fVerdict } = state.filters;
-
-    const candIds = fCand ? allCandIds.filter((id) => id === fCand) : allCandIds;
-    const matrix = fullMatrix.filter((row) => {
-      if (fTask && row.task_id !== fTask) return false;
-      if (fVerdict) {
-        return candIds.some((cid) => (row.results || {})[cid]?.verdict === fVerdict);
-      }
-      return true;
-    });
+    const candIds = cands.map(candidate => candidate.id);
+    const matrix = fVerdict ? scope.filter(row => candIds.some(cid => row.results?.[cid]?.verdict === fVerdict)) : scope;
 
     const rowsHtml = matrix.map((row) => {
       const cells = candIds.map((cid) => {
@@ -1577,8 +1664,7 @@
       btn.addEventListener("click", () => openTrialDrawer(detail.id, btn.dataset.task, btn.dataset.cand, btn.dataset.rep, btn));
     });
 
-    const filteredCands = fCand ? cands.filter((c) => c.id === fCand) : cands;
-    renderSvgChart(filteredCands);
+    renderSvgChart(cands);
     renderDetailTable(detail.id, matrix, candIds, fVerdict);
   }
 
@@ -1675,16 +1761,6 @@
     if (!usage || usage.observed_total_tokens == null) return null;
     if (usage.coverage && !usage.coverage.complete && !Object.keys(usage.by_model || {}).length) return null;
     return usage.observed_total_tokens;
-  }
-
-  function medianPassedTime(matrix, candidate) {
-    const seconds = (matrix || []).map(row => row.results?.[candidate.id])
-      .filter(trial => trial?.verdict === "pass" && (trial.timing?.candidate_status === "completed"
-        || (trial.timing?.candidate_status === "exited" && trial.timing.candidate_returncode === 0)))
-      .map(trial => trial.timing?.candidate_seconds).filter(Number.isFinite).sort((a, b) => a - b);
-    if (!seconds.length) return candidate.median_seconds ?? null;
-    const middle = Math.floor(seconds.length / 2);
-    return seconds.length % 2 ? seconds[middle] : (seconds[middle - 1] + seconds[middle]) / 2;
   }
 
   function extractTokens(usage) {
@@ -1865,10 +1941,10 @@
       <span class="summary-chip pass">PASS <strong>${passCnt}</strong> (${passRate})</span>
       <span class="summary-chip fail">FAIL <strong>${failCnt}</strong></span>
       ${otherCnt ? `<span class="summary-chip warn">其他/故障 <strong>${otherCnt}</strong></span>` : ""}
-      <span class="summary-chip">平均候选耗时 <strong>${avgCandSec}</strong></span>
+      ${candIds.length === 1 ? `<span class="summary-chip">平均候选耗时 <strong>${avgCandSec}</strong></span>
       <span class="summary-chip">平均验收耗时 <strong>${avgVerSec}</strong></span>
       <span class="summary-chip">平均输入 Token <strong>${averageTokens(inTokSum, inTokCnt)}</strong></span>
-      <span class="summary-chip">平均输出 Token <strong>${averageTokens(outTokSum, outTokCnt)}</strong></span>
+      <span class="summary-chip">平均输出 Token <strong>${averageTokens(outTokSum, outTokCnt)}</strong></span>` : ""}
       <span class="summary-chip">合计费用 <strong>${esc(totalCost)}</strong></span>
     ` : `<span class="muted-text">当前筛选条件下无记录</span>`;
 
@@ -1919,21 +1995,17 @@
       return;
     }
     const width = 420;
-    const rowH = 54;
+    const rowH = 70;
     const height = cands.length * rowH + 24;
     const bars = cands.map((c, i) => {
       const y = 12 + i * rowH;
-      const valid = c.valid_runs || 0;
-      const passed = c.passed_runs || 0;
-      const pct = valid > 0 ? Math.round((passed / valid) * 100) + "%" : "—";
-      const barW = valid > 0 ? Math.round((passed / valid) * 240) : 0;
-      const tok = candidateTokens(c);
+      const barW = c.planned ? Math.round(c.passed / c.planned * 395) : 0;
       return `
         <g transform="translate(0, ${y})">
-          <text x="0" y="16" fill="#0F172A" font-size="12" font-family="JetBrains Mono, monospace">${esc(c.id)}</text>
-          <text x="395" y="16" fill="#64748B" font-size="11" text-anchor="end" font-family="JetBrains Mono, monospace">${passed}/${valid} (${pct}) · ${tok ?? "—"} tok</text>
-          <rect x="0" y="24" width="240" height="12" rx="4" fill="#E2E8F0" />
-          <rect x="0" y="24" width="${barW}" height="12" rx="4" fill="#2563EB" />
+          <text x="0" y="16" fill="#0F172A" font-size="12" font-family="JetBrains Mono, monospace"><title>${esc(c.id)}</title>${esc(c.id.length > 48 ? c.id.slice(0, 47) + "…" : c.id)}</text>
+          <text x="0" y="36" fill="#64748B" font-size="11" font-family="JetBrains Mono, monospace">通过 ${c.passed}/${c.planned} · 已判 ${c.passed + c.failed}/${c.planned} · ${c.tokens?.toLocaleString() ?? "—"} tok</text>
+          <rect x="0" y="44" width="395" height="12" rx="4" fill="#E2E8F0" />
+          <rect x="0" y="44" width="${barW}" height="12" rx="4" fill="#2563EB" />
         </g>`;
     }).join("");
 
@@ -1962,7 +2034,8 @@
       const res = row?.results?.[candId] || {};
       data = {
         prompt: `Task: ${taskId}\n\nFix the issue cleanly, ensure all unit tests pass, and avoid modifying test fixtures.`,
-        record: { verdict: res.verdict, reason: res.reason, timing: res.timing },
+        record: { verdict: res.verdict, reason: res.reason, attempt: res.attempts },
+        timing: res.timing,
         usage: res.usage,
         candidate_stdout: `[mock] Executing ${candId} on ${taskId}...\nFinished in ${res.timing?.candidate_seconds ?? 0}s.`,
         candidate_stderr: res.verdict === "fail" ? `Traceback / Failure:\n${res.reason}` : "",
@@ -1979,12 +2052,17 @@
     if (request !== state.drawerRequest) return;
     $("#drawer-subtitle").textContent = data.record?.reason || data.verdict?.reason || "";
 
+    const seconds = value => Number.isFinite(value) ? `${value.toFixed(2)}s` : "—";
     const blocks = [
-      data.record ? `<div class="field"><label>状态与耗时</label><div>${verdictPill(data.record.verdict)}</div></div>` : "",
+      data.record ? `<div class="field"><label>状态与耗时</label><div>${verdictPill(data.record.verdict)}</div>
+        <div class="mono">候选 ${seconds(data.timing?.candidate_seconds)} · 验收 ${seconds(data.timing?.verifier_seconds)}${Number.isInteger(data.record.attempt) ? ` · 第 ${data.record.attempt} 次尝试` : ""}</div></div>` : "",
       data.prompt ? `<div class="field"><label>归档题目</label><pre class="code-block">${esc(data.prompt)}</pre></div>` : "",
       data.candidate_stdout ? `<div class="field"><label>候选 stdout</label><pre class="code-block">${esc(data.candidate_stdout)}</pre></div>` : "",
       data.candidate_stderr ? `<div class="field"><label>候选 stderr</label><pre class="code-block">${esc(data.candidate_stderr)}</pre></div>` : "",
+      data.distributed_log ? `<div class="field"><label>分布式训练日志</label><pre class="code-block">${esc(data.distributed_log)}</pre></div>` : "",
+      data.verifier_stdout ? `<div class="field"><label>验收 stdout</label><pre class="code-block">${esc(data.verifier_stdout)}</pre></div>` : "",
       data.verifier_stderr ? `<div class="field"><label>验收 stderr</label><pre class="code-block">${esc(data.verifier_stderr)}</pre></div>` : "",
+      data.reviewer_stdout ? `<div class="field"><label>验收 Agent stdout</label><pre class="code-block">${esc(data.reviewer_stdout)}</pre></div>` : "",
       data.reviewer_stderr ? `<div class="field"><label>验收 Agent stderr</label><pre class="code-block">${esc(data.reviewer_stderr)}</pre></div>` : "",
       data.runner_error ? `<div class="field"><label>运行错误日志</label><pre class="code-block">${esc(data.runner_error)}</pre></div>` : "",
       data.verdict ? `<div class="field"><label>${data.judgment ? "judgment.json" : "verdict.json"}</label><pre class="code-block">${esc(JSON.stringify(data.verdict, null, 2))}</pre></div>` : "",
@@ -2048,7 +2126,6 @@
     $("#mode-form-btn").addEventListener("click", () => configAction(() => switchEditMode("form")));
     $("#mode-yaml-btn").addEventListener("click", () => configAction(() => switchEditMode("yaml")));
 
-    $("#cfg-verifier-kind").addEventListener("change", updateVerifierTargetLabel);
     $("#cfg-tasks-dir").addEventListener("change", refreshDistributedTasks);
     $("#cfg-project-profile").addEventListener("change", renderDistributedPool);
     $("#btn-refresh-distributed-tasks").addEventListener("click", refreshDistributedTasks);

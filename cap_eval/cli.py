@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from .planning.config import expand_root, load_manifest, load_mapping, nonempty,
 from .execution.external import import_results
 from .reporting.report import write_report
 from .execution.runner import run_trials
+from .accounting.evaluation_credentials import OPENAI_KEY_NAME, read_saved_openai_key
 from .accounting.native_usage import read_native_usage
 from .accounting.pricing import load_prices, summarize_pricing, validate_prices
 from .storage import EvalError, json_digest, read_json, run_lock, write_json, write_text
@@ -38,7 +40,7 @@ def create_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="Create or resume a run")
-    run.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML (default: ./eval.yaml)")
+    run.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML or project directory (default: ./eval.yaml)")
     auto = commands.add_parser("auto", help="Evaluate Skills and Workflows without writing YAML")
     auto.add_argument("--skill", action="append", default=[], help="Skill directory or SKILL.md path; repeat for multiple candidates")
     auto.add_argument("--workflow", action="append", default=[], metavar="NAME=PYTHON_PATH", help="Python Workflow candidate; repeat to compare multiple workflows")
@@ -66,9 +68,10 @@ def create_parser() -> argparse.ArgumentParser:
     init.add_argument("--template", choices=("skill", "script", "agent", "hybrid"), default="script",
                       help="skill: Skill vs native Agent; script: Workflow vs control (no model); agent: model review; hybrid: tests then model review")
     check = commands.add_parser("check", help="Check a plan and its environment before running it")
-    check.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML (default: ./eval.yaml)")
+    check.add_argument("config", type=Path, nargs="?", default=Path("eval.yaml"), help="Evaluation YAML or project directory (default: ./eval.yaml)")
     check.add_argument("--json", action="store_true")
     check.add_argument("--profile", help="Software runtime profile (none disables inherited defaults)")
+    check.add_argument("--only", action="append", default=[], metavar="CANDIDATE", help="Preflight the named candidate (repeatable)")
     config = commands.add_parser("config", help="Manage reusable software infrastructure profiles")
     config_commands = config.add_subparsers(dest="config_command", required=True)
     config_commands.add_parser("init", help="Create the editable software config; never overwrites")
@@ -87,6 +90,7 @@ def create_parser() -> argparse.ArgumentParser:
     author = report.add_mutually_exclusive_group()
     author.add_argument("--agent", choices=("codex", "claude-code"), help="Use an Agent to author Markdown")
     author.add_argument("--offline", action="store_true", help="Refresh report.json without calling an Agent")
+    author.add_argument("--standard", action="store_true", help="Refresh JSON and standard Markdown without calling an Agent")
     report.add_argument("--image", help="Report Agent Docker image ID (sha256)")
     report.add_argument("--model", help="Report Agent model ID")
     report.add_argument("--host", help="Optional SSH Docker host for the report Agent")
@@ -155,6 +159,8 @@ def auto_config(args):
         candidates.append({"id": name, "kind": "workflow", "path": path})
     if args.with_baseline:
         candidates.append({"kind": "agent"})
+    if not candidates:
+        raise EvalError("Specify at least one candidate with --skill, --workflow or --with-baseline.")
     config = {"candidates": candidates, "tasks": {"directory": args.tasks},
               "verifier": {"kind": "script", "path": args.verifier}}
     if args.harness:
@@ -211,17 +217,21 @@ def load_evaluation_config(path):
     return load_mapping(path)
 
 
+def evaluation_config_path(path):
+    return (path / "eval.yaml" if path.is_dir() else path).resolve()
+
+
 def check_command(args):
     try:
-        path = args.config.resolve()
+        path = evaluation_config_path(args.config)
         config, name, collection = resolve_project_config(load_evaluation_config(path), path.parent, args.profile)
         with ExitStack() as stack:
-            result = preflight(config, path.parent, probe_standard=True, config_path=path,
+            result = preflight(config, path.parent, only=set(args.only), probe_standard=True, config_path=path,
                                connections=machine_connections(config, stack), profile_name=name, task_collection=collection)
     except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
         result = Check()
         result.issue("config", error)
-    return display_check(result, json_output=args.json)
+    return display_check(result, json_output=args.json, only=args.only)
 
 
 def display_check(result, *, json_output=False, only=()):
@@ -352,7 +362,7 @@ def rebase_export_tasks(collection, base, destination, effective):
     return {"entries": entries}
 
 
-def export_auto_config(args, config, *, base, collection, effective):
+def prepare_auto_export(args, config, *, base, collection, effective):
     destination = args.write_config.resolve()
     # Absolute references retain their meaning when the YAML is saved outside cwd.
     exported = {**config, "candidates": [{**row, **({"path": str((base / Path(row["path"]).expanduser()).resolve())} if "path" in row else {})}
@@ -363,10 +373,14 @@ def export_auto_config(args, config, *, base, collection, effective):
         # Do not read task.yaml again relative to the new directory, or duplicate
         # its metric declarations. The exported entries contain its effective fields.
         exported["tasks"] = rebase_export_tasks(collection, base, destination, effective)
-    import yaml
+    return destination, yaml.safe_dump(exported, sort_keys=False, allow_unicode=True)
+
+
+def export_auto_config(destination, text):
     try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open("x", encoding="utf-8") as stream:
-            yaml.safe_dump(exported, stream, sort_keys=False, allow_unicode=True)
+            stream.write(text)
     except FileExistsError as error:
         raise EvalError(f"Config already exists: {destination}; choose a new --write-config path.") from error
     print(f"Saved config: {destination}", file=sys.stderr)
@@ -378,14 +392,14 @@ def auto_dry_run(args):
     authored = auto_config(args)
     path = (Path.cwd() / "auto.yaml").resolve()
     config, name, collection = resolve_project_config(authored, path.parent, args.profile)
-    if args.write_config:
-        export_auto_config(args, authored, base=path.parent, collection=collection, effective=config)
+    export = prepare_auto_export(args, authored, base=path.parent, collection=collection, effective=config) if args.write_config else None
     with ExitStack() as stack:
         result = preflight(config, path.parent, only=set(args.only), credentials=True, probe_standard=True,
                            config_path=path, connections=machine_connections(config, stack), profile_name=name, task_collection=collection)
-    if result.plan and (unknown := set(args.only) - {c["id"] for c in result.plan.manifest["candidates"]}):
-        result.issue("only", f"Unknown --only candidate: {', '.join(sorted(unknown))}")
-    return display_check(result, only=args.only)
+    exit_code = display_check(result, only=args.only)
+    if exit_code == 0 and export:
+        export_auto_config(*export)
+    return exit_code
 
 
 def resume_legacy_auto(plan, existing, config):
@@ -416,13 +430,13 @@ def resume_legacy_auto(plan, existing, config):
 def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
     if args.jobs is not None and args.jobs < 1:
         raise EvalError("--jobs must be at least 1")
-    path = (Path.cwd() / "auto.yaml" if args.command == "auto" else args.config).resolve()
+    path = Path.cwd() / "auto.yaml" if args.command == "auto" else evaluation_config_path(args.config)
     authored = auto_config(args) if args.command == "auto" else load_evaluation_config(path)
     run_dir = (args.output or new_run_path(path)).resolve()
     existing = load_manifest(run_dir) if (run_dir / "manifest.json").is_file() else None
     config, name, collection = resolve_project_config(authored, path.parent, args.profile, existing=existing)
-    if args.command == "auto" and args.write_config:
-        export_auto_config(args, authored, base=path.parent, collection=collection, effective=config)
+    export = (prepare_auto_export(args, authored, base=path.parent, collection=collection, effective=config)
+              if args.command == "auto" and args.write_config else None)
     if name:
         print(f"Profile: {name}", file=sys.stderr)
     with ExitStack() as stack:
@@ -437,6 +451,8 @@ def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
         plan = check.require_plan()
         if args.command == "auto":
             plan = resume_legacy_auto(plan, existing, config)
+        if export:
+            export_auto_config(*export)
         for issue in check.issues:
             if issue["severity"] == "warning":
                 print(f"cap-eval: {issue['field']}: {issue['message']}", file=sys.stderr)
@@ -599,6 +615,7 @@ def update_run(args: argparse.Namespace) -> Path:
     run_dir = args.run_dir.resolve()
     author = None
     offline = getattr(args, "offline", False)
+    standard_only = getattr(args, "standard", False)
     if args.command == "report":
         if args.agent:
             from .planning.report_metrics import report_agent_profile
@@ -614,7 +631,7 @@ def update_run(args: argparse.Namespace) -> Path:
         prices = load_prices(args.prices) if args.prices else None
         with run_lock(destination):
             return write_report(run_dir, load_manifest(run_dir), prices=prices, destination=destination,
-                                exploratory=args.exploratory, author=author, offline=offline)
+                                exploratory=args.exploratory, author=author, offline=offline, standard_only=standard_only)
     with run_lock(run_dir):
         manifest = load_manifest(run_dir)
         if author is not None:
@@ -628,7 +645,7 @@ def update_run(args: argparse.Namespace) -> Path:
             print(f"Imported {count} result(s).")
         prices = load_prices(args.prices) if getattr(args, "prices", None) else None
         return write_report(run_dir, manifest, prices=prices, exploratory=getattr(args, "exploratory", False),
-                            author=author, offline=offline)
+                            author=author, offline=offline, standard_only=standard_only)
 
 
 def read_usage_command(args: argparse.Namespace) -> None:
@@ -690,6 +707,16 @@ def software_config_command(args):
 
 def main(argv: list[str] | None = None) -> int:
     args = create_parser().parse_args(argv)
+    saved_key = ""
+    original_key = os.environ.get(OPENAI_KEY_NAME)
+    if not original_key and (args.command in ("check", "run", "auto") or
+                             (args.command == "config" and args.config_command == "check")):
+        try:
+            saved_key = read_saved_openai_key()
+            if saved_key:
+                os.environ[OPENAI_KEY_NAME] = saved_key
+        except (OSError, ValueError):
+            print("cap-eval: could not read the saved OpenAI API key.", file=sys.stderr)
     try:
         if args.command == "config":
             return software_config_command(args)
@@ -761,5 +788,11 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("cap-eval: interrupted", file=sys.stderr)
         return 130
+    finally:
+        if saved_key:
+            if original_key is None:
+                os.environ.pop(OPENAI_KEY_NAME, None)
+            else:
+                os.environ[OPENAI_KEY_NAME] = original_key
     print(report_path)
     return exit_code

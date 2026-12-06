@@ -184,6 +184,33 @@ def test_regenerated_markdown_uses_next_filename(tmp_path, capsys):
     assert not (run / "report-3.md").exists()
 
 
+def test_windows_report_creates_one_archive_cache_hits_reuse_it_and_standard_skips_agent(tmp_path, monkeypatch):
+    from cap_eval.reporting import windows_agent
+    from cap_eval.storage import write_json
+
+    config = sample(tmp_path)
+    run = tmp_path / "run"
+    assert main(["run", str(config), "-o", str(run)]) == 0
+    write_json(run / "report-agent.json", {"runtime": "windows", "agent": "codex", "model": "auto"})
+    calls = []
+
+    def generate(profile, prompt):
+        calls.append(prompt)
+        return {"findings": [{"text": "The candidate passed.", "evidence": ["T1"]}]}, {}
+
+    monkeypatch.setattr(windows_agent, "generate_windows_report", generate)
+    assert main(["report", str(run)]) == 0
+    assert main(["report", str(run)]) == 0
+    assert len(calls) == 1
+    assert (run / "report-2.md").is_file()
+    assert not (run / "report-3.md").exists()
+    assert "AI 报告摘要" in (run / "report-latest.md").read_text(encoding="utf-8")
+    assert main(["report", str(run), "--standard"]) == 0
+    assert len(calls) == 1
+    assert (run / "report-3.md").read_bytes() == (run / "report-standard.md").read_bytes()
+    assert "AI 报告摘要" not in (run / "report-latest.md").read_text(encoding="utf-8")
+
+
 def test_numeric_format_rejects_large_precision(tmp_path, capsys):
     config = sample(tmp_path)
     task = tmp_path / "tasks" / "one" / "task.yaml"

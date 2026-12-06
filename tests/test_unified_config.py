@@ -33,6 +33,52 @@ def write(root, config):
     return path
 
 
+def test_project_directory_and_only_skip_an_unselected_explicit_cli(tmp_path, monkeypatch, capsys):
+    config = fixture(tmp_path)
+    config["candidates"].append({"id": "claude", "kind": "agent", "harness": "claude-code"})
+    write(tmp_path, config)
+    monkeypatch.setattr(quickstart, "check_harness", lambda *args, **kwargs: None)
+    assert main(["check", str(tmp_path), "--json"]) == 1
+    assert "Install claude-code" in capsys.readouterr().out
+    assert main(["check", str(tmp_path), "--only", "wf", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["scale"]["trials"] == 1
+    out = tmp_path / "run"
+    assert main(["run", str(tmp_path), "--only", "typo", "-o", str(out)]) == 1
+    captured = capsys.readouterr()
+    assert "Unknown --only candidate: typo" in captured.err and "Plan:" not in captured.err
+    assert not out.exists()
+    assert main(["run", str(tmp_path), "--only", "wf", "-o", str(out)]) == 0
+
+
+def test_auto_export_creates_parent_after_preflight_and_never_writes_invalid_config(tmp_path, monkeypatch, capsys):
+    fixture(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "new" / "nested" / "eval.yaml"
+    args = ["auto", "--profile", "none", "--workflow", "wf=workflow.py", "--tasks", "tasks",
+            "--verifier", "verify.py", "--dry-run", "--write-config", str(output)]
+    assert main([*args, "--only", "typo"]) == 1
+    assert "Unknown --only candidate" in capsys.readouterr().out
+    assert not output.parent.exists()
+    assert main(args) == 0
+    assert load_mapping(output)["candidates"][0]["id"] == "wf"
+
+
+def test_cli_uses_saved_openai_key_only_as_an_environment_fallback(tmp_path, monkeypatch):
+    import os
+    from cap_eval import cli
+
+    monkeypatch.setenv("CAP_EVAL_SECRETS_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    (tmp_path / "openai-api-key").write_text("local-fixture", encoding="ascii")
+    observed = []
+    monkeypatch.setattr(cli, "check_command", lambda _args: observed.append(os.environ.get("OPENAI_API_KEY")) or 0)
+    assert cli.main(["check"]) == 0
+    assert "OPENAI_API_KEY" not in os.environ
+    monkeypatch.setenv("OPENAI_API_KEY", "explicit-fixture")
+    assert cli.main(["check"]) == 0
+    assert observed == ["local-fixture", "explicit-fixture"]
+
+
 def use_model_profile(config, model, *, reviewer=None):
     profile = config_path()
     profile.parent.mkdir(parents=True, exist_ok=True)

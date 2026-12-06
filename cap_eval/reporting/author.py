@@ -318,7 +318,7 @@ def write_windows_agent_report(report, destination: Path, profile, standard):
     )
     status_path = destination / WINDOWS_AUTHOR_STATUS
     receipt_path = destination / AUTHOR_RECEIPT
-    fingerprint = json_digest({"prompt": prompt, "profile": profile})
+    fingerprint = json_digest({"prompt": prompt, "profile": profile, "standard": standard})
     try:
         old = read_json(receipt_path)
         if old.get("fingerprint") == fingerprint and isinstance(old.get("markdown"), str):

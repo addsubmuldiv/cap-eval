@@ -213,7 +213,10 @@ def read_task_collection(config, base, *, unified):
     """
     collection = TaskCollection()
     try:
-        spec = mapping(config.get("tasks"), "tasks") if unified else {"directory": config.get("tasks")}
+        value = config.get("tasks")
+        if unified and isinstance(value, str):
+            raise EvalError("Use tasks.directory in unified YAML, for example tasks: {directory: ./tasks}.")
+        spec = mapping(value, "tasks") if unified else {"directory": value}
         reject_fields(spec, {"directory", "entries", "file"}, "tasks")
         if "file" in spec:
             if set(spec) != {"file"}:

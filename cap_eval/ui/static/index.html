@@ -129,6 +129,7 @@
                     <select id="cfg-verifier-kind" class="select-input">
                       <option value="script">script（脚本自动验收）</option>
                       <option value="agent">agent（独立验收 Agent）</option>
+                      <option value="benchflow">benchflow（题包验收）</option>
                     </select>
                   </div>
                   <div class="field">
@@ -318,7 +319,7 @@
             <select id="filter-cand" class="select-compact" aria-label="按候选筛选">
               <option value="">全部候选</option>
             </select>
-            <select id="filter-verdict" class="select-compact" aria-label="按判定筛选">
+            <select id="filter-verdict" class="select-compact" aria-label="按判定筛选矩阵和明细表" title="仅筛选矩阵和明细表">
               <option value="">全部状态</option>
               <option value="pass">仅 PASS</option>
               <option value="fail">仅 FAIL</option>
@@ -349,8 +350,8 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <h2 class="card-title">候选通过率与 Token 对比</h2>
-                <p class="card-desc">实测通过数与总消耗对比</p>
+                <h2 class="card-title">候选通过情况与 Token 对比</h2>
+                <p class="card-desc">条形按通过数除以计划数显示。统计跟随题目与候选筛选。</p>
               </div>
             </div>
             <div id="results-chart-wrap" class="chart-wrap"></div>

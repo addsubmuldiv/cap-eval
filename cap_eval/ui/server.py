@@ -25,6 +25,7 @@ import webbrowser
 import yaml
 from markdown_it import MarkdownIt
 
+from ..accounting.evaluation_credentials import OPENAI_KEY_NAME, openai_key_path, read_saved_openai_key
 from ..execution.external import known_slot
 from ..execution.trials import ATTEMPT_NAME, read_attempts
 from ..planning.config import ConfigLoader, bounded_int, load_manifest, load_mapping, nonempty
@@ -38,6 +39,8 @@ from ..storage import EvalError, read_json, write_text
 from ..planning.report_metrics import windows_report_profile
 from ..reporting.author import CONFIG as REPORT_AGENT_CONFIG, WINDOWS_AUTHOR_STATUS
 from ..reporting.report_credentials import save_report_key
+from ..reporting.report_files import STANDARD_MARKDOWN
+from ..reporting.report import trial_timing
 from ..reporting.windows_agent import check_windows_report
 from .config_assistant import suggest_config
 from .live_events import display_live_line, summarize_model_requests
@@ -52,7 +55,6 @@ ENV_KEY_NAMES = (
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
 )
-OPENAI_KEY_NAME = "OPENAI_API_KEY"
 OPENAI_KEY_MAX_LENGTH = 512
 PROFILE_FORM_FIELDS = {
     "harness", "model", "runtime", "credential_mode", "trusted_local_subscription", "image", "machines", "defaults", "report_agent",
@@ -106,6 +108,10 @@ class RunJob:
         return result
 
 
+class RunInProgress(EvalError):
+    pass
+
+
 def _subprocess_env() -> dict[str, str]:
     env = dict(os.environ)
     env.update(PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
@@ -115,14 +121,8 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-def _openai_key_file() -> Path:
-    directory = os.environ.get("CAP_EVAL_SECRETS_DIR")
-    root = Path(directory).expanduser() if directory else Path.home() / ".cap-eval" / "secrets"
-    return root / "openai-api-key"
-
-
 def _save_openai_key(key: str) -> None:
-    path = _openai_key_file()
+    path = openai_key_path()
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     stream = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".openai-", delete=False)
     scratch = Path(stream.name)
@@ -213,7 +213,7 @@ class UIState:
         with self.jobs_lock:
             for existing in self.jobs.values():
                 if existing.snapshot()["status"] == "running":
-                    return existing
+                    raise RunInProgress("已有评测正在运行，请在「运行进展」查看当前评测。")
             self.jobs[job_id] = job
 
         def _worker() -> None:
@@ -264,6 +264,7 @@ def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False) -> dict:
     completed = 0
     counts = {"pass": 0, "fail": 0, "pending": 0, "infra_error": 0, "verification_error": 0, "running": 0}
 
+    archived_manifest = None
     for task in tasks:
         tid = task["id"]
         for cand in candidates:
@@ -289,6 +290,18 @@ def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False) -> dict:
                                 status = verdict or "done"
                             except Exception:
                                 status = "done"
+                            if verdict == "pending" and (latest / "judgment.json").is_file():
+                                try:
+                                    if archived_manifest is None:
+                                        archived_manifest = load_manifest(run_dir)
+                                    slot = known_slot(archived_manifest, tid, cid, rep)
+                                    judged = next((item for item in read_attempts(run_dir, archived_manifest, slot)
+                                                   if item.path == latest and item.record.get("judgment")), None)
+                                    if judged:
+                                        status = verdict = judged.verdict
+                                        reason = judged.record["judgment"].get("reason")
+                                except (EvalError, OSError, ValueError):
+                                    pass  # An invalid archive judgment cannot override the recorded status.
                         elif (latest / "verifier.stdout.log").is_file() or (latest / "review").is_dir():
                             status = "verifying"
                         else:
@@ -713,7 +726,7 @@ def make_handler(state: UIState):
                     rest = path[len("/api/runs/"):]
                     if rest.endswith("/standard-report"):
                         run_dir = state.resolve_run_dir(unquote(rest[:-len("/standard-report")]))
-                        report_file = _archived_file(run_dir, "report-latest.md")
+                        report_file = _archived_file(run_dir, STANDARD_MARKDOWN) or _archived_file(run_dir, "report-latest.md")
                         if report_file is None:
                             raise FileNotFoundError("标准报告尚未生成。")
                         self._send_json({"html": REPORT_MARKDOWN.render(report_file.read_text(encoding="utf-8"))})
@@ -808,21 +821,28 @@ def make_handler(state: UIState):
                                 record = {**attempt.record, "verdict": attempt.verdict, "reason": judgment.get("reason")}
                         delivery_files = [{"path": f.relative_to(delivery).as_posix()} for f in sorted(delivery.rglob("*"))
                                           if f.is_file() and f.resolve().is_relative_to(delivery.resolve())] if delivery else []
+                        def trial_log(name: str) -> str | None:
+                            file = _archived_file(attempt_dir, name) if attempt_dir else None
+                            return _read_text_safe(file) if file else None
+
                         self._send_json({
                             "task_id": task_id,
                             "candidate_id": cand_id,
                             "repeat": int(repeat),
                             "prompt": _read_text_safe(prompt_file) if prompt_file else None,
                             "record": record,
+                            "timing": trial_timing(record) if record else None,
                             "verdict": judgment or (read_json(attempt_dir / "verdict.json") if attempt_dir and (attempt_dir / "verdict.json").is_file() else None),
                             "judgment": judgment,
                             "usage": (record or {}).get("usage") or (read_json(attempt_dir / "usage.json") if attempt_dir and (attempt_dir / "usage.json").is_file() else None),
-                            "candidate_stdout": _read_text_safe(attempt_dir / "candidate.stdout.log") if attempt_dir else None,
-                            "candidate_stderr": _read_text_safe(attempt_dir / "candidate.stderr.log") if attempt_dir else None,
-                            "verifier_stdout": _read_text_safe(attempt_dir / "verifier.stdout.log") if attempt_dir else None,
-                            "verifier_stderr": _read_text_safe(attempt_dir / "verifier.stderr.log") if attempt_dir else None,
-                            "reviewer_stderr": _read_text_safe(attempt_dir / "review/reviewer.stderr.log") if attempt_dir else None,
-                            "runner_error": _read_text_safe(attempt_dir / "runner-error.log") if attempt_dir else None,
+                            "candidate_stdout": trial_log("candidate.stdout.log"),
+                            "candidate_stderr": trial_log("candidate.stderr.log"),
+                            "verifier_stdout": trial_log("verifier.stdout.log"),
+                            "verifier_stderr": trial_log("verifier.stderr.log"),
+                            "reviewer_stdout": trial_log("review/reviewer.stdout.log"),
+                            "reviewer_stderr": trial_log("review/reviewer.stderr.log"),
+                            "distributed_log": trial_log("distributed.log"),
+                            "runner_error": trial_log("runner-error.log"),
                             "delivery_files": delivery_files,
                         })
                         return
@@ -1018,6 +1038,8 @@ def make_handler(state: UIState):
                 self.send_error(HTTPStatus.NOT_FOUND)
             except subprocess.TimeoutExpired:
                 self._send_json({"error": "重新生成报告超时。"}, HTTPStatus.GATEWAY_TIMEOUT)
+            except RunInProgress as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
             except (EvalError, KeyError, ValueError, yaml.YAMLError) as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
@@ -1042,10 +1064,8 @@ def serve_ui(
     state = UIState(ws, cfg, runs)
     server = ThreadingHTTPServer((host, port), make_handler(state))
     try:
-        if key := _openai_key_file().read_text(encoding="utf-8").strip():
+        if key := read_saved_openai_key():
             os.environ[OPENAI_KEY_NAME] = key
-    except FileNotFoundError:
-        pass
     except (OSError, ValueError):
         print("Could not read the saved OpenAI API key.")
     url = f"http://{host}:{server.server_port}/"

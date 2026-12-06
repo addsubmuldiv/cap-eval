@@ -98,6 +98,8 @@ def test_ui_end_to_end_flow(tmp_path: Path) -> None:
         first_cand = run_detail["report"]["candidates"][0]["id"]
         _, trial = _req(f"{base}/api/runs/{started['run_id']}/trial?task={first_task}&candidate={first_cand}&repeat=1")
         assert trial["record"] is not None and trial["record"]["verdict"] in ("pass", "fail")
+        assert trial["timing"]["candidate_seconds"] >= 0
+        assert trial["timing"]["verifier_seconds"] >= 0
 
 
 def test_ui_discovers_inherited_multinode_and_allows_a_single_node_override(tmp_path):
@@ -358,8 +360,11 @@ def test_ui_streams_trial_output_and_prevents_duplicate_runs(tmp_path: Path) -> 
         _, started = _req(f"{base}/api/run", "POST", {})
         job_url = f"{base}/api/run/{started['job_id']}"
         try:
-            _, repeated = _req(f"{base}/api/run", "POST", {})
-            assert repeated["job_id"] == started["job_id"]
+            with pytest.raises(HTTPError) as conflict:
+                _req(f"{base}/api/run", "POST", {"profile": "other"})
+            assert conflict.value.code == 409
+            assert "已有评测正在运行" in json.load(conflict.value)["error"]
+            assert _req(f"{base}/api/workspace")[1]["latest_job"]["job_id"] == started["job_id"]
             for _ in range(80):
                 _, job = _req(job_url)
                 progress = job["progress"]
@@ -452,6 +457,9 @@ def test_ui_reads_historical_judgments_and_archived_evidence(tmp_path: Path, mon
         _, decided = _req(trial)
         assert decided["record"]["verdict"] == "pass"
         assert decided["judgment"]["reason"] == "An archived manual result"
+        _, live = _req(f"{base}/api/run/{job['job_id']}")
+        workflow = next(slot for slot in live["progress"]["trials"] if slot["candidate_id"] == "workflow")
+        assert (workflow["verdict"], workflow["reason"]) == ("pass", "An archived manual result")
 
         later_attempt = attempt.with_name("attempt-0002")
         later_attempt.mkdir()

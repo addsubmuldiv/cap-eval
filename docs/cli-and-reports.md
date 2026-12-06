@@ -46,7 +46,7 @@
 
 - `-o, --output, --run-dir <dir>`：指定输出目录；复用同一目录时会自动核对配置指纹并断点续跑未完成的轮次。
 - `--profile NAME`：覆盖全局或项目 Profile，`none` 表示不继承；`check` 同样支持。见 [全局环境配置（Profile）](software-profiles.md)。
-- `--only <candidate>`（可重复）：仅执行指定候选，常用于“基线已跑完，只补跑新版”。
+- `--only <candidate>`（可重复）：仅执行指定候选，常用于“基线已跑完，只补跑新版”。`check` 也支持此选项，用于检查这些候选所需的凭证和运行环境，仍会验证整个项目的配置。
 - `--jobs <N>`：并发槽位数；单机默认 `1`，多机自动分卡时默认等于可用机器数。
 - `--prepare-only`：只生成锁定清单 `manifest.json` 和输入快照，不实际执行。
 - `--retry-infra`：修复环境或网络问题后，仅重跑之前遇到 `infra_error` 的轮次，已有效验收的 `pass`/`fail` 结果保持不变。
@@ -54,13 +54,13 @@
 
 ### 单次评测怎么用（不用配 `compare`）
 
-如果你只是想评测几个候选（例如用 `cap-eval init my-eval --template skill` 对比 Skill 和裸 Agent），直接进入项目目录运行 `cap-eval check` 和 `cap-eval run` 即可（默认读取当前目录的 `eval.yaml`）。
+如果你只是想评测几个候选（例如用 `cap-eval init my-eval --template skill` 对比 Skill 和裸 Agent），直接进入项目目录运行 `cap-eval check` 和 `cap-eval run` 即可（默认读取当前目录的 `eval.yaml`）。也可以直接传项目目录，例如 `cap-eval check my-eval`。
 
 单次运行结束后，报告会自动把每个候选的**通过题数、有效验收次数、总 Token、总耗时**以及自定义指标并列展示出来；报告本身不做“加权打总分”，也不需要额外再跑一次 `compare`。
 
 如果想在写 YAML 之前先用 `cap-eval auto` 试跑：
 - 先加 `--dry-run` 做免费预检，确认候选、题目和环境没问题再去掉 `--dry-run` 开跑；
-- 加 `--write-config eval.yaml` 可将命令行参数导出为可编辑 YAML（不会覆盖已有文件）：
+- 加 `--write-config eval.yaml` 可在预检通过后导出可编辑 YAML。CapEval 会创建缺失的父目录，并保留已存在的文件。
   - 在原项目目录导出时，会保留题目自动扫描及 `task.yaml` 的继承关系；
   - 本机项目导出到其他目录时，会把逐题配置展开到 `tasks.entries`（仍引用原绝对路径，无需复制文件）；
   - Docker 或宿主适配器项目依赖原项目根目录，请在原目录导出。
@@ -69,6 +69,8 @@
 ### 预检（`check`）与实时进度
 
 `cap-eval check eval.yaml` 不发起真实模型请求，也不自动拉取镜像，而是一次性检查所有可发现的问题（缺失文件、验收入口误放进工作区、缺少 API Key、镜像缺失或不一致、机器卡数不足等），发现错误时返回非零退出码。加 `--json` 可输出结构化 JSON，方便接入 CI。
+
+终端显式设置的 `OPENAI_API_KEY` 优先。未设置时，`check`、`run` 和 `auto` 会读取同一 CapEval 凭证目录里由网页保存的 OpenAI Key。
 
 在交互终端运行 `cap-eval run` 时，终端会实时刷新完成进度、通过/失败/故障统计以及各机器和卡号上的执行阶段；重定向 stdout 时，stdout 仅输出最终生成的报告路径。
 
@@ -95,7 +97,7 @@ runs/my-eval/
 
 ## 三、报告指标怎么看
 
-**始终优先看 `report-latest.md`**，它永远指向最新一版报告。每次重新生成报告时，旧的 Markdown 报告会按 `report.md`、`report-2.md`、`report-3.md`……顺延保留。如果只想更新 `report.json` 而不重绘 Markdown，加上 `--offline` 即可。
+`report-latest.md` 保存最新一版报告。新生成的报告按 `report.md`、`report-2.md` 等编号归档，Windows 报告 Agent 命中缓存时沿用对应的编号。`cap-eval report RUN_DIR --standard` 刷新标准 Markdown 和 `report.json`，跳过报告 Agent。`--offline` 只刷新 `report.json`。
 
 ### 可选：让 Agent 写报告与分析失败日志
 
