@@ -18,6 +18,7 @@ def single_run_decision(candidates, comparisons, *, model_expected=False):
             all_passed = tasks_passed
         rows.append({"id": c["id"], "passed": c["passed_runs"], "valid": c["valid_runs"],
                      "planned": c["planned_runs"], "tasks_passed": tasks_passed,
+                     "outside_execution_scope": c.get("outside_execution_scope", False),
                      "tasks_planned": tasks_planned, "tasks_all_passed": all_passed,
                      "tokens": usage["total_tokens"],
                      "observed_tokens": usage["observed_total_tokens"] if usage["by_model"] else None,

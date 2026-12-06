@@ -362,10 +362,14 @@ def rebase_export_tasks(collection, base, destination, effective):
     return {"entries": entries}
 
 
-def prepare_auto_export(args, config, *, base, collection, effective):
-    destination = args.write_config.resolve()
-    if args.write_config.is_symlink() or destination.exists():
+def auto_export_destination(path):
+    destination = path.resolve()
+    if path.is_symlink() or destination.exists():
         raise EvalError(f"Config already exists: {destination}; choose a new --write-config path.")
+    return destination
+
+
+def prepare_auto_export(destination, config, *, base, collection, effective):
     # Absolute references retain their meaning when the YAML is saved outside cwd.
     exported = {**config, "candidates": [{**row, **({"path": str((base / Path(row["path"]).expanduser()).resolve())} if "path" in row else {})}
                                          for row in config["candidates"]],
@@ -393,14 +397,16 @@ def auto_dry_run(args):
         raise EvalError("--jobs must be at least 1")
     authored = auto_config(args)
     path = (Path.cwd() / "auto.yaml").resolve()
+    destination = auto_export_destination(args.write_config) if args.write_config else None
     config, name, collection = resolve_project_config(authored, path.parent, args.profile)
-    export = prepare_auto_export(args, authored, base=path.parent, collection=collection, effective=config) if args.write_config else None
     with ExitStack() as stack:
         result = preflight(config, path.parent, only=set(args.only), credentials=True, probe_standard=True,
                            config_path=path, connections=machine_connections(config, stack), profile_name=name, task_collection=collection)
     exit_code = display_check(result, only=args.only)
-    if exit_code == 0 and export:
-        export_auto_config(*export)
+    if destination is not None:
+        export = prepare_auto_export(destination, authored, base=path.parent, collection=collection, effective=config)
+        if exit_code == 0:
+            export_auto_config(*export)
     return exit_code
 
 
@@ -437,7 +443,7 @@ def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
     run_dir = (args.output or new_run_path(path)).resolve()
     existing = load_manifest(run_dir) if (run_dir / "manifest.json").is_file() else None
     config, name, collection = resolve_project_config(authored, path.parent, args.profile, existing=existing)
-    export = (prepare_auto_export(args, authored, base=path.parent, collection=collection, effective=config)
+    export = (prepare_auto_export(auto_export_destination(args.write_config), authored, base=path.parent, collection=collection, effective=config)
               if args.command == "auto" and args.write_config else None)
     if name:
         print(f"Profile: {name}", file=sys.stderr)
@@ -467,6 +473,7 @@ def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
         except KeyboardInterrupt:
             if (run_dir / "manifest.json").is_file():
                 print(f'Resume with the same evaluation configuration and options, using -o "{run_dir}".', file=sys.stderr)
+                print("Omit --write-config when resuming. Add --retry-infra after fixing an environment failure.", file=sys.stderr)
             raise
 
 
@@ -550,7 +557,8 @@ def show_verification_errors(report, run_dir, only=()):
 
 def result_summary_text(row):
     if row["missing_runs"] == row["planned_runs"]:
-        return f"{row['id']}: not run ({row['planned_runs']} trials planned)"
+        scope = " (outside --only selection)" if row.get("outside_execution_scope") else ""
+        return f"{row['id']}: not run ({row['planned_runs']} trials planned){scope}"
     return (f"{row['id']}: {row['passed_runs']}/{row['planned_runs']} passed, {row['failed_runs']} failed, "
             f"{row['pending_runs']} pending, {row.get('verification_error_runs', 0)} verification errors, "
             f"{row['infra_error_runs']} infra errors, {row['missing_runs']} missing")

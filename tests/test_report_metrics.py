@@ -320,14 +320,14 @@ def test_configured_agent_authors_markdown_from_template_and_report_data(tmp_pat
 
     monkeypatch.setattr(report_author, "run_report_script", run_script, raising=False)
 
-    def legacy_formatter(value):
-        pytest.fail("Configured Agent reports must not call the legacy Markdown formatter")
-
     monkeypatch.setattr(command_sandbox, "run_docker_phase", docker)
-    monkeypatch.setattr(report, "markdown", legacy_formatter)
     assert main(["run", str(config), "-o", str(run)]) == 0
     assert Path(capsys.readouterr().out.strip()) == run / "report-latest.md"
     assert (run / "report-2.md").read_text(encoding="utf-8") == drafts[-1]
+    assert read_json(run / "report-agent-status.json") == {"state": "done", "markdown": "report-2.md"}
+    standard = (run / "report-standard.md").read_text(encoding="utf-8")
+    assert standard == report.markdown(read_json(run / "report.json"), run)
+    assert standard != drafts[-1]
     assert (run / "report-renderer-2.py").read_text(encoding="utf-8") == "print('sample script')\n"
     assert (run / "report.md").read_text(encoding="utf-8") == "# Earlier Markdown\n"
     assert (run / "report-renderer.py").read_text(encoding="utf-8") == "# Earlier script\n"
@@ -414,6 +414,8 @@ def test_report_agent_stops_after_three_invalid_drafts_and_writes_standard_repor
     assert (out / "report-2.md").read_text(encoding="utf-8") == latest
     assert "| Trend |" in latest and "3.00 → 2.00" in latest
     assert len(read_json(out / "report-author-error.json")["attempts"]) == 3
+    assert read_json(out / "report-agent-status.json")["state"] == "fallback"
+    assert (out / "report-standard.md").read_text(encoding="utf-8") == latest
 
 
 def test_unconfigured_resume_discards_the_previous_report_agent(tmp_path, monkeypatch):

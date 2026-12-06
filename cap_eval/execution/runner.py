@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -255,9 +256,12 @@ def run_command(
                 process.wait()
             outcome["returncode"] = process.returncode
             if (phase == "candidate" and candidate.get("prompt_stdin") and candidate.get("harness") == "codex"
-                    and not protocol and outcome["status"] == "exited" and process.returncode == 0):
+                    and not protocol):
                 try:
-                    measured = codex_session_usage(Path(stdout.name), Path(env["CODEX_HOME"]), meter or {})
+                    measured = codex_session_usage(
+                        Path(stdout.name), Path(env["CODEX_HOME"]), meter or {},
+                        partial=outcome["status"] != "exited" or process.returncode != 0,
+                    )
                     if measured is not None:
                         outcome["codex_session_usage"] = validate_usage(measured)
                 except (EvalError, OSError, ValueError, TypeError, RecursionError):
@@ -300,8 +304,8 @@ def attempt_evidence(path: Path) -> list[str]:
     return sorted(entry.name for entry in path.iterdir() if entry.name != "candidate-verdict.json")
 
 
-def codex_shell_startup_failure(path: Path) -> str | None:
-    """Distinguish a failed shell launcher from a command or test that actually ran."""
+def codex_startup_failure(path: Path) -> str | None:
+    """Recognize startup failures from Codex events, preserving partial deliveries for grading."""
     try:
         events, truncated = read_events(path)
     except OSError:
@@ -309,8 +313,26 @@ def codex_shell_startup_failure(path: Path) -> str | None:
     if truncated:
         return None
     blocked = False
+    work_started = False
+    startup_error = None
     for event in events:
-        if not isinstance(event, dict) or event.get("type") != "item.completed":
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "turn.failed":
+            error = event.get("error")
+            startup_error = "Codex 启动后未开始执行任务。请检查模型、服务可用性和候选日志。"
+            if isinstance(error, dict):
+                message = str(error.get("message", ""))
+                auth_failed = (error.get("code") in ("invalid_api_key", "authentication_error")
+                               or str(error.get("status", "")) == "401"
+                               or bool(re.search(r"\b(?:HTTP(?:/\d\.\d)?|status(?: code)?)\s*[:=]?\s*401\b|\b401\s+Unauthorized\b",
+                                                 message, re.IGNORECASE)))
+                if auth_failed:
+                    startup_error = "Codex 认证失败，未开始执行任务。请检查评测 Profile 使用的凭证。"
+        if kind in ("item.started", "item.updated", "item.completed", "turn.completed"):
+            work_started = True
+        if kind != "item.completed":
             continue
         item = event.get("item")
         if not isinstance(item, dict):
@@ -324,6 +346,8 @@ def codex_shell_startup_failure(path: Path) -> str | None:
                 and codex_namespace_denied(output)):
             return None
         blocked = True
+    if startup_error and not work_started:
+        return startup_error
     return CODEX_NAMESPACE_ERROR if blocked else None
 
 
@@ -390,13 +414,13 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         result["activation"] = skill_activation(installation, execution["argv"], context.attempt_dir / "candidate.stdout.log")
     reported_infra_error = (task.get("adapter") and not candidate.get("prompt_stdin")
                             and execution["status"] == "exited" and execution["returncode"] == 70)
-    shell_failure = None
+    startup_failure = None
     if candidate.get("harness") == "codex" and execution["status"] == "exited":
-        shell_failure = codex_shell_startup_failure(context.attempt_dir / "candidate.stdout.log")
-    if execution["status"] == "start_error" or reported_infra_error or shell_failure:
+        startup_failure = codex_startup_failure(context.attempt_dir / "candidate.stdout.log")
+    if execution["status"] == "start_error" or reported_infra_error or startup_failure:
         execution.setdefault("failure_phase", "delivery")
-        if shell_failure:
-            execution["reason"] = shell_failure
+        if startup_failure:
+            execution["reason"] = startup_failure
         receipt = context.attempt_dir / "candidate-verdict.json"
         detail = read_json(receipt) if task.get("adapter") and receipt.is_file() else {}
         return {**result, "verdict": "infra_error", "reason": execution.get("reason") or detail.get("reason") or

@@ -208,8 +208,11 @@ def test_only_marks_unexecuted_candidate_and_preserves_raw_slots(tmp_path, capsy
     result = report["matrix"][0]["results"]["line-count-control"]
     assert result["verdict"] == "missing" and result["attempts"] == 0
     text = (out / "report-latest.md").read_text(encoding="utf-8")
-    assert "| line-count-control | 未执行（计划 1） |" in text
-    assert "**line-count-control**：尚未执行" in text
+    assert result["reason"] == "未被 --only 选中"
+    assert "outside --only selection" in streams.err
+    assert "未被 --only 选中" in text
+    assert text.count("| line-count-control | 未被 --only 选中 |") >= 2
+    assert "**line-count-control**：未被 --only 选中" in text
     assert "| line-count-control | 0/1" not in text
 
 

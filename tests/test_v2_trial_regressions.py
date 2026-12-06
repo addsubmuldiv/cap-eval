@@ -7,6 +7,39 @@ from cap_eval.execution.trials import Slot
 from cap_eval.sandbox import command_sandbox
 
 
+@pytest.mark.parametrize("error", [
+    {"message": "unexpected status 401 Unauthorized"},
+    {"message": "unexpected status 403 quota exceeded"},
+    {"message": "HTTP 429 Too Many Requests"},
+    {"message": "unexpected status 404 Model not found"},
+    {"message": "Connection refused"},
+])
+@pytest.mark.parametrize("did_work, expected", [(False, "infra_error"), (True, "pass")])
+def test_codex_turn_failure_before_or_after_delivery(tmp_path, monkeypatch, error, did_work, expected):
+    ctx = ExecutionContext(tmp_path, tmp_path, tmp_path, tmp_path / "prompt.md", "test", Slot("task", "raw", 1))
+    phases = []
+
+    def run(argv, files, context, phase, timeout, **kwargs):
+        phases.append(phase)
+        if phase == "candidate":
+            events = [{"type": "thread.started"}, {"type": "turn.started"}]
+            if did_work:
+                events.append({"type": "item.completed", "item": {"type": "file_change", "status": "completed",
+                                                                  "changes": [{"path": "result.txt"}]}})
+            events.append({"type": "turn.failed", "error": error})
+            (tmp_path / "candidate.stdout.log").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+            return {"status": "exited", "returncode": 1}
+        (tmp_path / "verdict.json").write_text('{"verdict":"pass"}', encoding="utf-8")
+        return {"status": "exited", "returncode": 0}
+
+    monkeypatch.setattr(command_sandbox, "run_docker_phase", run)
+    result = command_trial({"timeout_seconds": 2, "verifier_timeout_seconds": 2},
+                           {"verifier": ["verify"], "verifier_files": [], "sandbox": {"image": "fixture"}},
+                           {"entry": ["codex"], "entry_files": [], "harness": "codex"}, ctx)
+    assert result["verdict"] == expected
+    assert phases == (["candidate", "verifier"] if did_work else ["candidate"])
+
+
 @pytest.mark.parametrize("progress", ["none", "shell", "edit"])
 def test_codex_shell_startup_failure_is_infrastructure_only_without_work(tmp_path, monkeypatch, progress):
     context = ExecutionContext(tmp_path, tmp_path, tmp_path, tmp_path / "prompt.md", "model", Slot("task", "raw", 1))

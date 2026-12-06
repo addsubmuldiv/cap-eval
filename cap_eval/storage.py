@@ -16,6 +16,10 @@ class EvalError(Exception):
     """An invalid evaluation input or inconsistent run."""
 
 
+class LockBusy(EvalError):
+    """A different operation holds the file lock."""
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -123,14 +127,14 @@ def run_lock(run_dir: Path, *, lock_name: str = ".lock") -> Iterator[None]:
                 try:
                     msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                 except OSError as exc:
-                    raise EvalError(locked_message) from exc
+                    raise LockBusy(locked_message) from exc
             else:
                 import fcntl
 
                 try:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError as exc:
-                    raise EvalError(locked_message) from exc
+                    raise LockBusy(locked_message) from exc
             yield
     except FileNotFoundError as exc:
         if not run_dir.is_dir():

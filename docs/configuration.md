@@ -223,7 +223,9 @@ report_columns:
 
 ### 让 Agent 自动生成报表
 
-如果想让 AI 把 `report.json` 整理成定制化的 Markdown 报表，可以在 `eval.yaml` 顶层配置 `report_agent`。报表 Agent 使用所选 Profile 的默认模型。
+使用 Windows 上已登录的 Codex 生成报告，可在「管理 Profile」中单独设置报告 Agent、模型和凭证。[远端评测与本机报告示例](software-profiles.md#示例团队共享配置)
+
+要在容器里生成定制化的 Markdown，请选用未单独设置报告 Agent 的 Profile，并在项目 `eval.yaml` 顶层配置 `report_agent`。容器报告 Agent 使用所选 Profile 的默认模型。
 
 ```yaml
 report_agent:
@@ -252,6 +254,10 @@ Workflow 可以直接使用原有命令；验收脚本或自定义集成可使�
 | `{python}` | 执行环境中的 Python 解释器路径 |
 | `{root}` / `{config_dir}` | 配置文件所在目录（在容器内映射为只读目录） |
 | `{workspace}` | 本次试验的工作区路径 |
+| `{prompt}` / `{prompt_text}` | 任务提示文件路径 / 任务正文。Workflow 命令使用正文时，把 `{prompt_text}` 单独作为一个参数 |
+| `{attempt_dir}` | 当前尝试的目录 |
+| `{usage}` / `{verdict}` | 当前阶段写用量和判决 JSON 的路径 |
+| `{artifact}` | 当前候选带有 Skill 等输入材料时，展开为其路径 |
 
 ### 运行时环境变量
 
@@ -263,6 +269,10 @@ Workflow 可以直接使用原有命令；验收脚本或自定义集成可使�
 | `CAP_EVAL_USAGE_FILE` | 候选 | 候选自行写出标准用量 JSON 的目标文件路径 |
 | `CAP_EVAL_DIAGNOSTICS_FILE` | 候选 | 可选诊断 JSON，支持 `review_rejections` 和 `first_pass` |
 | `CAP_EVAL_VERDICT_FILE` | 验收 | 验收脚本写出判决 JSON 的目标文件路径（如 `{"verdict": "pass"}`） |
+| `CAP_EVAL_ROOT` / `CAP_EVAL_ATTEMPT_DIR` | 候选 / 验收 | 项目配置目录 / 当前尝试目录 |
+| `CAP_EVAL_MODEL` / `CAP_EVAL_CANDIDATE_ID` | 候选 | 配置的模型和当前候选 ID |
+| `CAP_EVAL_REPEAT` / `CAP_EVAL_PHASE` / `CAP_EVAL_TIMEOUT_SECONDS` | 候选 / 验收 | 当前轮次、执行阶段和阶段超时秒数 |
+| `CAP_EVAL_ARTIFACT` | 候选 | 当前候选携带的输入材料路径，例如锁定的 Skill 目录。Docker 中挂载在 `/artifact` |
 
 ### 直接引用已有 Skill 或 Workflow（无需复制文件）
 

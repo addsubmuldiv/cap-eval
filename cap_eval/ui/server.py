@@ -15,6 +15,7 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -34,13 +35,15 @@ from ..planning.profiles import (
     save_software, software_lock, use_profile, validate_profile, validate_profile_name, validate_software,
 )
 from ..planning.quickstart import Check, preflight
-from ..planning.project_config import read_task_collection
-from ..storage import EvalError, read_json, write_text
-from ..planning.report_metrics import windows_report_profile
-from ..reporting.author import CONFIG as REPORT_AGENT_CONFIG, WINDOWS_AUTHOR_STATUS
+from ..planning.project_config import BUDGETS, read_task_collection
+from ..storage import EvalError, LockBusy, read_json, run_lock, write_json, write_text
+from ..planning.report_metrics import report_agent_profile, windows_report_profile
+from ..reporting.author import CONFIG as REPORT_AGENT_CONFIG, MAX_DRAFTS, REPORT_AGENT_STATUS
 from ..reporting.report_credentials import save_report_key
 from ..reporting.report_files import STANDARD_MARKDOWN
 from ..reporting.report import trial_timing
+from ..report_columns import overview_columns
+from ..reporting.overview import metric_cell
 from ..reporting.windows_agent import check_windows_report
 from .config_assistant import suggest_config
 from .live_events import display_live_line, summarize_model_requests
@@ -145,6 +148,7 @@ class UIState:
         self.runs_root = runs_root.resolve()
         self.jobs: dict[str, RunJob] = {}
         self.jobs_lock = threading.Lock()
+        self.report_retries: set[Path] = set()
         self.config_lock = threading.Lock()
         self.config_assistant_lock = threading.Lock()
         self.credential_lock = threading.Lock()
@@ -201,6 +205,48 @@ class UIState:
             snapshots = [job.snapshot() for job in reversed(tuple(self.jobs.values()))]
         return next((job for job in snapshots if job["status"] == "running"), snapshots[0] if snapshots else None)
 
+    def report_status(self, run_dir: Path) -> dict:
+        with self.jobs_lock:
+            if run_dir in self.report_retries:
+                return {"state": "running", "retrying": True}
+        return _archive_report_status(run_dir)
+
+    def retry_report(self, run_dir: Path) -> dict:
+        running = {"state": "running", "retrying": True}
+        with self.jobs_lock:
+            if run_dir in self.report_retries:
+                return running
+            if _archive_report_status(run_dir).get("state") != "fallback":
+                raise EvalError("生成失败或中断的 AI 报告才可以重试。请刷新归档状态。")
+            config_file = _archived_file(run_dir, REPORT_AGENT_CONFIG)
+            if config_file is None:
+                raise EvalError("归档缺少报告 Agent 配置（report-agent.json），无法重试。")
+            profile = report_agent_profile(read_json(config_file))
+            timeout = (profile["timeout_seconds"] + 35 if profile.get("runtime") == "windows"
+                       else MAX_DRAFTS * (profile["timeout"] + 30) + 35)
+            self.report_retries.add(run_dir)
+
+        def generate():
+            try:
+                subprocess.run([sys.executable, "-m", "cap_eval", "report", str(run_dir)],
+                               env=_subprocess_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, check=True, timeout=timeout)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    with run_lock(run_dir):
+                        if _read_report_status(run_dir).get("state") != "done":
+                            write_json(run_dir / REPORT_AGENT_STATUS, {
+                                "state": "fallback", "reason": "重新生成报告失败或超时。",
+                            })
+                except (EvalError, OSError):
+                    pass  # Another process may be generating this report, or the archive was removed.
+            finally:
+                with self.jobs_lock:
+                    self.report_retries.discard(run_dir)
+
+        threading.Thread(target=generate, daemon=True).start()
+        return running
+
     def start_run(
         self, config_path: Path, output_dir: Path | None = None, profile: str | None = None, *, config_yaml: str | None = None,
     ) -> RunJob:
@@ -247,15 +293,41 @@ class UIState:
         return job
 
 
-def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False) -> dict:
+def _read_report_status(run_dir: Path) -> dict:
+    status_file = _archived_file(run_dir, REPORT_AGENT_STATUS)
+    if status_file:
+        try:
+            status = read_json(status_file)
+            if isinstance(status, dict):
+                return status
+        except EvalError:
+            pass
+    return {}
+
+
+def _archive_report_status(run_dir: Path) -> dict:
+    status = _read_report_status(run_dir)
+    if status.get("state") != "running":
+        return status
+    # Every CLI writer holds the destination's run lock. An unlocked running
+    # receipt means the writer ended without publishing a terminal state.
+    try:
+        with run_lock(run_dir):
+            status = _read_report_status(run_dir)
+            if status.get("state") == "running":
+                return {"state": "fallback", "reason": "上次 AI 报告生成已中断，可以重试。"}
+            return status
+    except LockBusy:
+        return _read_report_status(run_dir)
+
+
+def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False, running: bool = False) -> dict:
     """Inspect manifest.json and trials/ directory for live run progress."""
     manifest_file = run_dir / "manifest.json"
-    if not manifest_file.is_file():
-        return {"total": 0, "completed": 0, "trials": []}
     try:
-        manifest = read_json(manifest_file)
-    except Exception:
-        return {"total": 0, "completed": 0, "trials": []}
+        manifest = read_json(manifest_file) if manifest_file.is_file() else {}
+    except (OSError, EvalError):
+        manifest = {}
 
     tasks = manifest.get("tasks", [])
     candidates = manifest.get("candidates", [])
@@ -266,6 +338,14 @@ def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False) -> dict:
     log_sources = []
     completed = 0
     counts = {"pass": 0, "fail": 0, "pending": 0, "infra_error": 0, "verification_error": 0, "running": 0}
+    blocked = {}
+    waits_file = run_dir / "resource-wait.json"
+    if not running and waits_file.is_file():
+        try:
+            waits = read_json(waits_file)
+            blocked = {(item["task"], item["candidate"], item["repeat"]): item["reason"] for item in waits["blocked"]}
+        except (OSError, EvalError, KeyError, TypeError):
+            pass  # A missing wait receipt must not hide the recorded attempts.
 
     archived_manifest = None
     for task in tasks:
@@ -316,6 +396,10 @@ def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False) -> dict:
                     counts[status] += 1
                 elif status in ("running", "verifying"):
                     counts["running"] += 1
+                waiting = blocked.get((tid, cid, rep))
+                if waiting and status in ("queued", "infra_error"):
+                    status = "resource_timeout"
+                    reason = waiting
                 trials_state.append({
                     "task_id": tid,
                     "candidate_id": cid,
@@ -342,7 +426,7 @@ def _scan_trial_progress(run_dir: Path, *, include_logs: bool = False) -> dict:
         "has_report": (run_dir / "report.json").is_file(),
     }
     try:
-        progress["report_agent"] = read_json(run_dir / WINDOWS_AUTHOR_STATUS)
+        progress["report_agent"] = read_json(run_dir / REPORT_AGENT_STATUS)
     except (OSError, EvalError):
         pass
     if include_logs:
@@ -447,7 +531,11 @@ def _config_snapshot(path: Path) -> tuple[bool, str, str]:
         raw = path.read_bytes()
     except FileNotFoundError:
         return False, "", "missing"
-    return True, raw.decode("utf-8-sig"), sha256(raw).hexdigest()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise EvalError(f"{path.name} 不是有效的 UTF-8 文件，请转换为 UTF-8 后刷新页面。") from error
+    return True, text, sha256(raw).hexdigest()
 
 
 def _parse_config(text: str) -> dict:
@@ -490,7 +578,7 @@ def _profiles_payload(path: Path, software: dict, exists: bool, revision: str) -
         options = {key: value for key, value in profile.items() if key not in PROFILE_FORM_FIELDS}
         extras[name] = yaml.safe_dump(options, sort_keys=False, allow_unicode=True) if options else ""
     return {
-        **software, "path": str(path), "exists": exists, "revision": revision, "profile_extras": extras,
+        **software, "path": str(path), "exists": exists, "revision": revision, "profile_extras": extras, "budget_defaults": BUDGETS,
         "env_keys": {key: bool(os.environ.get(key)) for key in ENV_KEY_NAMES},
     }
 
@@ -517,20 +605,6 @@ def _profile_draft(body: dict, name: str) -> dict:
     if "resource_wait_seconds" in profile:
         bounded_int(profile["resource_wait_seconds"], f"{name}.resource_wait_seconds")
     return profile
-
-
-def _profile_uses_saved_ssh(profile: dict) -> bool:
-    return any(isinstance(worker, dict) and worker.get("ssh_credential_ref")
-               for worker in profile.get("multinode", {}).get("workers", ()))
-
-
-def _config_uses_saved_ssh(config: dict, override: str | None) -> bool:
-    requested = override or config.get("profile")
-    if requested == "none":
-        return False
-    software, _ = load_software()
-    name = requested if requested and requested != "default" else software["default_profile"]
-    return isinstance(name, str) and _profile_uses_saved_ssh(software["profiles"].get(name, {}))
 
 
 @contextmanager
@@ -595,24 +669,26 @@ def make_handler(state: UIState):
 
         def _local_origin(self) -> bool:
             port = self.server.server_port
-            local_hosts = {f"{host}:{port}" for host in ("127.0.0.1", "localhost")}
+            names = {"127.0.0.1", "localhost", "[::1]"}
+            bound = ip_address(self.server.server_address[0])
+            if bound.is_loopback:
+                names.add(f"[{bound}]" if bound.version == 6 else str(bound))
+            local_hosts = {f"{name}:{port}" for name in names}
             if port == 80:
-                local_hosts.update(("127.0.0.1", "localhost"))
+                local_hosts.update(names)
             host = self.headers.get("Host")
             return (ip_address(self.client_address[0]).is_loopback and host in local_hosts
                     and self.headers.get("Origin") == f"http://{host}")
 
-        def _allow_saved_ssh(self, config: dict, profile: str | None = None) -> bool:
-            if self._local_origin() or not _config_uses_saved_ssh(config, profile):
+        def _allow_local_action(self) -> bool:
+            if self._local_origin():
                 return True
-            self._send_json({"error": "请从本机 CapEval 页面使用已保存的 SSH 密码。"}, HTTPStatus.FORBIDDEN)
+            authority = "[::1]" if self.server.address_family == socket.AF_INET6 else "127.0.0.1"
+            self._send_json({"error": f"此地址为只读。请在 CapEval 启动端通过回环地址访问（例如 http://{authority}:{self.server.server_port}/）。"},
+                            HTTPStatus.FORBIDDEN)
             return False
 
         def _save_local_credential(self) -> None:
-            if not self._local_origin():
-                self._send_json({"error": "请从本机 CapEval 页面配置 API Key。"}, HTTPStatus.FORBIDDEN)
-                return
-
             try:
                 size = int(self.headers.get("Content-Length", "0"))
                 if self.headers.get_content_type() != "application/json" or not 0 < size <= 4096:
@@ -677,26 +753,17 @@ def make_handler(state: UIState):
                     return
 
                 if path == "/api/project-config":
-                    exists, raw_yaml, revision = _config_snapshot(state.config_path)
+                    try:
+                        exists, raw_yaml, revision = _config_snapshot(state.config_path)
+                    except EvalError as error:
+                        self._send_json({"error": str(error)}, HTTPStatus.UNPROCESSABLE_ENTITY)
+                        return
                     config_error = None
                     try:
                         parsed_cfg = _parse_config(raw_yaml) if raw_yaml.strip() else {}
                     except (EvalError, yaml.YAMLError) as error:
                         parsed_cfg = {}
                         config_error = str(error)
-                    tasks_dir = state.workspace / "tasks"
-                    discovered_tasks = []
-                    if isinstance(parsed_cfg, dict) and isinstance(parsed_cfg.get("tasks"), dict):
-                        td = parsed_cfg["tasks"].get("directory")
-                        if isinstance(td, str) and td:
-                            tasks_dir = (state.config_path.parent / td).resolve()
-                    if tasks_dir.is_dir():
-                        for sub in sorted(tasks_dir.iterdir()):
-                            if sub.is_dir() and (sub / "prompt.md").is_file():
-                                discovered_tasks.append({
-                                    "id": sub.name,
-                                    "prompt_preview": (sub / "prompt.md").read_text(encoding="utf-8", errors="replace")[:400],
-                                })
                     self._send_json({
                         "exists": exists,
                         "path": str(state.config_path),
@@ -704,18 +771,8 @@ def make_handler(state: UIState):
                         "config": parsed_cfg,
                         "revision": revision,
                         "config_error": config_error,
-                        "discovered_tasks": discovered_tasks,
                         "task_editor": _task_editor_data(parsed_cfg, state.config_path.parent),
                     })
-                    return
-
-                if path == "/api/model-catalog/codex":
-                    try:
-                        models = codex_models(state.workspace)
-                    except EvalError as exc:
-                        self._send_json({"error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
-                        return
-                    self._send_json({"models": models})
                     return
 
                 if path == "/api/profiles":
@@ -731,7 +788,7 @@ def make_handler(state: UIState):
                         self._send_json({"error": "Job not found"}, HTTPStatus.NOT_FOUND)
                         return
                     snapshot = job.snapshot(include_logs=True)
-                    progress = _scan_trial_progress(job.run_dir, include_logs=True)
+                    progress = _scan_trial_progress(job.run_dir, include_logs=True, running=snapshot["status"] == "running")
                     self._send_json({**snapshot, "progress": progress})
                     return
 
@@ -744,9 +801,13 @@ def make_handler(state: UIState):
                             raise FileNotFoundError("标准报告尚未生成。")
                         self._send_json({"html": REPORT_MARKDOWN.render(report_file.read_text(encoding="utf-8"))})
                         return
+                    if rest.endswith("/report-status"):
+                        run_dir = state.resolve_run_dir(unquote(rest[:-len("/report-status")]))
+                        self._send_json(state.report_status(run_dir))
+                        return
                     if rest.endswith("/ai-report"):
                         run_dir = state.resolve_run_dir(unquote(rest[:-len("/ai-report")]))
-                        status_file = _archived_file(run_dir, WINDOWS_AUTHOR_STATUS)
+                        status_file = _archived_file(run_dir, REPORT_AGENT_STATUS)
                         status = read_json(status_file) if status_file else {}
                         name = status.get("markdown")
                         report_file = None
@@ -864,7 +925,18 @@ def make_handler(state: UIState):
                     run_dir = state.resolve_run_dir(run_id)
                     manifest = read_json(run_dir / "manifest.json") if (run_dir / "manifest.json").is_file() else None
                     report = read_json(run_dir / "report.json") if (run_dir / "report.json").is_file() else None
+                    if report and report.get("metric_layouts"):
+                        labels, layouts = overview_columns(report["metric_layouts"])
+                        report["metric_columns"] = labels
+                        for row in report["matrix"]:
+                            columns = layouts.get(row["task_id"], {})
+                            for result in row["results"].values():
+                                result["metric_cells"] = {
+                                    label: metric_cell(result.get("metrics", {}), parts)
+                                    for label, parts in columns.items()
+                                }
                     progress = _scan_trial_progress(run_dir)
+                    progress["report_agent"] = state.report_status(run_dir)
                     self._send_json({
                         "id": run_dir.name,
                         "path": str(run_dir),
@@ -881,13 +953,13 @@ def make_handler(state: UIState):
                 self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_PUT(self) -> None:  # noqa: N802
+            if not self._allow_local_action():
+                return
             path = urlparse(self.path).path
             try:
                 body = self._read_json_body()
                 if path == "/api/project-config":
                     text, config = _config_draft(body)
-                    if not self._allow_saved_ssh(config):
-                        return
                     revision = body.get("revision")
                     check_requested = body.get("preflight", True)
                     if not isinstance(check_requested, bool):
@@ -930,12 +1002,6 @@ def make_handler(state: UIState):
                     if type(create) is not bool:
                         raise EvalError("请选择新建或编辑 Profile。")
                     profile = _profile_draft(body, name)
-                    if ("ssh_passwords" in body or _profile_uses_saved_ssh(profile)) and not self._local_origin():
-                        self._send_json({"error": "请从本机 CapEval 页面配置 SSH 密码。"}, HTTPStatus.FORBIDDEN)
-                        return
-                    if "report_key" in body and not self._local_origin():
-                        self._send_json({"error": "请从本机 CapEval 页面配置报告密钥。"}, HTTPStatus.FORBIDDEN)
-                        return
                     if "report_key" in body and profile.get("report_agent", {}).get("credential_mode") != "api":
                         raise EvalError("请先选择报告服务 API 凭证方式。")
                     cfg_path = software_config_path()
@@ -965,16 +1031,24 @@ def make_handler(state: UIState):
                 self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._allow_local_action():
+                return
             path = urlparse(self.path).path
             if path == "/api/credentials/openai":
                 self._save_local_credential()
                 return
             try:
                 body = self._read_json_body()
-                if path == "/api/project-config/assist":
-                    if not self._local_origin():
-                        self._send_json({"error": "请从本机 CapEval 页面使用配置助手。"}, HTTPStatus.FORBIDDEN)
+                if path == "/api/model-catalog/codex":
+                    try:
+                        models = codex_models(state.workspace)
+                    except EvalError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
                         return
+                    self._send_json({"models": models})
+                    return
+
+                if path == "/api/project-config/assist":
                     if not state.config_assistant_lock.acquire(blocking=False):
                         self._send_json({"error": "配置助手正在生成另一份草稿。"}, HTTPStatus.CONFLICT)
                         return
@@ -1004,52 +1078,50 @@ def make_handler(state: UIState):
                     self._send_json(_task_editor_data(config, state.config_path.parent))
                     return
                 if path == "/api/project-config/check":
-                    if not self._local_origin() and state.config_path.is_file():
-                        if not self._allow_saved_ssh(load_mapping(state.config_path), body.get("profile")):
-                            return
-                    result = _run_preflight(state.config_path, body.get("profile"))
+                    if "config" in body or "yaml" in body:
+                        text, _ = _config_draft(body)
+                        with _draft_file(state.config_path, text) as draft:
+                            result = _run_preflight(draft, body.get("profile"))
+                    else:
+                        result = _run_preflight(state.config_path, body.get("profile"))
                     self._send_json(result)
                     return
 
                 if path == "/api/report-agent/check":
-                    if not self._local_origin():
-                        self._send_json({"error": "请从本机 CapEval 页面检查报告 Agent。"}, HTTPStatus.FORBIDDEN)
-                        return
                     profile = windows_report_profile(body.get("profile"))
                     self._send_json(check_windows_report(profile))
                     return
 
                 if path.startswith("/api/runs/") and path.endswith("/retry-report"):
-                    if not self._local_origin():
-                        self._send_json({"error": "请从本机 CapEval 页面重新生成报告。"}, HTTPStatus.FORBIDDEN)
-                        return
                     run_id = unquote(path[len("/api/runs/"):-len("/retry-report")])
-                    run_dir = state.resolve_run_dir(run_id)
+                    try:
+                        run_dir = state.resolve_run_dir(run_id)
+                    except FileNotFoundError:
+                        self._send_json({"error": f"找不到归档 {run_id}。"}, HTTPStatus.NOT_FOUND)
+                        return
                     if not (run_dir / "report.json").is_file():
                         raise EvalError("评测结果尚未生成。")
                     latest = state.latest_job()
                     if latest and latest["status"] == "running":
                         self._send_json({"error": "请等待当前评测结束再重新生成报告。"}, HTTPStatus.CONFLICT)
                         return
-                    profile = windows_report_profile(read_json(run_dir / REPORT_AGENT_CONFIG))
-                    timeout = profile["timeout_seconds"] + 35
-                    proc = subprocess.run([sys.executable, "-m", "cap_eval", "report", str(run_dir)],
-                                          env=_subprocess_env(), capture_output=True, timeout=timeout)
-                    if proc.returncode:
-                        raise EvalError("重新生成报告失败，请稍后重试。")
-                    self._send_json(read_json(run_dir / WINDOWS_AUTHOR_STATUS))
+                    self._send_json(state.retry_report(run_dir), HTTPStatus.ACCEPTED)
                     return
 
                 if path == "/api/run":
-                    out_dir = Path(body["output_dir"]) if body.get("output_dir") else None
+                    out_dir = None
+                    if body.get("output_dir"):
+                        if not isinstance(body["output_dir"], str):
+                            raise EvalError("输出目录必须是路径字符串。")
+                        out_dir = (state.runs_root / body["output_dir"]).resolve()
+                        if out_dir.parent != state.runs_root:
+                            raise EvalError("网页评测的输出目录必须是归档目录下的直接子目录。")
                     with state.config_lock:
                         exists, text, revision = _config_snapshot(state.config_path)
                         if not exists:
                             raise EvalError(f"Config file not found: {state.config_path}")
                         if body.get("revision", revision) != revision:
                             self._send_json({"error": "配置在启动评测前被修改，请重新加载后再试。"}, HTTPStatus.CONFLICT)
-                            return
-                        if not self._local_origin() and not self._allow_saved_ssh(_parse_config(text), body.get("profile")):
                             return
                         job = state.start_run(state.config_path, output_dir=out_dir, profile=body.get("profile"), config_yaml=text)
                     self._send_json(job.snapshot())
@@ -1082,15 +1154,27 @@ def serve_ui(
     cfg = (config_path or (ws / "eval.yaml")).resolve()
     runs = (runs_root or (ws / "runs")).resolve()
     state = UIState(ws, cfg, runs)
-    server = ThreadingHTTPServer((host, port), make_handler(state))
+    server_type = ThreadingHTTPServer
+    if ":" in host:
+        class IPv6Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        server_type = IPv6Server
+    server = server_type((host, port), make_handler(state))
     if not state.openai_key_from_environment:
         try:
             if key := read_saved_openai_key():
                 os.environ[OPENAI_KEY_NAME] = key
         except (OSError, ValueError):
             print("Could not read the saved OpenAI API key.")
-    url = f"http://{host}:{server.server_port}/"
+    address = server.server_address[0]
+    authority = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}.get(address)
+    if authority is None:
+        authority = f"[{address}]" if ":" in address else address
+    url = f"http://{authority}:{server.server_port}/"
     print(f"CapEval Web UI running at {url}")
+    if not ip_address(address).is_loopback:
+        print("Editing requires a loopback address on the CapEval host. Other addresses are read-only.")
     print(f"Workspace: {ws}")
     print("Press Ctrl+C to stop.")
     if open_browser:

@@ -6,7 +6,7 @@
   <title>CapEval Console — 评测配置、实时监控与结果看板</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -198,26 +198,27 @@
                   </div>
                   <div class="field">
                     <label for="cfg-timeout">候选超时秒数</label>
-                    <input id="cfg-timeout" type="number" min="10" class="text-input mono" value="600" />
+                    <input id="cfg-timeout" type="number" min="1" class="text-input mono" />
                   </div>
                   <div class="field">
                     <label for="cfg-vtimeout">验收超时秒数</label>
-                    <input id="cfg-vtimeout" type="number" min="5" class="text-input mono" value="60" />
+                    <input id="cfg-vtimeout" type="number" min="1" class="text-input mono" />
                   </div>
                   <div class="field">
                     <label for="cfg-cards">默认卡数 (<code class="mono">cards</code>)</label>
-                    <input id="cfg-cards" type="number" min="0" class="text-input mono" value="0" />
+                    <input id="cfg-cards" type="number" min="0" class="text-input mono" />
                   </div>
                   <div class="field">
                     <label for="cfg-pricing">价目表 (<code class="mono">pricing</code>)</label>
                     <select id="cfg-pricing" class="select-input">
+                      <option value="">使用默认价目表</option>
                       <option value="official">official（内置官方价目）</option>
                       <option value="litellm">litellm（LiteLLM 快照）</option>
                     </select>
                   </div>
                   <div class="field">
                     <label for="cfg-image">Docker 镜像（可选）</label>
-                    <input id="cfg-image" type="text" class="text-input mono" placeholder="留空表示本机进程" />
+                    <input id="cfg-image" type="text" class="text-input mono" placeholder="使用默认运行环境" />
                   </div>
                 </div>
               </div>

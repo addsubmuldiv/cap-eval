@@ -6,7 +6,7 @@
 
 用户应能在同一个 Profile 里为评测和报告各自选择 CLI、模型服务商、模型、服务地址和凭证。例如，评测在 A2 Docker 里用 Codex 和 OpenAI API，报告在 Windows 上用已经登录的 Codex。需要换模型时，报告仍可用 Claude Code 或 OpenCode 之类的 CLI，由 GLM、DeepSeek 或 MiniMax 提供模型。
 
-目前 CapEval 总会先生成结构化的 `report.json`。未启用 AI 报告时，框架用固定逻辑输出 Markdown。项目 YAML 可启用容器版 `report_agent`，它继承评测 Profile 的模型。最近的 A2 归档使用了内置报表，未启动报告 Agent。 [现有写报表逻辑](../cap_eval/reporting/report.py#L1195) · [现有报告模型解析](../cap_eval/planning/quickstart.py#L1193)
+目前 CapEval 总会先生成结构化的 `report.json`。未启用 AI 报告时，框架用固定逻辑输出 Markdown。项目 YAML 可启用容器版 `report_agent`，它继承评测 Profile 的模型。最近的 A2 归档使用了内置报表，未启动报告 Agent。 [现有写报表逻辑](../cap_eval/reporting/report.py) · [现有报告模型解析](../cap_eval/planning/quickstart.py)
 
 ## Profile 设置
 

@@ -29,7 +29,7 @@ class SavedWorkerSSH:
     def __init__(self, node):
         self.address = node["ssh"]
         self.path = password_path(self.address, node["ssh_credential_ref"])
-        self.host = parse_remote_host(self.address)
+        self.host = parse_remote_host(self.address, user_config=True)
         self.lock = Lock()
         self.stack = ExitStack()
         self.session = None

@@ -29,7 +29,7 @@
 | `cap-eval check` | 预检配置、题库、凭证、机器、镜像与空闲卡 | `cap-eval check eval.yaml` / `cap-eval check eval.yaml --json` |
 | `cap-eval run` | 创建或续跑评测，输出 Markdown 和 `report.json` | `cap-eval run eval.yaml -o runs/v1` |
 | `cap-eval ui` | 编辑配置、启动评测并查看进度与结果 | `cap-eval ui .` |
-| `cap-eval report` | 重出已有归档的报告（支持重算价格或 AI 排版） | `cap-eval report runs/v1 --prices litellm -o runs/v1-repriced` |
+| `cap-eval report` | 重出已有归档的报告（支持重算价格或 AI 排版） | `cap-eval report runs/v1 --standard --prices litellm -o runs/v1-repriced` |
 | `cap-eval analyze-failures` | 用 Agent 总结最终失败的日志并刷新报告 | `cap-eval analyze-failures runs/v1 --image <image-id> --model <model-id>` |
 | `cap-eval compare` | 跨多次运行按题配对比较候选，核对可比条件 | `cap-eval compare --arm raw=runs/base:raw-agent --arm wf=runs/new:workflow` |
 | `cap-eval usage` | 解析单次试验的原生日志并可选估算费用 | `cap-eval usage claude-code out.jsonl --prices official` |
@@ -40,7 +40,17 @@
 
 在评测项目目录运行 `cap-eval ui .`。默认打开 `http://127.0.0.1:18765/`，读取项目的 `eval.yaml` 和 `runs/`。需要指定其他配置或归档目录时，可以加 `--config` 或 `--runs-dir`。用 `--port` 更换端口，用 `--no-browser` 跳过自动打开浏览器。
 
-网页保存前会运行预检。运行任务使用 CapEval 的 CLI，并把配置、进度和结果关联到同一份运行归档。结果页可以筛选试次，打开归档题目、日志和交付物。
+启动评测、修改配置和预检需通过启动端的回环地址访问，例如 `http://127.0.0.1:18765/`。用 `--host 0.0.0.0` 或 `--host ::` 监听所有地址时，浏览器会自动打开对应的回环地址。通过机器名或局域网地址进入的页面仅供查看。若只监听一个局域网地址，需要改用回环地址或通配地址监听，才能在本机编辑。
+
+- 「仅保存」将当前可解析的 YAML 写入项目，环境尚未就绪时也能保留配置。
+- 「保存并预检」检查当前草稿，通过后写盘。继续编辑时，预检状态会变为「待预检」。
+- 「保存并开跑」会对修改过的草稿，以及「仅保存」后尚未通过预检的配置进行预检。通过后才写盘并启动 CLI。预检失败时，配置页保留草稿并列出原因，已保存的配置继续留在磁盘上。CLI 在执行前也会检查当时的环境。
+
+「AI 辅助填写」需要启动端能调用 Windows PowerShell，以及 Windows 上已登录订阅的 Codex。助手读取当前草稿和项目中选取的任务、候选及验收文件信息，生成字段差异和预检预览。确认后才填入表单，保存和开跑由你决定。
+
+网页启动一次完整评测。要指定候选、调整并发、重试环境故障或续跑已有目录，请使用下方 CLI 参数。网页暂时没有中止运行的按钮。
+
+结果页可以筛选试次，并查看归档题目、日志和交付物。AI 报告生成失败时仍可查看标准报告。点击「重试报告生成」后，页面会显示后台生成状态。逐题明细和 Markdown 共用自定义指标的列顺序、精度和单位。
 
 ### `run` 与 `auto` 常用参数
 
@@ -50,7 +60,7 @@
 - `--jobs <N>`：并发槽位数；单机默认 `1`，多机自动分卡时默认等于可用机器数。
 - `--prepare-only`：只生成锁定清单 `manifest.json` 和输入快照，不实际执行。
 - `--retry-infra`：修复环境或网络问题后，仅重跑之前遇到 `infra_error` 的轮次，已有效验收的 `pass`/`fail` 结果保持不变。
-- `auto` 专属参数：`--skill <dir>`、`--workflow NAME=PATH`、`--with-baseline`、`--tasks <dir>`、`--verifier <py>`、`--harness {auto,codex,claude-code}`、`--machine <addr>`、`--image <tag>`、`--trusted-local-subscription`。
+- `auto` 专属参数：`--skill <dir>`、`--workflow NAME=PATH`、`--with-baseline`、`--tasks <dir>`、`--verifier <py>`、`--harness {auto,codex,claude-code}`、`--machine <addr>`、`--image <tag>`、`--trusted-local-subscription`、`--dry-run`、`--write-config FILE`。
 
 ### 单次评测怎么用（不用配 `compare`）
 
@@ -68,11 +78,9 @@
 
 ### 预检（`check`）与实时进度
 
-`cap-eval check eval.yaml` 不发起真实模型请求，也不自动拉取镜像，而是一次性检查所有可发现的问题（缺失文件、验收入口误放进工作区、缺少 API Key、镜像缺失或不一致、机器卡数不足等），发现错误时返回非零退出码。加 `--json` 可输出结构化 JSON，方便接入 CI。
+`cap-eval check eval.yaml` 不发起真实模型请求，也不自动拉取镜像，而是一次性检查所有可发现的问题（缺失文件、验收入口误放进工作区、缺少 API Key、镜像缺失或不一致、机器卡数不足等），发现错误时返回非零退出码。加 `--json` 可输出结构化 JSON。CI 可以读取 `ok` 判断是否通过，读取 `issues` 中每项的 `field`、`severity` 和 `message` 获取原因。输出还包括 `profile`、`candidates`、`tasks`、`machines` 和 `scale`，其中 `scale` 仅在通过后给出。
 
 网页服务和 CLI 都优先使用启动环境里的 `OPENAI_API_KEY`。未设置时，评测、预检、使用 OpenAI API 的报告和失败分析会读取网页保存的 Key。Windows 报告 Agent 使用它在 Profile 里的独立凭证。凭证位置见 [Profile 安全与凭证提示](software-profiles.md#内置-profile-一览)。
-
-网页的「仅保存」会保存能解析的 YAML，方便先填完配置，再处理镜像、凭证等问题。「保存并预检」会先验证再写入。「保存并开跑」保存改动后由评测进程执行一次完整预检，预检通过后才启动试次。
 
 在交互终端运行 `cap-eval run` 时，终端会实时刷新完成进度、通过/失败/故障统计以及各机器和卡号上的执行阶段；重定向 stdout 时，stdout 仅输出最终生成的报告路径。
 
@@ -88,7 +96,12 @@ runs/my-eval/
   report-latest.md       # 最新评测概览（始终优先看这个）
   report.md              # 首次生成的 Markdown 报告快照
   report.json            # 完整的结构化评测数据
-  execution-scope.json   # 记录本次实际选择了哪些候选（配合 --only）
+  report-standard.md     # 标准 Markdown，可与 AI 报告对照
+  report-agent.json      # 启用报告 Agent 时保存的配置
+  report-agent-status.json # AI 报告进度、成功或回退状态
+  report-author.json     # 报告 Agent 生成记录，随生成方式而异
+  distributed-leases/    # 多机训练的资源租约
+  execution-scope.json   # 累计记录选中过的候选，区分未选中和选中后缺少结果
   resource-wait.json     # （多机分卡）因等卡超时而暂缓的试验清单
   resource-leases.json   # （多机分卡）分卡占用状态，用于断线恢复与残留容器清理
   inputs/                # 锁定的任务输入与控制文件快照
@@ -138,7 +151,7 @@ runs/my-eval/
 - 显式设置 `reference: <候选 ID>` 时，该候选就是基准 A；
 - `auto --with-baseline` 或使用默认 ID 的裸 Agent 在同一原生 CLI 对照中自动作为基准；
 - 否则如果有一个候选 ID 叫 `baseline`，它就是基准 A；
-- 都没有的话，按配置顺序取前两个为 A 和 B。差值统一按 `B - A` 计算（节省率为 `(A - B) / A`）。
+- 都没有的话，逐对比较候选，以该对在配置中排在前面的候选为 A。差值按 `B - A` 计算，节省率为 `(A - B) / A`。
 
 ---
 
@@ -167,7 +180,7 @@ cap-eval compare \
 - 实际隔离环境（Docker 镜像、机器和加速卡条件）、请求档位和重试预算是否一致。
 
 **退出码与探索模式（`--exploratory`）**：
-- 如果只换了轻量参数（比如只换了验收模型），通过率、耗时以及同币种/同价目表下的费用仍可比较；但要直接对比 Token 差值，要求双方使用的模型组合一致。
+- 更换做题的模型时，在其他条件可比的前提下可以查看通过率、耗时和同口径的费用，直接比较 Token 差值还要求模型组合一致。更换判题的模型会改变验收条件。如果两边已确认的验收模型不同，比较会标为 `incompatible`。
 - 如果条件有冲突，或者隔离证据不足（例如本机直接运行、外部手填导入、旧版归档），`compare` 仍会生成报告，但会返回**退出码 `2`** 提醒你“严格对比证据不足”。如果想在报告里直接看到非正式的参考差值，可以加上 `--exploratory`（注：硬条件冲突时加了也不会强行放行）。
 
 ### 退出码一览与验收异常（`verification_error`）
@@ -175,4 +188,5 @@ cap-eval compare \
 - **`0`**：流程正常结束，选定范围内至少有一条 `pass` 或 `fail`。仅准备归档的 `--prepare-only` 完成后也返回 `0`。
 - **`1`**：配置文件写错、命令参数有误或系统执行出错。
 - **`2`**：`run` / `auto` 选定范围内的所有试验全是 `verification_error`、`infra_error` 或缺失，没有任何有效判决（已生成的报告仍会保留）；或者 `compare` 严格可比证据不足。
+- **`130`**：CLI 收到 Ctrl+C 后中断。
 - **什么是 `verification_error`**：指的是**验收脚本/验收器本身**崩溃、超时或没写出合法的结果文件。框架不会把它算成候选失败，也不会自动重跑候选，而是直接在终端打印错误日志尾部和完整路径，方便你先修验收脚本。只有在发生环境或网络故障（`infra_error`）时，才会按策略自动重试。

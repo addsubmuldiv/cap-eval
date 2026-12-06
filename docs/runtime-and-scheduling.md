@@ -10,12 +10,14 @@ CapEval 会根据你的配置自动选择执行方式，从本机快速试跑平
 - [一、Docker 容器环境准备](#一docker-容器环境准备)
   - [镜像版本锁定](#镜像版本锁定)
   - [容器常用参数](#容器常用参数)
-  - [网络隔离模式](#网络隔离模式)
+  - [候选联网与模型代理](#候选联网与模型代理)
 - [二、多机 SSH 与连接认证](#二多机-ssh-与连接认证)
 - [三、自动分卡与调度策略](#三自动分卡与调度策略)
   - [配置示例](#配置示例)
   - [调度与设备隔离规则](#调度与设备隔离规则)
   - [故障处理、等待与断线恢复](#故障处理等待与断线恢复)
+  - [SSH 多机训练](#ssh-多机训练)
+  - [单机模拟多节点试次](#单机模拟多节点试次)
 
 ---
 
@@ -150,6 +152,17 @@ distributed:
 NVIDIA 多机训练容器通过 GPU UUID 接入已分配的卡。宿主机有 `/dev/infiniband/rdma_cm` 或 `/dev/infiniband/uverbs*` 字符设备时，CapEval 也将这些设备及其访问组传给训练容器，以供 InfiniBand 或 RoCE 使用。镜像需自带训练所需的 RDMA 用户态库。
 
 Workflow、Skill、裸 Agent 和脚本验收使用同一个 `capeval-job` 入口。运行时会提供 `MASTER_ADDR`、`MASTER_PORT`、`NODE_RANK` 以及 `CAP_EVAL_NODES` 和 `CAP_EVAL_DEVICES_PER_NODE`。各节点有独立的临时输出目录 `/output`，作业结束后归档节点日志并清理该目录。节点异常退出时，框架停止同一作业的其余训练容器。SSH 断开导致清理无法确认时，租约继续保留。恢复连接后用同一输出目录续跑，可核验远端 Docker 主机身份并回收旧容器和资源。
+
+训练容器启动时，CapEval 注入下列环境变量。SSH 多机和单机模拟使用同一套变量。
+
+| 变量 | 用途 |
+| --- | --- |
+| `CAP_EVAL_NODE` / `CAP_EVAL_NODE_INDEX` | 当前节点名称和从 0 开始的索引 |
+| `CAP_EVAL_JOB_ID` | 当前训练作业 ID |
+| `CAP_EVAL_TRAIN_ADDRESS` / `CAP_EVAL_NODE_ADDRESSES` | 当前节点地址和全体节点地址的 JSON 数组 |
+| `CAP_EVAL_NODES` / `CAP_EVAL_DEVICES_PER_NODE` | 节点总数和每节点设备数 |
+| `CAP_EVAL_RENDEZVOUS` | 组网使用的主节点地址和端口 |
+| `CAP_EVAL_TRAINING_OUTPUT` | 当前训练容器的产物路径 `/output` |
 
 ### 单机模拟多节点试次
 

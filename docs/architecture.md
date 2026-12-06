@@ -45,10 +45,10 @@ flowchart LR
 | [`cap_eval/cli.py`](../cap_eval/cli.py) | 命令行解析与 12 个子命令入口（`run`、`auto`、`init`、`check`、`config`、`report`、`analyze-failures`、`compare`、`freeze-prices`、`usage`、`import`、`ui`） |
 | [`cap_eval/ui/`](../cap_eval/ui/) | 本地网页、配置预检、运行进度和归档读取 |
 | [`cap_eval/planning/`](../cap_eval/planning/) | 统一项目结构及兼容转换（`project_config.py`）、Profile 继承（`profiles.py`）、解析与预检（`quickstart.py`）、执行计划和清单锁定（`config.py`） |
-| [`cap_eval/execution/`](../cap_eval/execution/) | 轮次调度（`runner.py`、`trials.py`、`dynamic.py`）、独立验收 Agent（`reviewer.py`）、终端进度渲染（`progress.py`）、外部导入与人工判分（`external.py`） |
-| [`cap_eval/sandbox/`](../cap_eval/sandbox/) | Docker 容器隔离（`command_sandbox.py`）、远端 SSH Docker 与密码复用（`remote_docker.py`、`ssh_password.py`）、设备探测与跨机分卡（`resource_pool.py`）、代理网络与 Windows 作业控制（`sandbox_network.py`、`windows_job.py`） |
+| [`cap_eval/execution/`](../cap_eval/execution/) | 轮次调度（`runner.py`、`trials.py`、`dynamic.py`）、独立验收 Agent（`reviewer.py`）、终端进度渲染（`progress.py`）、外部导入与历史裁决读取（`external.py`） |
+| [`cap_eval/sandbox/`](../cap_eval/sandbox/) | Docker 容器隔离（`command_sandbox.py`）、远端 SSH Docker 与密码复用（`remote_docker.py`、`ssh_password.py`）、设备探测与跨机分卡（`resource_pool.py`）、多机训练和节点凭证（`distributed.py`、`distributed_ssh.py`、`worker_ssh.py`）、代理网络与 Windows 作业控制（`sandbox_network.py`、`windows_job.py`） |
 | [`cap_eval/accounting/`](../cap_eval/accounting/) | 本地 API 代理统计（`metering.py`、`relay_protocols.py`）、11 种原生日志解析（`native_usage.py`、`usage.py`）、官方与 LiteLLM 价目快照及计费引擎（`pricing.py`、`litellm.py`） |
-| [`cap_eval/reporting/`](../cap_eval/reporting/) | 单次评测报告（`report.py`）、跨运行配对对比（`crossrun.py`）、可比性条件检查（`conditions.py`）、统计区间与 pass@k/pass^k（`task_stats.py`） |
+| [`cap_eval/reporting/`](../cap_eval/reporting/) | 单次评测报告（`report.py`、`decision.py`）、AI 报告（`author.py`、`windows_agent.py`）、跨运行配对对比（`crossrun.py`）、可比性条件检查（`conditions.py`）、统计区间与 pass@k/pass^k（`task_stats.py`） |
 | [`cap_eval/adapters/`](../cap_eval/adapters/) | 外部评测适配器契约（`adapter_contract.py`）与 BenchFlow 后端集成（`benchflow_backend.py`） |
 | [`cap_eval/native_harness.py`](../cap_eval/native_harness.py) | Codex / Claude Code 的 Skill 安装、触发检测与订阅凭证定位 |
 | [`cap_eval/storage.py`](../cap_eval/storage.py) | 文件锁定、SHA-256 摘要、原子 JSON/文本读写与快照复制 |

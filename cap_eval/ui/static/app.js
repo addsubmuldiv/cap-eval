@@ -10,6 +10,7 @@
     editMode: "form",
     configBusy: false,
     preflightRequest: 0,
+    preflightPassed: false,
     configAssistantBusy: false,
     configAssistantDraft: null,
     startingJob: false,
@@ -280,7 +281,7 @@
     profileModelsLoading = true;
     renderProfileModelPicker();
     try {
-      profileModelCatalog = await api("/api/model-catalog/codex");
+      profileModelCatalog = await api("/api/model-catalog/codex", { method: "POST" });
     } catch (error) {
       profileModelCatalog = { error: error.message };
     } finally {
@@ -648,6 +649,7 @@
       }) });
       renderProfiles(data);
       selectProfileForEditing(name);
+      markPreflightStale();
       showProfileMessage(`已保存 ${name}。使用该 Profile 的项目将在下次预检或运行时读取新配置。`);
     } catch (error) {
       showProfileMessage(error.message, true);
@@ -700,7 +702,13 @@
   const copyConfig = value => JSON.parse(JSON.stringify(value));
 
   async function loadConfig() {
-    const data = await api("/api/project-config");
+    let data;
+    try {
+      data = await api("/api/project-config");
+    } catch (error) {
+      renderPreflight({ ok: false, issues: [{ field: "配置读取失败", severity: "error", message: error.message }] });
+      throw error;
+    }
     loadConfigIntoEditor(data);
     if (data.config_error) {
       showEditMode("yaml");
@@ -738,6 +746,8 @@
     $("#cfg-reference").value = cfg.reference || "";
     const ver = cfg.verifier;
     const legacy = legacyCompactConfig(cfg);
+    $("#btn-add-candidate").disabled = legacy;
+    if (legacy) $("#candidates-list").textContent = "请在 YAML 源码中编辑此精简配置的候选。";
     const kind = ver?.kind || (legacy && ver && typeof ver === "object" ? "agent" : "script");
     const kindControl = $("#cfg-verifier-kind");
     const targetControl = $("#cfg-verifier-target");
@@ -750,10 +760,10 @@
 
     const defs = cfg.defaults || {};
     $("#cfg-repeats").value = cfg.repeats ?? 1;
-    $("#cfg-timeout").value = defs.timeout_seconds ?? 600;
-    $("#cfg-vtimeout").value = defs.verifier_timeout_seconds ?? 60;
-    $("#cfg-cards").value = defs.cards ?? 0;
-    setSelectValue("#cfg-pricing", cfg.pricing || "official");
+    $("#cfg-timeout").value = defs.timeout_seconds ?? "";
+    $("#cfg-vtimeout").value = defs.verifier_timeout_seconds ?? "";
+    $("#cfg-cards").value = defs.cards ?? "";
+    setSelectValue("#cfg-pricing", cfg.pricing || "");
     $("#cfg-image").value = cfg.image || "";
     renderProjectProfile(cfg.profile || "default");
     state.formValues = Object.fromEntries(configFieldIds.map(id => [id, $("#" + id).value]));
@@ -774,6 +784,22 @@
       profileOptions(catalog?.profiles || {});
     setSelectValue("#cfg-project-profile", value);
     select.disabled = Array.isArray(state.formBase.tasks);
+    renderInheritedSettings();
+  }
+
+  function renderInheritedSettings() {
+    const catalog = state.profileCatalog;
+    const selected = $("#cfg-project-profile").value;
+    const name = selected === "default" ? catalog?.default_profile : selected;
+    const profile = !$("#cfg-project-profile").disabled && catalog?.profiles[name];
+    for (const [field, key] of [["#cfg-timeout", "timeout_seconds"], ["#cfg-vtimeout", "verifier_timeout_seconds"], ["#cfg-cards", "cards"]]) {
+      const inherited = profile?.defaults?.[key];
+      const value = inherited ?? catalog?.budget_defaults?.[key];
+      $(field).placeholder = value == null ? "使用默认值" : `${value}（${inherited == null ? "内置默认" : name}）`;
+    }
+    $("#cfg-image").placeholder = profile?.image ? `${profile.image}（${name}）` : "本机进程";
+    $("#cfg-pricing").options[0].textContent = profile?.pricing
+      ? `继承 ${name}（${profile.pricing}）` : "使用内置默认（official）";
   }
 
   function activeDistributedPool() {
@@ -1070,6 +1096,7 @@
       resetTargetOnKindChange(row.querySelector(".cand-kind"), row.querySelector(".cand-target"), () => updateCandidateTarget(row));
       row.querySelector(".cand-del").addEventListener("click", () => {
         row.remove();
+        markPreflightStale();
         if (!list.querySelector(".cand-row")) renderCandidates([]);
       });
     });
@@ -1198,6 +1225,7 @@
       $("#ctx-config").textContent = res.path;
       if (!preflight) {
         state.preflightRequest += 1;
+        state.preflightPassed = false;
         const pill = $("#preflight-status-pill");
         const body = $("#preflight-body");
         pill.className = "status-pill muted";
@@ -1211,10 +1239,15 @@
         : "预检未通过，可点「仅保存」保留当前配置";
       toast(message, res.saved ? "ok" : "err");
     }
+    return res.saved;
   }
 
   async function configAction(action) {
-    if (state.configBusy || !state.configData) return;
+    if (!state.configData) {
+      toast("配置尚未就绪，请查看预检提示或刷新页面。", "err");
+      return;
+    }
+    if (state.configBusy) return;
     state.configBusy = true;
     const editors = [$("#config-form-view"), $("#config-yaml-view")];
     for (const editor of editors) editor.inert = true;
@@ -1229,11 +1262,25 @@
   }
 
   async function runPreflight() {
-    return requestPreflight(() => api("/api/project-config/check", { method: "POST", body: JSON.stringify({}) }));
+    return requestPreflight(() => api("/api/project-config/check", {
+      method: "POST", body: JSON.stringify(state.configData ? draftPayload() : {}),
+    }));
+  }
+
+  function markPreflightStale() {
+    ++state.preflightRequest;
+    state.preflightPassed = false;
+    const pill = $("#preflight-status-pill");
+    pill.className = "status-pill muted";
+    pill.textContent = "待预检";
+    const body = $("#preflight-body");
+    body.removeAttribute("aria-busy");
+    body.textContent = "配置已修改，请重新预检。";
   }
 
   async function requestPreflight(fetchResult, getCheck = result => result) {
     const request = ++state.preflightRequest;
+    state.preflightPassed = false;
     const pill = $("#preflight-status-pill");
     const body = $("#preflight-body");
     pill.className = "status-pill warn";
@@ -1254,6 +1301,7 @@
   }
 
   function renderPreflight(res, pill = $("#preflight-status-pill"), body = $("#preflight-body")) {
+    if (pill.id === "preflight-status-pill") state.preflightPassed = res.ok === true;
     pill.className = `status-pill ${res.ok ? "pass" : "fail"}`;
     pill.textContent = res.ok ? "预检通过" : "存在问题";
 
@@ -1366,6 +1414,8 @@
       $("#yaml-editor").value = draft.yaml;
       populateFormFromConfig(draft.config, draft.task_editor);
       showEditMode("form");
+      ++state.preflightRequest;
+      $("#preflight-body").removeAttribute("aria-busy");
       renderPreflight(draft.check);
       $("#config-assistant-dialog").close();
       toast("已填入表单，草稿尚未保存");
@@ -1398,8 +1448,13 @@
     renderRunActions();
     try {
       const draft = draftPayload();
-      if (!state.configData.exists || draft.yaml !== state.configData.yaml) {
-        await saveConfig({ preflight: false, draft, notify: false });
+      const changed = !state.configData.exists || draft.yaml !== state.configData.yaml;
+      if (changed) await saveConfig({ draft, notify: false });
+      else if (!state.preflightPassed) await runPreflight();
+      if (!state.preflightPassed) {
+        switchTab("config");
+        toast("预检未通过。请在配置页查看原因，修正后再开跑。", "err");
+        return;
       }
       const started = await api("/api/run", { method: "POST", body: JSON.stringify({ revision: state.configData.revision }) });
       followJob(started, true);
@@ -1459,9 +1514,9 @@
           const hasReport = Boolean(updated.progress?.has_report);
           $("#btn-goto-results").classList.toggle("hidden", !hasReport);
           const autoOpen = job.status === "running" && hasReport && $("#tab-live").classList.contains("active");
-          const refresh = autoOpen ? openFinishedRun(updated.run_id) : loadWorkspace(true);
-          refresh.catch(error => toast(error.message, "err"));
           if (job.status === "running") {
+            const refresh = autoOpen ? openFinishedRun(updated.run_id) : loadWorkspace(true);
+            refresh.catch(error => toast(error.message, "err"));
             const message = updated.status === "done" ? "评测运行完成"
               : updated.exit_code === 2 ? "运行结束，未取得有效验收。请查看异常原因。" : "评测运行出错，请检查日志。";
             toast(message, updated.status === "done" ? "ok" : "err");
@@ -1528,6 +1583,9 @@
         pass: "独立验收通过", fail: "独立验收未通过", infra_error: "评测环境故障",
         verification_error: "验收出错", pending: "待判定",
       }[trial.verdict] : (trial.status === "verifying" ? "正在独立验收" : "");
+      if (trial.status === "resource_timeout") {
+        return [`[${trial.task_id} / ${trial.candidate_id} / #${trial.repeat}] 等待资源超时，未启动新的尝试。可用相同配置和输出目录续跑。`];
+      }
       if (!outcome) return [];
       const reason = trial.reason?.split(/\r?\n/, 1)[0]?.slice(0, 260);
       return [`[${trial.task_id} / ${trial.candidate_id} / #${trial.repeat}] ${outcome}${reason ? ` · ${reason}` : ""}`];
@@ -1555,7 +1613,8 @@
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <span class="mono" style="font-size:12px;font-weight:600;">${esc(t.task_id)}</span>
               ${t.status === "running" ? '<span class="status-pill info live-activity">执行中</span>'
-                : t.status === "verifying" ? '<span class="status-pill info live-activity">验收中</span>' : verdictPill(t.status)}
+                : t.status === "verifying" ? '<span class="status-pill info live-activity">验收中</span>'
+                : t.status === "resource_timeout" ? '<span class="status-pill warn">等待资源超时</span>' : verdictPill(t.status)}
             </div>
             <div class="muted-text mono" style="font-size:11px;">${esc(t.candidate_id)} · round ${t.repeat}</div>
           </div>`)
@@ -1578,10 +1637,25 @@
 
   async function loadRunDetail(runId, keepFilters = false) {
     if (!runId) return;
-    if (state.aiReportRequest?.runId !== runId) renderAiReport(null, null);
+    if (state.runDetail?.id !== runId) {
+      state.runDetail = null;
+      if (!$("#trial-drawer").classList.contains("hidden")) closeDrawer();
+      if (!keepFilters) populateFilterOptions(null, false);
+      renderResults({ report: null });
+      $("#results-matrix-wrap").textContent = `正在读取归档 ${runId}…`;
+    }
     const request = ++state.runDetailRequest;
-    const detail = runId === MOCK_RUN_ID ? MOCK_DETAIL : await api(`/api/runs/${encodeURIComponent(runId)}`);
-    if (request !== state.runDetailRequest) return;
+    let detail;
+    try {
+      detail = runId === MOCK_RUN_ID ? MOCK_DETAIL : await api(`/api/runs/${encodeURIComponent(runId)}`);
+    } catch (error) {
+      if (request !== state.runDetailRequest || state.selectedRunId !== runId) return;
+      state.runDetail = null;
+      renderResults({ report: null });
+      $("#results-matrix-wrap").textContent = `归档 ${runId} 加载失败：${error.message}。可点击刷新重试。`;
+      return;
+    }
+    if (request !== state.runDetailRequest || state.selectedRunId !== runId) return;
     state.runDetail = detail;
     populateFilterOptions(detail.report, keepFilters);
     renderResults(detail);
@@ -1628,7 +1702,7 @@
     const scope = (report.matrix || []).filter(row => !fTask || row.task_id === fTask);
     const cands = (report.candidates || []).filter(candidate => !fCand || candidate.id === fCand).map(candidate => {
       const trials = scope.map(row => row.results?.[candidate.id]);
-      const tokens = trials.map(trial => trial?.usage?.observed_total_tokens).filter(Number.isFinite);
+      const tokens = trials.map(trial => trialTokens(trial?.usage)).filter(Number.isFinite);
       return {
         id: candidate.id,
         planned: scope.length,
@@ -1673,7 +1747,8 @@
         const r = (row.results || {})[cid];
         if (!r || (fVerdict && r.verdict !== fVerdict)) return `<td><span class="muted-text">—</span></td>`;
         const sec = r.timing?.candidate_seconds != null ? `${Number(r.timing.candidate_seconds).toFixed(2)}s` : "";
-        const tok = r.usage?.observed_total_tokens != null ? `${r.usage.observed_total_tokens} tok` : "";
+        const total = trialTokens(r.usage);
+        const tok = total != null ? `${total} tok` : "";
         return `
           <td>
             <button type="button" class="cell-btn" data-task="${esc(row.task_id)}" data-cand="${esc(cid)}" data-rep="${esc(row.repeat)}">
@@ -1696,7 +1771,7 @@
     });
 
     renderSvgChart(cands);
-    renderDetailTable(detail.id, matrix, candIds, fVerdict);
+    renderDetailTable(detail.id, matrix, candIds, fVerdict, report.metric_columns);
   }
 
   async function renderAiReport(runId, reportAgent) {
@@ -1728,6 +1803,25 @@
 
     const reportUrl = `/api/runs/${encodeURIComponent(runId)}`;
     const isCurrent = () => state.aiReportRequest === request && state.selectedRunId === runId;
+    if (reportAgent?.retrying) {
+      const poll = async () => {
+        if (!isCurrent()) return;
+        try {
+          const updated = await api(`${reportUrl}/report-status`, { cache: "no-store" });
+          if (!isCurrent()) return;
+          if (!updated.retrying) {
+            state.runDetail.progress.report_agent = updated;
+            renderAiReport(runId, updated);
+            return;
+          }
+        } catch {
+          if (!isCurrent()) return;
+          status.textContent = "报告状态暂时无法读取，正在重试…";
+        }
+        setTimeout(poll, 1500);
+      };
+      setTimeout(poll, 1500);
+    }
     try {
       let content;
       try {
@@ -1774,9 +1868,6 @@
     const button = $("#btn-retry-report");
     if (!runId || button.disabled) return;
     button.disabled = true;
-    const reportAgent = { state: "running" };
-    state.runDetail.progress = { ...state.runDetail.progress, report_agent: reportAgent };
-    renderAiReport(runId, reportAgent);
     try {
       await api(`/api/runs/${encodeURIComponent(runId)}/retry-report`, { method: "POST" });
     } catch (error) {
@@ -1814,6 +1905,12 @@
     };
   }
 
+  function trialTokens(usage) {
+    const { input, output } = extractTokens(usage);
+    if (input != null || output != null) return (input ?? 0) + (output ?? 0);
+    return usage?.observed_total_tokens ?? (usage?.coverage === "complete" ? 0 : null);
+  }
+
   function extractCost(trial) {
     const pricing = trial.pricing?.estimated;
     if (pricing?.total) return { amounts: pricing.total, partial: false };
@@ -1837,7 +1934,7 @@
     return formatted.join(" / ") || "—";
   }
 
-  function renderDetailTable(runId, matrix, candIds, fVerdict = "") {
+  function renderDetailTable(runId, matrix, candIds, fVerdict = "", metricColumns = []) {
     const rows = [];
     let passCnt = 0, failCnt = 0, otherCnt = 0;
     let candSecSum = 0, candSecCnt = 0;
@@ -1927,6 +2024,7 @@
             <td class="mono" title="${esc(cacheHint)}">${cacheLabel}</td>
             <td class="mono" title="${esc(costHint)}">${esc(costStr)}</td>
             <td class="mono">${retries}</td>
+            ${metricColumns.map(label => `<td class="mono">${esc(Object.hasOwn(r.metric_cells || {}, label) ? r.metric_cells[label] : "—")}</td>`).join("")}
             <td class="muted-text" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(r.reason || "")}">${esc(reason)}</td>
           </tr>`,
         });
@@ -1994,6 +2092,7 @@
             ${sortHeading("cacheRate", "缓存命中率")}
             ${sortHeading("cost", "费用")}
             <th>重试</th>
+            ${metricColumns.map(label => `<th scope="col">${esc(label)}</th>`).join("")}
             <th>失败原因</th>
           </tr>
         </thead>
@@ -2004,7 +2103,7 @@
       button.addEventListener("click", () => {
         const column = button.dataset.sort;
         state.detailSort = { key: column, direction: key === column && direction === "ascending" ? "descending" : "ascending" };
-        renderDetailTable(runId, matrix, candIds, fVerdict);
+        renderDetailTable(runId, matrix, candIds, fVerdict, metricColumns);
         $(`#results-detail-table-wrap [data-sort="${column}"]`).focus({ preventScroll: true });
       });
     });
@@ -2152,6 +2251,10 @@
 
   // ---------- Event Wiring ----------
   function initEvents() {
+    $("#config-form-view").addEventListener("input", event => {
+      if (event.target.id !== "cfg-distributed-task") markPreflightStale();
+    });
+    $("#yaml-editor").addEventListener("input", markPreflightStale);
     $$(".nav-tab").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
 
     $("#mode-form-btn").addEventListener("click", () => configAction(() => switchEditMode("form")));
@@ -2159,6 +2262,7 @@
 
     $("#cfg-tasks-dir").addEventListener("change", refreshDistributedTasks);
     $("#cfg-project-profile").addEventListener("change", renderDistributedPool);
+    $("#cfg-project-profile").addEventListener("change", renderInheritedSettings);
     $("#btn-refresh-distributed-tasks").addEventListener("click", refreshDistributedTasks);
     $("#cfg-distributed-task").addEventListener("change", showDistributedTask);
     $("#cfg-distributed-mode").addEventListener("change", changeDistributedTask);
@@ -2172,6 +2276,7 @@
         let number = 1;
         while (cands.some(candidate => candidate.id === "cand-" + number)) number += 1;
         renderCandidates([...cands, { id: "cand-" + number, kind: "workflow", path: "./workflow.py" }]);
+        markPreflightStale();
       } catch (error) {
         toast(error.message, "err");
       }

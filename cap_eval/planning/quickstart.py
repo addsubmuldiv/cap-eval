@@ -952,8 +952,10 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
                             "or set trusted_local_subscription: true (auto: --trusted-local-subscription).")
             check.issue("credentials", f"Configure {names} and any provider base URL for {meter} on the launch host.{hint}")
             warned.add(meter)
-    if sandbox and all_metered:
+    if sandbox and active_metered:
         for candidate in candidates:
+            if only and candidate["id"] not in only:
+                continue
             if candidate.get("kind") == "workflow" and not candidate["usage"].get("metering"):
                 check.issue("usage", f"{candidate['id']} does not use the model relay. Set usage.metering to collect relay usage.",
                             severity="warning")

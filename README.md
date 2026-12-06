@@ -188,7 +188,7 @@ python -m pip install -e ".[ssh]"
 cap-eval check eval.yaml                                  # 预检配置、机器、镜像、卡数与凭证（加 --json 输出结构化结果）
 cap-eval run eval.yaml -o runs/exp1                       # 运行或断点续跑评测
 cap-eval run eval.yaml --retry-infra -o runs/exp1         # 修复环境或网络问题后，仅重跑故障试验
-cap-eval report runs/exp1 --prices litellm -o runs/re     # 使用其他价格表离线重算报告
+cap-eval report runs/exp1 --standard --prices litellm -o runs/re     # 使用其他价格表离线重算报告
 cap-eval usage claude-code out.jsonl --prices official    # 解析单次原生用量日志并估算费用
 ```
 

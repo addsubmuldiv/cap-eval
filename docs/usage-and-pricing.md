@@ -54,6 +54,8 @@ CapEval 将候选完成任务所消耗的全部模型资源（主 Agent、子 Ag
 | `grok-build` | Grok headless JSON 或 streaming-json 的最终用量 |
 | `pi` | Pi 的 `--mode json` 消息事件 |
 
+本机 Codex 超时或异常退出时，CapEval 会在清理前读取该试次的会话日志。能对应到当前会话、模型和请求 ID 的实测用量会标为 `partial`。完全没有记录的请求无法计入。
+
 > 注意：CLI 会话日志可能包含整场会话的累计值。请确保每次试验使用全新会话，或提供限定在本次试验范围内的逐请求记录。
 
 ---
@@ -116,7 +118,10 @@ CapEval 在创建运行时会将价格表快照锁定写入归档，确保日后
 
 ```sh
 # 用另一份价格快照离线重算报告（输出到新目录，不改原归档）
-cap-eval report runs/baseline --prices litellm -o runs/repriced
+cap-eval report runs/baseline --standard --prices litellm -o runs/repriced
+
+# 只需要 report.json 时，使用 --offline
+cap-eval report runs/baseline --offline --prices litellm -o runs/repriced-json
 
 # 从本地 LiteLLM 价目文件提取指定模型生成轻量快照
 cap-eval freeze-prices model_prices_and_context_window.json \

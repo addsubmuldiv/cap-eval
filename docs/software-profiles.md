@@ -66,6 +66,11 @@ profiles:
     reviewer:
       agent: codex
       model: auto
+    report_agent:
+      runtime: windows
+      agent: codex
+      model: auto
+      credential_mode: subscription
   laptop:
     harness: codex
     model: auto
@@ -75,6 +80,16 @@ profiles:
       agent: codex
       model: auto
 ```
+
+在这个例子中，`team-linux` 在 `ssh://eval-host` 的 Docker 容器里跑候选，使用评测凭证。试次结束后，CapEval 在启动端调用 Windows 上已登录 ChatGPT 的 Codex，用归档结果生成报告。启动端需要能调用 Windows PowerShell 和该用户的 Codex CLI。
+
+要在网页配置相同的组合，打开「管理 Profile」，选择远端 Docker Profile，在「报告生成」选「AI 报告 · 本机 Windows」，报告 CLI 选 Codex，凭证选「Windows 上已登录的 ChatGPT」。报告模型填 `auto` 可使用该 CLI 的默认模型，也可指定订阅支持的模型。点「检查报告环境」核对本机环境，再保存 Profile。若选择报告服务 API Key，则需单独填写报告模型、服务地址和报告密钥。评测 Key 与报告 Key 分别管理。
+
+Windows 报告 Agent 的超时键为 `timeout_seconds`，范围是 1 到 600 秒，默认 180 秒。API 模式要明确指定模型，并在 `provider` 填写 `id`、`protocol`、`base_url` 和独立报告密钥的 `credential_ref`。Codex 使用 `openai_responses`，Claude Code 使用 `anthropic_messages`。容器报告 Agent 的超时键是 `timeout`。
+
+在「多机训练」里为每个节点填写 SSH 地址。使用已保存的密码时，Profile 的 `ssh_credential_ref` 引用与该地址绑定的本机密码。密码登录和密钥登录都读取启动端 SSH 配置中的主机别名和端口。节点池和题目配置示例见[运行环境与分卡](runtime-and-scheduling.md)。
+
+项目也可以单独配置容器报告 Agent。同一项目只能选择一个报告来源，Profile 已配置 `report_agent` 时，请省略项目 YAML 的同名字段。
 
 使用自定义 Profile 时需要注意：
 - **镜像需提前准备好**：`image` 必须已经在目标机器上拉取或构建完成（Dockerfile 可参考 `agent` / `hybrid` 模板）。

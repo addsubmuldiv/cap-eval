@@ -176,11 +176,11 @@ def codex(events: list[dict], settings: dict) -> Measurement:
     return Measurement([row], result is terminal[-1])
 
 
-def codex_session_usage(stdout: Path, codex_home: Path, settings: dict) -> dict | None:
+def codex_session_usage(stdout: Path, codex_home: Path, settings: dict, *, partial=False) -> dict | None:
     """Read measured requests before the isolated Codex home is removed."""
     events, truncated = read_events(stdout)
     thread_id = last_usage(events, "thread.started").get("thread_id")
-    if truncated or not isinstance(thread_id, str):
+    if (truncated and not partial) or not isinstance(thread_id, str):
         return None
     try:
         if str(UUID(thread_id)) != thread_id:
@@ -188,16 +188,15 @@ def codex_session_usage(stdout: Path, codex_home: Path, settings: dict) -> dict 
     except ValueError:
         return None
     session = codex(events, {"model": "unknown-model"})
-    if not session.complete or len(session.observations) != 1:
+    if not partial and (not session.complete or len(session.observations) != 1):
         return None
-    summary = session.observations[0]
     sessions = codex_home / "sessions"
     paths = list(sessions.glob(f"*/*/*/rollout-*-{thread_id}.jsonl"))
     if len(paths) != 1 or not paths[0].resolve().is_relative_to(codex_home.resolve()):
         return None
     rollout, truncated = read_events(paths[0])
     metadata = mapping(last_usage(rollout, "session_meta").get("payload"))
-    if truncated or (metadata.get("id") or metadata.get("session_id")) != thread_id:
+    if (truncated and not partial) or (metadata.get("id") or metadata.get("session_id")) != thread_id:
         return None
     provider = metadata.get("model_provider")
     if "provider" not in settings and isinstance(provider, str) and provider.strip():
@@ -207,19 +206,33 @@ def codex_session_usage(stdout: Path, codex_home: Path, settings: dict) -> dict 
     requests = [mapping(event.get("payload")) for event in rollout if event.get("type") == "token_usage_record"]
     if not requests or any(model_id(req.get("model"), {"model": ""}) in ("", "auto", "unknown-model") for req in requests):
         return None
+    if partial:
+        if any(event.get("thread_id") != thread_id for event in events if event.get("type") == "thread.started"):
+            return None
+        # An interrupted turn has no final total against which to check conflicting receipts.
+        seen = {}
+        for request in requests:
+            identifier = request.get("response_id")
+            if not isinstance(identifier, str) or not identifier:
+                continue
+            receipt = (request.get("model"), request.get("usage"))
+            if identifier in seen and seen[identifier] != receipt:
+                return None
+            seen[identifier] = receipt
     measurement = codex_rollout(rollout, {**settings, "model": "unknown-model"})
     counters = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "reasoning_tokens")
-    for key in counters:
-        total = summary.get(key)
-        values = [sample.get(key) for sample in measurement.observations]
-        if total is not None and (None in values or sum(values) != total):
-            return None
-    if not measurement.complete:
+    if not measurement.observations or (not partial and not measurement.complete):
         return None
+    if not partial:
+        for key in counters:
+            total = session.observations[0].get(key)
+            values = [sample.get(key) for sample in measurement.observations]
+            if total is not None and (None in values or sum(values) != total):
+                return None
     observations = [route_observation(
         {key: value for key, value in sample.items() if key != "raw_usage"} | {"model_source": "codex_session"}, settings,
     ) for sample in measurement.observations]
-    return {**usage_result("codex_rollouts", observations, complete=True),
+    return {**usage_result("codex_rollouts", observations, complete=not partial),
             "session_id": thread_id, "provenance": "native_cli"}
 
 

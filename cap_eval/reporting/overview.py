@@ -32,17 +32,13 @@ def cost_cell(usage):
     return " / ".join(f"{currency} {amount}" for currency, amount in sorted(amounts.items())) + suffix
 
 
-def custom_cells(row, facts):
-    values = row.get("metrics", {})
-    rendered = {}
-    for column in facts["metric_layout"].get(row["task"], []):
-        parts = []
-        for key, style in column["parts"]:
-            value = values.get(key)
-            parts.append((format(value, style.get("format", "g")) + style.get("unit", ""))
-                         if valid_metric(value) else "—")
-        rendered[column["label"]] = " → ".join(parts) if any(part != "—" for part in parts) else "—"
-    return rendered
+def metric_cell(metrics, parts):
+    values = []
+    for key, style in parts:
+        value = metrics.get(key)
+        values.append((format(value, style.get("format", "g")) + style.get("unit", ""))
+                      if valid_metric(value) else "—")
+    return " → ".join(values) if any(value != "—" for value in values) else "—"
 
 
 def overview_values(row, facts):
@@ -60,7 +56,8 @@ def overview_values(row, facts):
         "折算金额": cost_cell(usage),
         "验证打回": measured_cell(row.get("diagnostics", {}).get("review_rejections")),
     }
-    values.update(custom_cells(row, facts))
+    for column in facts["metric_layout"].get(row["task"], []):
+        values[column["label"]] = metric_cell(row.get("metrics", {}), column["parts"])
     return values
 
 

@@ -22,6 +22,8 @@ from ..accounting.usage import CACHE_FIELDS, INPUT_COMPONENTS, TOKEN_FIELDS, dec
 from ..execution.trials import VALID_VERDICTS, Attempt, Slot, read_attempts, slots
 from ..planning.project_config import DEFAULT_AGENT_ID
 
+OUTSIDE_EXECUTION_SCOPE = "未被 --only 选中"
+
 
 def summarize_usage(usage: list[dict], expected: int | None = None) -> dict:
     by_model = {}
@@ -475,6 +477,16 @@ def build_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, e
             if quote := configured_model_estimate(trial.get("usage", {}), prices, requested_models[candidate_id]):
                 trial["reference_pricing"] = quote
     candidates = [candidate_summary(candidate, trials, prices) for candidate in manifest["candidates"]]
+    scope_path = run_dir / "execution-scope.json"
+    if scope_path.is_file():
+        scope = read_json(scope_path)
+        if (isinstance(scope, dict) and scope.get("manifest_fingerprint") == manifest["fingerprint"]
+                and isinstance(scope.get("selected"), list)):
+            for summary in candidates:
+                if summary["id"] not in scope["selected"] and summary["missing_runs"] == summary["planned_runs"]:
+                    summary["outside_execution_scope"] = True
+                    for row in matrix:
+                        row["results"][summary["id"]]["reason"] = OUTSIDE_EXECUTION_SCOPE
     for summary in candidates:
         summary["requested_model"] = summary["requested_model"] or manifest["model"]
     comparisons = []
@@ -816,7 +828,8 @@ def decision_markdown(decision):
               "| --- | ---: |" + (" ---: |" if multi else "") + " ---: |" + (" ---: | ---: |" if show_tokens else "")]
     for r in rows:
         if not r["attempts"]:
-            lines.append(f"| {r['id']} | 未执行（计划 {r['planned']}） |" + (" — |" if multi else "")
+            status = OUTSIDE_EXECUTION_SCOPE if r.get("outside_execution_scope") else f"未执行（计划 {r['planned']}）"
+            lines.append(f"| {r['id']} | {status} |" + (" — |" if multi else "")
                          + " — |" + (" — | — |" if show_tokens else ""))
             continue
         seconds = seconds_text(r["seconds"]) if r["seconds"] is not None else (
@@ -833,7 +846,8 @@ def decision_markdown(decision):
     lines += ["", "**观测总结（各指标独立，不设权重）：**", ""]
     for r in rows:
         if not r["attempts"]:
-            lines.append(f"- **{r['id']}**：尚未执行（计划 {r['planned']} 个试次）。")
+            status = OUTSIDE_EXECUTION_SCOPE if r.get("outside_execution_scope") else f"尚未执行（计划 {r['planned']} 个试次）"
+            lines.append(f"- **{r['id']}**：{status}。")
             continue
         facts = [f"通过试次 {r['passed']}/{r['planned']}，有效验收 {r['valid']} 次"]
         if multi:
@@ -1027,8 +1041,11 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
     for row in candidates:
         unrun = row["missing_runs"] == row["planned_runs"]
         if unrun:
-            lines.append(f"| {row['id']} | 未执行（计划 {row['planned_runs']}） |" + (" — |" if multi else "")
-                         + " — | — | — | — | — | — | — |" + f" {row['missing_runs']} |"
+            outside = row.get("outside_execution_scope")
+            status = OUTSIDE_EXECUTION_SCOPE if outside else f"未执行（计划 {row['planned_runs']}）"
+            missing = "—" if outside else row["missing_runs"]
+            lines.append(f"| {row['id']} | {status} |" + (" — |" if multi else "")
+                         + f" — | — | — | — | — | — | — | {missing} |"
                          + (" — | — | — |" if show_model else ""))
             continue
         line = f"| {row['id']} | {'部分执行' if row['missing_runs'] else '已记录'} |"
@@ -1079,7 +1096,7 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
             verdict = result["verdict"]
             health = delivery(result)
             if verdict == "missing":
-                verdict = "未执行"
+                verdict = result.get("reason") or "未执行"
             if result.get("record"):
                 verdict = f"[{verdict}]({result['record']})"
             detail = ""
@@ -1116,7 +1133,8 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
             stats = row["stability"]
             rate = stats["mean_pass_at_1"]
             if row["missing_runs"] == row["planned_runs"]:
-                lines.append(f"| {row['id']} | 未执行 | — | — | — |")
+                status = OUTSIDE_EXECUTION_SCOPE if row.get("outside_execution_scope") else "未执行"
+                lines.append(f"| {row['id']} | {status} | — | — | — |")
                 continue
             lines.append(f"| {row['id']} | {stats['fully_judged_tasks']}/{row['task_count']} | "
                          f"{percent(rate * 100 if rate is not None else None)} | "
@@ -1195,7 +1213,7 @@ def markdown(report: dict, run_dir: Path | None = None) -> str:
 def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, destination: Path | None = None,
                  exploratory=False, author=None, offline=False, standard_only=False) -> Path:
     from ..planning.report_metrics import report_agent_profile
-    from .author import CONFIG, WINDOWS_AUTHOR_STATUS, write_agent_report, write_windows_agent_report
+    from .author import CONFIG, REPORT_AGENT_STATUS, write_agent_report, write_windows_agent_report
     from .report_files import STANDARD_MARKDOWN, next_report_paths
 
     report = build_report(run_dir, manifest, prices=prices, exploratory=exploratory)
@@ -1216,15 +1234,14 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
         return json_path
     # Keep numbered archives intact, and publish a stable current view.
     latest = destination / "report-latest.md"
-    standard = None
+    standard = markdown(report, run_dir)
+    write_text(destination / STANDARD_MARKDOWN, standard)
     if standard_only:
         author = None
     elif author is None and (run_dir / CONFIG).is_file():
         author = read_json(run_dir / CONFIG)
     windows_author = isinstance(author, dict) and author.get("runtime") == "windows"
     if windows_author:
-        standard = markdown(report, run_dir)
-        write_text(destination / STANDARD_MARKDOWN, standard)
         write_text(latest, standard)
         try:
             authored = write_windows_agent_report(report, destination, report_agent_profile(author), standard)
@@ -1232,22 +1249,22 @@ def write_report(run_dir: Path, manifest: dict, *, prices: dict | None = None, d
             return authored
         except (EvalError, OSError, ValueError) as error:
             print(f"cap-eval: report Agent failed; using standard Markdown: {error}", file=sys.stderr)
-    else:
-        (destination / WINDOWS_AUTHOR_STATUS).unlink(missing_ok=True)
+    elif author is None:
+        (destination / REPORT_AGENT_STATUS).unlink(missing_ok=True)
     if author is not None and not windows_author:
         conclusion = "\n".join(decision_markdown(report["single_run_decision"]))
+        write_json(destination / REPORT_AGENT_STATUS, {"state": "running"})
+        write_text(latest, standard)
         try:
             authored = write_agent_report(report, destination, report_agent_profile(author))
             title, _, body = authored.read_text(encoding="utf-8").rstrip().partition("\n")
             write_text(latest, title + "\n" + conclusion + "\n" + body + "\n")
-            (destination / STANDARD_MARKDOWN).unlink(missing_ok=True)
+            write_json(destination / REPORT_AGENT_STATUS, {"state": "done", "markdown": authored.name})
             return authored
         except (EvalError, OSError, ValueError) as error:
+            write_json(destination / REPORT_AGENT_STATUS, {"state": "fallback", "reason": str(error)})
             print(f"cap-eval: report Agent failed; using standard Markdown: {error}", file=sys.stderr)
     markdown_path, _ = next_report_paths(destination)
-    if standard is None:
-        standard = markdown(report, run_dir)
-        write_text(destination / STANDARD_MARKDOWN, standard)
     write_text(markdown_path, standard)
     write_text(latest, standard)
     return markdown_path

@@ -92,6 +92,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | `entries.<id>.prompt` / `workspace` | 提示词文件和初始工作区路径。新增目录外题目时 `prompt` 必填；`workspace` 可省略 |
 | `entries.<id>.cards` / `timeout_seconds` / `verifier_timeout_seconds` | 覆盖该题默认卡数和超时预算（BenchFlow 题目不允许覆盖 `verifier_timeout_seconds`） |
 | `entries.<id>.verifier` | 单题验收配置，结构与顶层 `verifier` 相同 |
+| `entries.<id>.distributed` | 多机任务同时申请的节点数 `nodes`、每节点设备数 `devices_per_node` 及设备类型 `accelerator`。CPU 任务填 `cpu` 和 0 个设备。见[多机配置](runtime-and-scheduling.md) |
 | `entries.<id>.resources` | 默认 `[]`；共享非空资源名时在静态调度下互斥排队 |
 | `entries.<id>.backend` / `benchflow_target` | 默认 `command`；使用 BenchFlow 时填 `backend: benchflow` 与题包路径 |
 | `entries.<id>.metrics` / `report_columns` | 追加单题指标和报告列；同名重复时报错 |
@@ -141,7 +142,7 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | `usage.billing` / `price_tier` / `cache_write_ttl` | 可省略 | `api` / `subscription` / `gateway`，价格档位与缓存写入 TTL |
 | `metrics` | 可省略 | 业务指标声明（如 `score: higher`），支持 `direction`、`label`、`format`、`unit`、`source` |
 | `report_columns` | 按指标声明 | 自定义总表列，支持 `label`、`metric` 或 `pair`，及 `format` |
-| `report_agent` | 可省略 | 容器 AI 报表使用 Profile 的模型。需指定完整镜像 ID，可选 `agent`（默认 `codex`）、`host`、`timeout`（默认 180 秒） |
+| `report_agent` | 可省略 | 此处配置项目的容器报告 Agent，与 Profile 的 `report_agent` 互斥。Windows 本机报告的独立模型与凭证见[全局环境配置](software-profiles.md#示例团队共享配置)。容器 AI 报表使用 Profile 的模型。需指定完整镜像 ID，可选 `agent`（默认 `codex`）、`host`、`timeout`（默认 180 秒） |
 
 详见 [Token 用量与费用核算](usage-and-pricing.md) 和 [任务指标与总表](configuration.md#任务指标与总表)。
 
@@ -155,6 +156,9 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 
 | 命令或参数 | 类型或默认值 | 用法 |
 | --- | --- | --- |
+| `init DIR [--template NAME]` | 默认 `script` | 创建可运行的示例，可选 `skill`、`agent` 或 `hybrid` |
+| `config init / show / use NAME / check` | 全局 Profile | `show` 和 `check` 可加 `--profile NAME`，`check --json` 输出诊断 |
+| `ui [WORKSPACE]` | 默认当前目录 | 用 `--config`、`--runs-dir` 指定配置和归档目录，`--host`、`--port` 设置监听地址。修改操作需用本机回环地址访问，其他地址只读。`--no-browser` 跳过自动打开网页 |
 | **`run [CONFIG]` / `check [CONFIG]`** | 默认 `./eval.yaml` | 接受 YAML 路径或包含 `eval.yaml` 的项目目录。前者启动或续跑评测，后者检查配置与环境 |
 | **`run/auto -o, --output, --run-dir DIR`** | 默认在配置目录下新建 `runs/` 子目录 | 指定输出目录；复用同一个目录会自动断点续跑 |
 | `run/auto --jobs N` | 默认 `1`（多机分卡默认等于机器数） | 并发槽位数；固定卡组串行跑时请用 `--jobs 1` |
@@ -174,11 +178,21 @@ cap-eval run examples/workflow/parameters/eval.extended.yaml -o runs/parameters
 | 命令 | 位置参数 | 常用选项与默认值 |
 | --- | --- | --- |
 | `report` | 运行目录 | `--prices` 重算价格，`-o/--output` 输出到新目录，`--exploratory` 显示参考差值，`--offline` 只重算 JSON，`--standard` 刷新 JSON 和标准 Markdown（跳过报告 Agent） |
-| `report`（AI 报表） | 运行目录 | `--agent codex\|claude-code` 配合 `--image`、`--model`，可选 `--host`（与 `--offline` 互斥） |
+| `report`（AI 报表） | 运行目录 | `--agent codex\|claude-code` 配合 `--image`、`--model`，可选 `--host`（与 `--offline`、`--standard` 互斥） |
 | `analyze-failures` | 运行目录 | `--image`、`--model` 必填；可选 `--harness`、`--host`、`--limit`（默认 10）、`--timeout`（默认 120 秒） |
 | `compare` | 无 | 重复填写 `--arm LABEL=DIR:CANDIDATE`，可用 `--baseline LABEL` 指定基准；支持 `--prices`、`--exploratory`、`-o` |
 | `usage` | 日志格式、日志文件 | `--provider`、`--model`、`--model-alias REPORTED=ACTUAL`、`--price-tier`、`--cache-write-ttl`、`--billing`、`--partial`、`--prices`、`-o` |
 | `freeze-prices` | LiteLLM 价目文件 | `--model`（可重复）、`--as-of YYYY-MM-DD`、`-o/--output` 必填 |
 | `import` | 运行目录、结果 JSON | 向 `--prepare-only` 建好的目录导入外部运行结果 |
+
+### 启动端环境变量
+
+| 变量 | 用途 |
+| --- | --- |
+| `CAP_EVAL_CONFIG` / `CAP_EVAL_SECRETS_DIR` | 全局 Profile 文件 / 本机保存凭证的目录 |
+| `CAP_EVAL_CODEX_AUTH_FILE` / `CAP_EVAL_CLAUDE_AUTH_FILE` | 可信本机订阅模式下分别指定 Codex 或 Claude Code 的登录凭证文件 |
+| `CAP_EVAL_SSH_KNOWN_HOSTS` | 密码方式连接训练节点时使用的可信 SSH 主机密钥文件 |
+| `CAP_EVAL_BENCHFLOW_BIN` | 指定 BenchFlow CLI 的路径 |
+| `CAP_EVAL_HTTPS_PROXY` | Codex HTTPS 桥接的上游 HTTP 代理地址，URL 不带凭证 |
 
 归档目录结构、指标解读与跨运行对比规则见 [CLI 参考、报告与对比](cli-and-reports.md)，命令占位符与环境变量见 [命令契约](configuration.md#三命令契约占位符与环境变量)。

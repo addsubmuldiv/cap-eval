@@ -19,7 +19,7 @@ from .report_files import next_report_paths
 
 CONFIG = "report-agent.json"
 AUTHOR_RECEIPT = "report-author.json"
-WINDOWS_AUTHOR_STATUS = "report-agent-status.json"
+REPORT_AGENT_STATUS = "report-agent-status.json"
 OVERVIEW = "## 逐试验指标一览"
 MAX_DRAFTS = 3
 MAX_SCRIPT_BYTES = 32 * 1024
@@ -316,7 +316,7 @@ def write_windows_agent_report(report, destination: Path, profile, standard):
         "只总结结果与差异，不推断原因，不复述具体数字，不生成表格、代码或链接。\n"
         + json.dumps(rows, ensure_ascii=False, allow_nan=False)
     )
-    status_path = destination / WINDOWS_AUTHOR_STATUS
+    status_path = destination / REPORT_AGENT_STATUS
     receipt_path = destination / AUTHOR_RECEIPT
     fingerprint = json_digest({"prompt": prompt, "profile": profile, "standard": standard})
     try:

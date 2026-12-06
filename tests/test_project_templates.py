@@ -227,6 +227,18 @@ print(json.dumps({'type':'turn.completed','usage':usage}))
     assert "Wilson" not in crossrun and "## 重复试验" not in crossrun
 
 
+    # Interrupted native CLI: stdout has no final summary, but the bound rollout
+    # still contains an observed request. Never present that as complete usage.
+    fake.write_text(fake.read_text(encoding="utf-8").replace(
+        "print(json.dumps({'type':'turn.completed','usage':usage}))", "raise SystemExit(1)"
+    ), encoding="utf-8")
+    assert main(["run", "-o", "interrupted", "--only", "word-count"]) == 0
+    interrupted = json.loads(Path("interrupted/report.json").read_text(encoding="utf-8"))
+    partial = interrupted["matrix"][0]["results"]["word-count"]["usage"]
+    assert partial["coverage"] == "partial"
+    assert partial["by_model"]["gpt-6.2-sol"]["input_tokens"] == 10
+    assert partial["observations"][0]["model_source"] == "codex_session"
+
 
 def test_manual_template_command_and_new_config_are_rejected(tmp_path):
     target = tmp_path / "eval"

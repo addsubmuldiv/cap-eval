@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import pytest
 
@@ -23,9 +23,11 @@ from cap_eval.ui.server import UIState, make_handler
 
 
 def _req(url: str, method: str = "GET", payload: dict | None = None,
-         *, origin: str | None = None) -> tuple[int, dict | str]:
+         *, origin: str | None = "same-origin") -> tuple[int, dict | str]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
+    if origin == "same-origin":
+        origin = f"http://{urlsplit(url).netloc}" if method in ("PUT", "POST") else None
     if origin is not None:
         headers["Origin"] = origin
     req = Request(url, data=data, headers=headers, method=method)
@@ -66,7 +68,7 @@ def test_ui_end_to_end_flow(tmp_path: Path) -> None:
         assert code == 200 and ws["config_exists"] is True
 
         code, cfg = _req(f"{base}/api/project-config")
-        assert code == 200 and len(cfg["discovered_tasks"]) >= 1
+        assert code == 200 and len(cfg["task_editor"]["tasks"]) >= 1
 
         code, chk = _req(f"{base}/api/project-config/check", method="POST", payload={})
         assert code == 200 and chk["ok"] is True
@@ -100,6 +102,53 @@ def test_ui_end_to_end_flow(tmp_path: Path) -> None:
         assert trial["record"] is not None and trial["record"]["verdict"] in ("pass", "fail")
         assert trial["timing"]["candidate_seconds"] >= 0
         assert trial["timing"]["verifier_seconds"] >= 0
+
+
+def test_run_and_configuration_actions_require_local_origin(tmp_path):
+    project = tmp_path / "demo"
+    init_project(project, template="script")
+    original = (project / "eval.yaml").read_bytes()
+    with _ui_server(project) as base:
+        for method, route in [("POST", "/api/run"), ("PUT", "/api/project-config"), ("PUT", "/api/profiles")]:
+            for origin in (None, "https://example.invalid"):
+                with pytest.raises(HTTPError) as rejected:
+                    _req(base + route, method, {}, origin=origin)
+                assert rejected.value.code == 403
+        assert _req(base + "/api/workspace")[1]["latest_job"] is None
+    assert (project / "eval.yaml").read_bytes() == original
+
+
+def test_resource_wait_timeout_is_visible_without_a_verdict(tmp_path):
+    from cap_eval.ui.server import _scan_trial_progress
+
+    write_json(tmp_path / "manifest.json", {"tasks": [{"id": "t"}], "candidates": [{"id": "c"}], "repeats": 1})
+    write_json(tmp_path / "resource-wait.json", {"blocked": [
+        {"task": "t", "candidate": "c", "repeat": 1, "cards": 8, "reason": "Wait deadline expired."},
+    ]})
+    progress = _scan_trial_progress(tmp_path)
+    assert progress["trials"][0]["status"] == "resource_timeout"
+    assert progress["trials"][0]["verdict"] is None
+    assert progress["counts"]["fail"] == 0
+    assert _scan_trial_progress(tmp_path, running=True)["trials"][0]["status"] == "queued"
+
+
+def test_archive_detail_returns_all_metric_columns_in_markdown_order(tmp_path):
+    run = tmp_path / "runs" / "custom"
+    run.mkdir(parents=True)
+    keys = [f"metric_{i}" for i in range(6)]
+    layout = {"metric_order": keys + ["before", "after"], "metric_display": {"after": {"unit": "s"}},
+              "report_columns": [{"pair": ["before", "after"], "label": "耗时变化", "format": ".2f"}]}
+    report = {"metric_layouts": {"train": layout}, "matrix": [
+        {"task_id": "train", "results": {"raw": {"metrics": {"after": 1.5, keys[-1]: 0}}}},
+    ]}
+    write_json(run / "report.json", report)
+    with _ui_server(tmp_path) as base:
+        _, detail = _req(base + "/api/runs/custom")
+    assert detail["report"]["metric_columns"] == ["耗时变化", *keys]
+    cells = detail["report"]["matrix"][0]["results"]["raw"]["metric_cells"]
+    assert cells["耗时变化"] == "— → 1.50s"
+    assert cells[keys[0]] == "—" and cells[keys[-1]] == "0"
+    assert read_json(run / "report.json") == report
 
 
 def test_ui_discovers_inherited_multinode_and_allows_a_single_node_override(tmp_path):
@@ -197,8 +246,10 @@ def test_worker_passwords_are_local_and_saved_outside_profiles(tmp_path, monkeyp
         assert "secret-test-marker" not in json.dumps(saved)
         assert "secret-test-marker" not in (tmp_path / "profiles.yaml").read_text(encoding="utf-8")
         profile = saved["profiles"]["password-training"]
-        from cap_eval.sandbox.worker_ssh import password_path
+        from cap_eval.sandbox.worker_ssh import SavedWorkerSSH, password_path
         for row in profile["multinode"]["workers"]:
+            options = SavedWorkerSSH(row).host.ssh_options()
+            assert "-F" not in options and "-p" not in options
             path = password_path(row["ssh"], row["ssh_credential_ref"])
             assert path.read_text(encoding="utf-8") == passwords[row["ssh"]]
         _, updated = _req(endpoint, "PUT", {"create": False, "revision": saved["revision"],
@@ -602,6 +653,7 @@ def test_ui_server_starts_with_explicit_key_even_if_a_key_was_saved(tmp_path, mo
 
     class TestServer:
         server_port = 18765
+        server_address = ("127.0.0.1", 18765)
 
         def __init__(self, *_):
             pass
@@ -625,14 +677,14 @@ def test_ui_lists_local_codex_models_and_exposes_retryable_errors(tmp_path, monk
     monkeypatch.setattr(server, "codex_models", lambda workspace: models if workspace == tmp_path else [])
     with _ui_server(tmp_path) as base:
         endpoint = f"{base}/api/model-catalog/codex"
-        assert _req(endpoint) == (200, {"models": models})
+        assert _req(endpoint, "POST") == (200, {"models": models})
 
         def unavailable(workspace):
             raise EvalError("Codex model catalog timed out")
 
         monkeypatch.setattr(server, "codex_models", unavailable)
         with pytest.raises(HTTPError) as unavailable_response:
-            _req(endpoint)
+            _req(endpoint, "POST")
         assert unavailable_response.value.code == 503
         assert json.load(unavailable_response.value)["error"] == "Codex model catalog timed out"
 
@@ -643,3 +695,64 @@ def test_cli_ui_subcommand_parses() -> None:
     assert args.command == "ui"
     assert args.port == 9001
     assert args.no_browser is True
+
+
+def test_invalid_encoding_and_web_run_output_boundary(tmp_path):
+    config = tmp_path / "eval.yaml"
+    config.write_bytes(b"invalid: \xff")
+    with _ui_server(tmp_path) as base:
+        with pytest.raises(HTTPError) as invalid:
+            _req(base + "/api/project-config")
+        assert invalid.value.code == 422 and "UTF-8" in invalid.value.read().decode()
+        with pytest.raises(HTTPError) as outside:
+            _req(base + "/api/run", "POST", {"output_dir": str(tmp_path / "outside")})
+        assert outside.value.code == 400
+        assert not (tmp_path / "outside").exists()
+        assert config.read_bytes() == b"invalid: \xff"
+
+
+def test_report_retry_returns_before_generation_and_reuses_inflight_job(tmp_path, monkeypatch):
+    from cap_eval.storage import run_lock
+    from cap_eval.ui import server
+
+    run = tmp_path / "runs" / "archived"
+    run.mkdir(parents=True)
+    write_json(run / "report.json", {})
+    write_json(run / "report-agent-status.json", {"state": "running"})
+    finish = threading.Event()
+    calls = []
+
+    def generate(*args, **kwargs):
+        calls.append(args)
+        assert finish.wait(timeout=5)
+        write_json(run / "report-agent-status.json", {"state": "done", "markdown": "report-2.md"})
+
+    monkeypatch.setattr(server.subprocess, "run", generate)
+    with _ui_server(tmp_path) as base:
+        endpoint = base + "/api/runs/archived"
+        with pytest.raises(HTTPError) as missing_run:
+            _req(base + "/api/runs/absent/retry-report", "POST", {})
+        assert missing_run.value.code == 404
+        with run_lock(run):
+            assert _req(endpoint + "/report-status")[1]["state"] == "running"
+            with pytest.raises(HTTPError) as in_progress:
+                _req(endpoint + "/retry-report", "POST", {})
+            assert in_progress.value.code == 400 and "生成失败或中断" in in_progress.value.read().decode()
+        assert _req(endpoint)[1]["progress"]["report_agent"]["state"] == "fallback"
+        with pytest.raises(HTTPError) as missing_profile:
+            _req(endpoint + "/retry-report", "POST", {})
+        assert missing_profile.value.code == 400 and "缺少报告 Agent 配置" in missing_profile.value.read().decode()
+        write_json(run / "report-agent.json", {"runtime": "windows", "agent": "codex"})
+        try:
+            for _ in range(2):
+                code, status = _req(endpoint + "/retry-report", "POST", {})
+                assert code == 202 and status["retrying"]
+            assert _req(endpoint + "/report-status")[1]["state"] == "running"
+            assert _req(endpoint)[1]["progress"]["report_agent"]["retrying"]
+        finally:
+            finish.set()
+        for _ in range(100):
+            if _req(endpoint + "/report-status")[1]["state"] == "done":
+                break
+            time.sleep(.02)
+        assert _req(endpoint + "/report-status")[1]["state"] == "done" and len(calls) == 1
