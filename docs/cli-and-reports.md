@@ -2,6 +2,8 @@
 
 # CLI 命令参考、报告解读与跨运行对比
 
+本篇是日常使用 CapEval 的“工具手册”：你可以在这里快速查到所有子命令的用途、本地 Web 界面的操作逻辑、运行归档里每个文件的含义，以及如何解读报告指标和复用历史基线做跨运行对比。
+
 ## 目录
 
 - [一、CLI 子命令一览](#一cli-子命令一览)
@@ -165,7 +167,15 @@ runs/my-eval/
 
 ## 四、复用已有基线与跨运行对比（`compare`）
 
-当基线已经跑完、你只想迭代新版 Workflow 或 Skill 时，无需重跑基线：
+当基线已经跑完、你只想迭代新版 Workflow 或 Skill 时，无需重复花钱重跑基线：只需用 `--only` 单跑新方案，再用 `compare` 把两次归档按题配对对比即可：
+
+```mermaid
+flowchart LR
+    B["历史归档 runs/baseline (raw-agent)"] --> CMP["cap-eval compare (核对题目 / 验收 / 环境指纹)"]
+    N["本次归档 runs/new (--only workflow)"] --> CMP
+    P["统一价格表 (--prices)"] --> CMP
+    CMP --> OUT["comparison.md & comparison.json"]
+```
 
 ```sh
 # 1. 只跑新版候选

@@ -2,7 +2,22 @@
 
 # Token 用量、代理统计与费用核算
 
-CapEval 将候选完成任务所消耗的全部模型资源（主 Agent、子 Agent、Workflow 额外调用、返工与重试）纳入统一账本，并将**独立验收耗时/用量**与**环境故障重跑开销**单独列出，避免统计口径混淆。
+评估一个 Agent 或 Workflow 时，光看“做对了多少题”还不够，更要知道**花了多少 Token 和钱**。
+
+CapEval 会把候选完成任务过程中的全部模型开销（主 Agent、子 Agent、Workflow 额外调用、返工与重试）纳入统一账本，同时将**独立验收开销**和**环境故障重跑开销**单独拆分列账，既不漏算，也不混账。
+
+```mermaid
+flowchart LR
+    S1["宿主机本地代理 (host_relay，推荐)"] --> Norm["统一归一化为 4 类 Token (未缓存输入 / 缓存读 / 缓存写 / 输出)"]
+    S2["11 种 CLI / SDK 原生日志 (native_cli)"] --> Norm
+    S3["候选自报文件 (command_reported)"] --> Norm
+    Norm --> Price["按锁定价格快照计费 (official / litellm / 自定义 JSON)"]
+    Price --> Report["输出实测用量、覆盖度与每次通过成本"]
+```
+
+> **新手先记住两个词**：
+> - **来源（`provenance`）**：告诉读者这笔用量是怎么采到的（宿主机代理实测最可靠，原生日志次之）。
+> - **覆盖度（`coverage`）**：标注这轮用量是否完整（`complete` 完整、`partial` 部分观测、`unknown` 未知）。有缺口时会保留已观测数值并如实标出，绝不拿 0 凑数。
 
 ## 目录
 

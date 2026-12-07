@@ -2,11 +2,11 @@
 
 # 统一项目配置指南
 
-只想跑第一次评测？先看 [README 的快速上手](../README.md)。需要修改自己的业务题库、候选或验收规则时，再读本篇。
+如果你只想先跑通第一次评测，建议先看 [README 的 30 秒快速上手](../README.md#30-秒跑通第一个评测零配置体验)。当你准备接入自己的业务题库、自定义候选或定制验收规则时，再对照本篇编写 `eval.yaml`。
 
-CapEval 对新项目统一使用一种 `eval.yaml` 语法。**候选（`candidates`）、题目（`tasks`）、验收（`verifier`）** 是最核心的三个部分。模型统一在 [全局环境配置（Profile）](software-profiles.md) 中设置，账号、机器和容器等环境参数也可以由 Profile 提供。
+CapEval 对所有新项目统一使用同一套 `eval.yaml` 语法，最核心的只有三块：**候选（`candidates`）、题库（`tasks`）、验收（`verifier`）**。模型、账号、远程机器与容器镜像等环境参数，建议交由 [全局环境配置（Profile）](software-profiles.md) 统一管理，让项目配置保持干净轻量。
 
-如需让 Agent 根据已有业务文件代写或迁移配置，可使用 [cap-eval-config Skill](../skills/cap-eval-config/SKILL.md)。它会核对候选、题目和验收，并在预检后停止，不会擅自开跑。
+> **不想从零手写 YAML？** 可以把 [cap-eval-config Skill](../skills/cap-eval-config/SKILL.md) 交给你的 AI 助手，让它读取你的已有业务文件自动生成或迁移 `eval.yaml`。它会在完成预检后停下来等你确认，不会擅自开跑。
 
 ## 目录
 
@@ -83,12 +83,15 @@ repeats: 3
 
 ### 默认值与覆盖顺序
 
-参数按“**内置默认值 → 全局 Profile → 项目顶层（含 `defaults`）→ 单候选 / 单题设置**”逐级覆盖。其中单题字段的优先级顺序为：
+参数按“**内置默认值 → 全局 Profile → 项目顶层（含 `defaults`）→ 单题设置**”逐级覆盖，越靠后优先级越高：
 
-1. 内置默认值 / 全局 Profile
-2. 项目 `defaults`
-3. 题目目录下的 `task.yaml`
-4. 项目 `tasks.entries.<id>`
+```mermaid
+flowchart LR
+    A["1. 内置默认值"] --> B["2. 全局 Profile"]
+    B --> C["3. 项目 defaults 与顶层字段"]
+    C --> D["4. 题目目录 task.yaml"]
+    D --> E["5. 项目 tasks.entries.<id>"]
+```
 
 大多数参数都是后覆盖前；只有自定义 `metrics` 和 `report_columns` 会合并展示，并在重名时报错提醒。
 

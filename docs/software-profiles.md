@@ -2,9 +2,29 @@
 
 # 全局环境配置（Profile）
 
-为了不用在每个评测项目里重复写模型、账号和机器参数，CapEval 把配置拆成了两层：
-- **全局环境配置（Profile）**：管“**在哪里跑、用哪个模型、怎么鉴权**”。同一份 Profile 可以给多个评测项目共用。
-- **项目配置（`eval.yaml`）**：只管“**测什么方案、跑哪些题、怎么验收**”。
+为了避免在每个评测项目里反复填写模型、账号、镜像和机器地址，CapEval 把配置拆成了清晰的两层：
+
+- **全局环境配置（Profile）**：统一管“**在哪里跑、用哪个模型、怎么鉴权**”，一次配好，多个评测项目共用。
+- **项目配置（`eval.yaml`）**：只聚焦“**测哪些方案、跑哪些题、怎么验收**”，方便提交到代码仓库与团队共享。
+
+```mermaid
+flowchart LR
+    subgraph Global["全局环境层 (~/.cap-eval/config.yaml)"]
+        P1["Profile: local-codex (本机调试)"]
+        P2["Profile: team-linux (远程 Docker / 多机)"]
+    end
+
+    subgraph Projects["项目业务层 (随仓库管理)"]
+        E1["项目 A: eval.yaml (候选 + 题库 + 验收)"]
+        E2["项目 B: eval.yaml (候选 + 题库 + 验收)"]
+    end
+
+    P1 -.->|"cap-eval run --profile local-codex"| E1
+    P2 -.->|"profile: default"| E1
+    P2 -.->|"profile: default"| E2
+```
+
+> **新手提示**：如果只是先跑离线示例，或者直接使用本机已登录的 Codex / Claude Code，**完全可以跳过手动配置 Profile**，框架会自动选用内置的 `local-auto` 环境。
 
 ## 目录
 

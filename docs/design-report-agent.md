@@ -1,6 +1,8 @@
+[← 返回首页](../README.md) · [架构设计](architecture.md) · [全局 Profile](software-profiles.md) · [CLI 与报告](cli-and-reports.md)
+
 # CapEval 报告 Agent 设计
 
-第一阶段已接入 Windows Codex 与 Claude Code。报告模型支持手填，Codex 订阅也可选 `auto`。其余 CLI 与模型目录为后续兼容设计。记录于 2026-12-06。
+> 本文面向希望了解或扩展 **AI 自动报告（Report Agent）** 机制的开发者与进阶用户。第一阶段已接入 Windows Codex 与 Claude Code（报告模型支持手填，Codex 订阅也可选 `auto`），其余 CLI 与模型目录为后续兼容设计。记录于 2026-12-06。
 
 ## 目标与现状
 

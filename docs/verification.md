@@ -2,9 +2,24 @@
 
 # 验收机制指南
 
-在 CapEval 中，**候选程序退出码为 0 不等于任务通过**。所有候选（原生 Agent、Skill、Workflow）完成工作后，都必须经过与候选隔离的独立验收阶段，才能得出 `pass` 或 `fail` 结论。
+在 CapEval 中，**候选程序正常退出（退出码为 0）并不等于任务通过**。所有候选（裸 Agent、Skill、Workflow）完成工作后，都必须经过与候选隔离的**独立验收阶段**，由独立的裁判产出 `pass` 或 `fail` 结论。
 
-> Workflow 内部的自检、Review、修复循环属于“候选执行”的一部分；CapEval 的独立验收面向所有候选统一执行，且最终结论不会回传给候选继续修改。
+```mermaid
+flowchart LR
+    subgraph CandZone["阶段 1: 候选执行区 (可写)"]
+        W1["初始工作区 + prompt.md"] --> C["候选方案 (Skill / Workflow / 裸 Agent)"]
+        C --> W2["交付物工作区"]
+    end
+
+    subgraph VerifyZone["阶段 2: 独立验收区 (只读 / 断网容器)"]
+        W2 -->|"只读挂载"| V["独立验收器 (verify.py / 验收 Agent)"]
+        H["私有测试用例与 rubric (候选不可见)"] --> V
+        V --> R1["pass / fail (有效判决)"]
+        V --> R2["verification_error (验收器异常，不判候选失败)"]
+    end
+```
+
+> **如何区分“Workflow 自检”与“独立验收”？** Workflow 内部自己跑的单测、Review 或修复循环都属于“候选执行”的一部分；CapEval 的独立验收面向所有候选统一执行，且验收结果不会回传给候选继续改作业，确保对比绝对公平。
 
 ## 目录
 

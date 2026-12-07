@@ -2,7 +2,14 @@
 
 # 运行环境、多机与动态分卡
 
-CapEval 会根据你的配置自动选择执行方式，从本机快速试跑平滑过渡到多机多卡并行隔离。
+CapEval 会根据你的配置自动选择合适的运行方式——你可以在笔记本上零依赖快速试跑，也可以无缝切换到单机 Docker 隔离、SSH 多机分卡调度，乃至多节点分布式训练，而**不用改写题库和候选逻辑**。
+
+```mermaid
+flowchart LR
+    L1["1. 本机进程 (无 image)"] -->|"加 image"| L2["2. 单机 Docker (只读验收 + 代理计量)"]
+    L2 -->|"加 machines / cards"| L3["3. SSH 多机自动分卡 (GPU / NPU 资源池)"]
+    L3 -->|"加 multinode / distributed"| L4["4. 多机分布式训练 (capeval-job 协同)"]
+```
 
 ## 目录
 
