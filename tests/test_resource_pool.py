@@ -164,6 +164,13 @@ def test_capacity_is_per_host_and_check_reports_busy_without_blocking(tmp_path, 
     monkeypatch.setattr(remote_docker.RemoteHost, "session", session)
     monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(resource_pool, "probe_host", probe)
+    from cap_eval.sandbox import runtime_defaults
+
+    def inspect(target, include_devices):
+        assert target["_host"].transport in active and not include_devices
+        return target, {"ok": True, "limits": runtime_defaults.resolve(target, 128 << 30)}
+
+    monkeypatch.setattr(runtime_defaults, "inspect_runtime", inspect)
     assert main(["check", str(config), "--json"]) == 1
     payload = json.loads(capsys.readouterr().out)
     assert any("same machine" in issue["message"] for issue in payload["issues"])
@@ -228,11 +235,21 @@ def test_dynamic_runner_prioritizes_larger_trial_and_retries_with_fresh_lease(tm
         return {"status": "exited", "returncode": 0, "duration_seconds": 0.1, "argv": argv}
 
     monkeypatch.setattr(resource_pool, "verify_visible", probe)
+    from cap_eval.sandbox import runtime_defaults
+    monkeypatch.setattr(runtime_defaults, "inspect_runtime", lambda s, **kwargs: (s, {"ok": True}))
     monkeypatch.setattr(command_sandbox, "run_docker_phase", docker)
     run_trials(out, plan, resource_pool=Pool())
     assert chosen == [("ssh://worker-one", 2), ("ssh://worker-two", 2), ("ssh://worker-one", 1)]
     assert released == [("ssh://worker-one", "infra_error"), ("ssh://worker-two", "pass"), ("ssh://worker-one", "pass")]
     records = [read_json(path) for path in out.glob("trials/z-large/*/*/*/record.json")]
+    from cap_eval.reporting.failures import failure
+    from cap_eval.reporting.report import build_report
+    failed = next(r for r in records if r["attempt"] == 1)
+    assert failure(failed)["phase"] == "preflight" and failed["usage"]["requests"] == 0
+    receipt = read_json(next(out.glob("trials/z-large/*/*/attempt-0001/runtime-preflight.json")))
+    assert receipt == {"ok": False, "error": "Device probe failed."}
+    report = build_report(out, plan.manifest)
+    assert report["candidates"][0]["all_attempts"]["infra_attempts"] == 1
     assert {record["attempt"]: record["resource_allocation"]["host"] for record in records} == {
         1: "ssh://worker-one", 2: "ssh://worker-two",
     }

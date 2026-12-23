@@ -528,7 +528,9 @@ def test_local_sandbox_passes_devices_groups_mounts_env_shm_and_init_shell(conte
     cmd = creates[0]
     assert "--shm-size" in cmd and cmd[cmd.index("--shm-size") + 1] == "4g"
     assert "--pids-limit=2048" in cmd
-    assert "/tmp:rw,exec,nosuid,nodev,mode=1777" in cmd
+    tmp = next(item for item in cmd if item.startswith("/tmp:"))
+    assert {"rw", "exec", "nosuid", "nodev", "mode=1777"} <= set(tmp.split(":")[1].split(","))
+    assert "size=" in tmp
     assert [cmd[i + 1] for i, v in enumerate(cmd) if v == "--device"] == ["/dev/nvidia0", "/dev/nvidiactl"]
     assert [cmd[i + 1] for i, v in enumerate(cmd) if v == "--group-add"] == ["2000", "2001"]
     assert mounts(cmd)["/opt/runtime"] == (Path("/opt/runtime"), True)

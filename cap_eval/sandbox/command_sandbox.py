@@ -18,7 +18,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from . import sandbox_network
+from . import sandbox_network, runtime_defaults as policy
 from .distributed import TrainingBrokerError
 from ..native_harness import skill_installation
 from ..accounting.metering import local_metering
@@ -26,7 +26,7 @@ from .remote_docker import RemoteHost, parse_remote_host
 from ..diagnostics import MAX_DIAGNOSTICS, read_candidate_diagnostics
 from ..metrics import checked_verdict_metrics
 from ..storage import EvalError, checked_mode, copy_pinned, read_json, write_json
-from ..accounting.usage import validate_usage
+from ..accounting.usage import HOST_CODEX_SUBSCRIPTION, validate_usage
 
 
 ROOT = "/opt/capeval/entry"
@@ -153,12 +153,17 @@ def apply_init_shell(args: list[str], init_shell: str | None) -> list[str]:
 
 
 def container_limit_flags(sandbox):
-    tmp_mode = "rw,exec" if sandbox.get("tmpfs_exec") else "rw"
-    if size := sandbox.get("_tmpfs_limit"):
+    resolved = sandbox.get("_limits", {})
+    sandbox = {**sandbox, **resolved}
+    tmp_mode = "rw,exec" if sandbox.get("tmpfs_exec") else "rw,noexec" if resolved else "rw"
+    if size := sandbox.get("_tmpfs_limit") or resolved.get("tmp_size"):
         tmp_mode += f",size={size}"
     flags = [f"--pids-limit={sandbox.get('pids_limit', 1024)}",
              "--tmpfs", f"/tmp:{tmp_mode},nosuid,nodev,mode=1777"]
-    if memory := sandbox.get("_memory_limit"):
+    if nofile := resolved.get("nofile_limit"):
+        flags.extend(("--ulimit", f"nofile={nofile}:{nofile}"))
+    if memory := sandbox.get("_memory_limit") or resolved.get("memory_limit"):
+        memory = str(memory)
         flags.extend(("--memory", memory, "--memory-swap", memory))
     if shm_size := sandbox.get("shm_size"):
         flags.extend(("--shm-size", shm_size))
@@ -412,7 +417,8 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
         extra_mounts = list(sandbox.get("mounts", ()))
         if remote is not None and extra_mounts:
             remote.check_mounts(extra_mounts)
-        static_env = dict(sandbox.get("env", {}))
+        sandbox = policy.prepare(sandbox, remote)
+        static_env = {**policy.cache_env(sandbox), **sandbox.get("env", {})}
         init_shell = sandbox.get("init_shell")
         name = f"capeval-{phase}-{uuid4().hex}"
         with ExitStack() as stack:
@@ -441,6 +447,9 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                          and not key.upper().startswith(("ANTHROPIC_", "OPENAI_", "GOOGLE_", "GEMINI_"))}
             forwarded = sorted(inherited)
             settings = (meter or {}) if model_phase else {}
+            host_subscription = settings.get("metering") == HOST_CODEX_SUBSCRIPTION
+            if host_subscription and (phase != "candidate" or (remote is None and sys.platform != "linux")):
+                raise EvalError("Host Codex requires a local Linux or SSH Docker controller.")
             if candidate.get("prompt_stdin") and candidate.get("harness") == "codex" and settings.get("metering") == "openai-relay":
                 env["CAP_EVAL_CODEX_HTTP_RELAY"] = "1"
             remote_dir = stack.enter_context(remote.phase_dir(name)) if remote is not None else None
@@ -457,12 +466,35 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                 network_kwargs["cache_key"] = cache_key
             if remote is not None:
                 network_kwargs.update(remote=remote, remote_dir=remote_dir)
-            mounts, launch_args = network_args(mode, launch_args, stack, context, settings, capture, inherited,
-                                               **network_kwargs)
+            if host_subscription:
+                from .codex_host import host_codex_broker
+                from .codex_host_client import CLIENT, SOCKET
+
+                socket_path = stack.enter_context(host_codex_broker(
+                    name, context, capture, init_shell=init_shell, remote=remote, remote_dir=remote_dir))
+                client = entries / "codex"
+                client.write_text(Path(__file__).with_name("codex_host_client.py").read_text(encoding="utf-8"),
+                                  encoding="utf-8", newline="\n")
+                client.chmod(0o555)
+                if remote:
+                    remote.write_text(f"{remote_dir}/codex", client.read_text(encoding="utf-8"), mode="555")
+                    client = f"{remote_dir}/codex"
+                mounts = bind(socket_path, SOCKET) + bind(client, CLIENT)
+                workspace_alias = context.workspace.resolve().as_posix()
+                if not remote and workspace_alias != WORK:
+                    mounts += bind(context.workspace, workspace_alias, writable=True)
+                launch_args = apply_init_shell(launch_args, f'export PATH="{PurePosixPath(CLIENT).parent}:$PATH"')
+                mode, internet = HOST_CODEX_SUBSCRIPTION, False
+            else:
+                mounts, launch_args = network_args(mode, launch_args, stack, context, settings, capture, inherited,
+                                                   **network_kwargs)
             create = ["create", "--pull=never", "--name", name, "--network", "bridge" if internet else "none", "--read-only",
                       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", f"{uid}:{gid}",
                       *container_limit_flags(sandbox),
-                      "--tmpfs", f"{HOME}:rw,nosuid,nodev,mode=0700,uid={uid},gid={gid}",
+                      *policy.home_flags(sandbox, uid, gid),
+                      *policy.cache_mount(stack, sandbox, uid, gid, remote=remote, remote_dir=remote_dir,
+                                          scratch=directory),
+                      *policy.passwd_flags(stack, sandbox, uid, gid, remote, remote_dir),
                       "--workdir", WORK if phase == "candidate" else "/tmp"]
             if "_lease_token" in sandbox:
                 from .resource_pool import device_flags
@@ -475,6 +507,18 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
                     create += ["--group-add", str(extra_gid)]
             for item in extra_mounts:
                 create += bind(item["source"], item["target"], writable=False)
+            if (group := sandbox.get("_distributed")) is not None:
+                from .distributed import BROKER_PATH, CLIENT_PATH, training_broker
+                endpoint, training_phase = stack.enter_context(training_broker(
+                    group, context, phase, timeout, remote=remote, remote_dir=remote_dir))
+                client = entries / "capeval-job"
+                client.write_text(Path(__file__).with_name("job_client.py").read_text(encoding="utf-8"),
+                                  encoding="utf-8", newline="\n")
+                client.chmod(0o555)
+                if remote:
+                    remote.write_text(f"{remote_dir}/capeval-job", client.read_text(encoding="utf-8"), mode="555")
+                    client = f"{remote_dir}/capeval-job"
+                create += bind(endpoint, BROKER_PATH) + bind(client, CLIENT_PATH)
             stdin = subprocess.DEVNULL
             install = None
             if remote is not None:
@@ -506,14 +550,6 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             else:
                 create += bind(context.workspace, WORK, writable=phase == "candidate") + bind(stage, OUTPUT, writable=True)
                 create += mounts
-                if (group := sandbox.get("_distributed")) is not None:
-                    from .distributed import BROKER_PATH, CLIENT_PATH, training_broker
-                    endpoint, training_phase = stack.enter_context(training_broker(group, context, phase, timeout))
-                    client = entries / "capeval-job"
-                    client.write_text(Path(__file__).with_name("job_client.py").read_text(encoding="utf-8"),
-                                      encoding="utf-8", newline="\n")
-                    client.chmod(0o555)
-                    create += bind(endpoint, BROKER_PATH) + bind(client, CLIENT_PATH)
                 for source, target in files.values():
                     create += bind(source, target)
                 if model_phase:
@@ -593,6 +629,10 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             outcome["isolation"] = {"engine": "docker", "image": image, "network": mode,
                                     "workspace": "read-write" if phase == "candidate" else "read-only",
                                     "home": "per-phase", "filesystem": "explicit-mounts"}
+            if "_limits" in sandbox:
+                outcome["isolation"]["limits"] = sandbox["_limits"]
+                if "_retained_cache" in sandbox:
+                    outcome["isolation"]["retained_cache"] = sandbox["_retained_cache"]
             if remote is not None:
                 outcome["isolation"]["host_mode"] = "ssh"
                 outcome["isolation"]["remote_host_sha256"] = remote.host_digest
@@ -609,8 +649,8 @@ def run_docker_phase(argv, files, context, phase, timeout, *, sandbox, artifact=
             if host:
                 outcome["isolation"]["docker_host"] = host
             if phase == "candidate":
-                outcome["isolation"]["internet"] = "docker-bridge"
-                outcome["isolation"]["web_search"] = "allowed"
+                outcome["isolation"]["internet"] = "docker-bridge" if internet else "none"
+                outcome["isolation"]["web_search"] = "disabled" if host_subscription else "allowed"
                 outcome["isolation"]["forwarded_env"] = forwarded
                 if install is not None:
                     outcome["skill_installation"] = {"harness": context.candidate["harness"], "name": install.name,

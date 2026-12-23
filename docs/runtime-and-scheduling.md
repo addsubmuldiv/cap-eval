@@ -125,7 +125,7 @@ resource_wait_seconds: 300
 
 ### SSH 多机训练
 
-在「管理 Profile」里选择 Docker 和「SSH 多机 Docker」，填写训练镜像和训练机器。每行一台，分别填 SSH 地址和用于训练通信的 IPv4。评测 Agent 容器使用本机 Linux/WSL 的 Docker，模型训练容器由 CapEval 在选中的远程执行机启动。各执行机需准备同一镜像及相应的 GPU/NPU 驱动。
+在「管理 Profile」里选择 Docker 和「SSH 多机 Docker」，填写训练镜像和训练机器。每行一台，分别填 SSH 地址和用于训练通信的 IPv4。[Profile](software-profiles.md) 可选择在 Windows 原生启动 Runner 和 Codex，也可通过 SSH 在远端 Docker 中启动评测容器，模型训练容器由 CapEval 在选中的远程执行机启动。各执行机需准备同一镜像及相应的 GPU/NPU 驱动。
 
 每台训练机器可直接填写 SSH 地址、端口、用户名和密码。Profile 保存机器信息和密码引用，CapEval 将密码单独保存在本机凭证目录。使用密码登录时，控制端需要安装 `cap-eval[ssh]`，并预先核对 SSH 主机密钥。可用 `CAP_EVAL_SSH_KNOWN_HOSTS` 指定控制端信任的 `known_hosts` 文件。已有 SSH 配置或密钥的机器可以选择对应的登录方式。
 

@@ -2,7 +2,8 @@
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+from . import runtime_defaults as policy
 from ipaddress import IPv4Address
 import logging
 import os
@@ -90,8 +91,8 @@ def validate_ssh_pool(pool):
     port = pool.get("rendezvous_port", DEFAULT_PORT)
     if type(port) is not int or not 1024 <= port <= 65535:
         raise EvalError("multinode.rendezvous_port must be an integer between 1024 and 65535")
-    if not isinstance(workers, list) or len(workers) < 2:
-        raise EvalError("List at least two SSH training workers")
+    if not isinstance(workers, list) or not workers:
+        raise EvalError("List at least one SSH training worker")
     ssh_hosts, addresses = set(), set()
     for node in workers:
         if not isinstance(node, dict) or not {"ssh", "train_address"} <= node.keys() or node.keys() - {"ssh", "train_address", "ssh_credential_ref"}:
@@ -130,7 +131,10 @@ def host_for(node, connections=None):
         if remote is None:
             raise EvalError(f"The saved SSH session is not configured for {address}")
         return Host(address, remote)
-    return Host(address, parse_remote_host(address, user_config=True))
+    remote = (connections or {}).get(address)
+    if isinstance(remote, Exception):
+        raise remote
+    return Host(address, remote or parse_remote_host(address, user_config=True))
 
 
 def compatible_cards(cards, vendor, *, free=False, excluded=()):
@@ -321,17 +325,29 @@ class SSHGroup:
 
     def prepare(self, context):
         from .distributed import TrainingPhase
+        def prepare_node(target):
+            _, lease, sandbox = target
+            sandbox["container"] = policy.merge(getattr(self, "runtime_policy", {}), policy.options(sandbox))
+            sandbox.update(policy.prepare(sandbox, lease.host.remote, training=True))
+            verify_visible(lease, sandbox)
+            checked, _ = policy.inspect_runtime(sandbox)
+            sandbox.update(checked)
+
         with ThreadPoolExecutor(max_workers=len(self.selected)) as executor:
-            list(executor.map(lambda target: verify_visible(target[1], target[2]), self.selected))
+            list(executor.map(prepare_node, self.selected))
+        if len(self.selected) == 1:
+            return
         phase = TrainingPhase(self, context, "network-check", 60)
         status = phase.run(["python3", "-I", "-c", PROBE_NETWORK], lambda event: None)
         if status:
             raise EvalError("Training containers could not reach every peer. See distributed.log for the failed address or port.")
 
     @contextmanager
-    def worker_job(self, snapshot, argv, job, deadline):
+    def worker_job(self, snapshot, argv, job, deadline, *, development=False, artifact=None):
         stage = f"capeval-training-{job}"
         confirmed = []
+        recovery = None
+        stack = ExitStack()
         try:
             workers = []
             for index, (node, lease, sandbox) in enumerate(self.selected):
@@ -343,15 +359,26 @@ class SSHGroup:
                 self.save()
                 name = f"capeval-training-{job}-{index}"
                 remote.run(["mkdir", "-p", "-m", "700", f"{path}/output"], timeout=20)
-                remote.upload_path(snapshot, f"{path}/workspace")
+                workspace = f"{path}/workspace"
+                if development and index == 0:
+                    # Lease reconciliation removes the stage, even after a lost SSH connection.
+                    workspace = f"{path}.workspace"
+                    remote.run(["mkdir", "-m", "700", "--", workspace], timeout=20)
+                    recovery = (remote, workspace)
+                remote.upload_path(snapshot, workspace)
                 uid, gid = remote.remote_ids()
                 launch = apply_init_shell(argv, sandbox.get("init_shell"))
-                env = {**sandbox["env"], **worker_env(self.topology(), index, job), "HOME": "/tmp"}
-                args = ["create", "--pull=never", "--name", name, *worker_flags(uid, gid, pids=1024),
-                        "--network", "host", *device_flags(sandbox), *bind(f"{path}/workspace", "/workspace"),
+                env = {**policy.cache_env(sandbox), **sandbox["env"], **worker_env(self.topology(), index, job),
+                       "HOME": "/home/capeval", "TMPDIR": "/tmp"}
+                args = ["create", "--pull=never", "--name", name, *worker_flags(uid, gid, sandbox=sandbox),
+                        *policy.cache_mount(stack, sandbox, uid, gid, remote=remote, remote_dir=path),
+                        *policy.passwd_flags(stack, sandbox, uid, gid, remote, path),
+                        "--network", "host", *device_flags(sandbox),
+                        *bind(workspace, "/workspace", writable=development),
                         *bind(f"{path}/output", "/output", writable=True), *env_flags(env)]
-                if shm := sandbox.get("shm_size"):
-                    args.extend(("--shm-size", shm))
+                if artifact is not None:
+                    remote.upload_path(artifact, f"{path}/artifact")
+                    args.extend(bind(f"{path}/artifact", "/artifact"))
                 for extra in resolve_device_gids(sandbox.get("devices", []), sandbox.get("device_groups", "none"), remote):
                     if extra != gid:
                         args.extend(("--group-add", str(extra)))
@@ -361,10 +388,26 @@ class SSHGroup:
                 create_container(args, name, sandbox["image"], os.environ.copy(), remote=remote, deadline=deadline, lease=lease)
                 confirmed.append((remote, path, name, entry))
                 workers.append(Worker(node["ssh"], name, remote))
-            yield workers
+            try:
+                yield workers
+            except BaseException as exc:
+                if recovery:
+                    _, directory = recovery
+                    recovery = None
+                    message = f"Development workspace retained on {workers[0].name} at {directory}"
+                    LOGGER.error(message)
+                    if isinstance(exc, FAULTS):
+                        raise EvalError(f"{message}: {exc}") from exc
+                raise
         finally:
             # An unacknowledged create stays in the journal for the host's lease fence to reconcile.
-            self.cleanup_job(confirmed, stage)
+            try:
+                self.cleanup_job(confirmed, stage)
+                if recovery:
+                    remote, directory = recovery
+                    remote.run(["rm", "-rf", "--", directory], timeout=30)
+            finally:
+                stack.close()
 
     def cleanup_job(self, prepared, stage):
         def stop(item):

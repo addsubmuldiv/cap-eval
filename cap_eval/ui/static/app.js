@@ -245,7 +245,7 @@
   };
   const profileCommonKeys = [
     "runtime", "credential_mode", "trusted_local_subscription", "harness", "model", "image", "machines", "defaults", "report_agent",
-    "multinode", "resource_wait_seconds",
+    "multinode", "runner_location", "resource_wait_seconds", "resources", "permissions", "cache", "preflight",
   ];
   const reportProviders = {
     codex: [
@@ -314,8 +314,14 @@
   function syncProfileRuntime() {
     const docker = $("#profile-runtime").value === "docker";
     const credentials = $("#profile-credentials");
-    credentials.querySelector('option[value="subscription"]').disabled = docker;
-    if (docker && credentials.value === "subscription") credentials.value = "api";
+    const remoteWorkers = docker && $("#profile-distributed-backend").value === "ssh-docker";
+    $("#profile-runner-field").classList.toggle("hidden", !remoteWorkers);
+    const localRunner = remoteWorkers && $("#profile-runner-location").value === "local";
+    const hostSubscription = localRunner || state.profileCatalog?.profiles?.[$("#profile-edit-target").value]?.usage?.metering === "codex-host-subscription";
+    if (localRunner) credentials.value = "subscription";
+    credentials.disabled = localRunner;
+    credentials.querySelector('option[value="subscription"]').disabled = docker && !hostSubscription;
+    if (docker && !hostSubscription && credentials.value === "subscription") credentials.value = "api";
     $("#profile-docker-options").classList.toggle("hidden", !docker);
     $("#profile-local-options").classList.toggle("hidden", docker || credentials.value !== "auto");
     $("#profile-image").required = docker;
@@ -428,9 +434,15 @@
     $("#profile-runtime").value = profile.runtime || (profile.image ? "docker" : "local");
     $("#profile-credentials").value = profile.credential_mode || "auto";
     $("#profile-trust-subscription").checked = profile.trusted_local_subscription === true;
+    for (const field of document.querySelectorAll("[data-policy]")) {
+      const [group, key] = field.dataset.policy.split(".");
+      field.value = profile[group]?.[key] ?? "";
+    }
+    $("#btn-test-profile").disabled = !name;
     $("#profile-image").value = profile.image || "";
     $("#profile-machines").value = (Array.isArray(profile.machines) ? profile.machines : []).join("\n");
     $("#profile-distributed-backend").value = profile.multinode?.backend || "";
+    $("#profile-runner-location").value = profile.runner_location || "container";
     $("#profile-worker-image").value = profile.multinode?.worker_image || "";
     const pool = profile.multinode;
     $("#profile-workers").value = pool?.backend === "local-docker" ? pool.workers.join("\n") : "";
@@ -473,11 +485,19 @@
       ...(model ? { model } : {}),
     };
     if (fields.runtime === "docker") {
+      for (const field of document.querySelectorAll("[data-policy]")) {
+        const [group, key] = field.dataset.policy.split(".");
+        const value = field.value.trim();
+        if (!value) continue;
+        (fields[group] ??= {})[key] = field.type === "number" ? Number(value)
+          : field.tagName === "SELECT" && key !== "backend" ? value === "true" : value;
+      }
       fields.image = $("#profile-image").value.trim();
       const machines = $("#profile-machines").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
       if (machines.length) fields.machines = machines;
       const pool = readTrainingPool();
       if (pool) fields.multinode = pool;
+      if (pool?.backend === "ssh-docker") fields.runner_location = $("#profile-runner-location").value;
     } else if (fields.credential_mode === "auto") {
       fields.trusted_local_subscription = $("#profile-trust-subscription").checked;
     }
@@ -627,9 +647,9 @@
     if (fields.multinode?.backend === "ssh-docker") {
       const workers = fields.multinode.workers;
       const drafts = trainingWorkerDrafts();
-      if (workers.length < 2 || drafts.some(({ row, worker }) => !workerControl(row, "host").value.trim() ||
+      if (!workers.length || drafts.some(({ row, worker }) => !workerControl(row, "host").value.trim() ||
           !/^\d{1,3}(\.\d{1,3}){3}$/.test(worker.train_address))) {
-        showProfileMessage("请至少配置两台训练机器，并填写每台机器的 SSH 地址和训练网 IPv4。", true);
+        showProfileMessage("请填写训练机器的 SSH 地址和训练网 IPv4。", true);
         return;
       }
       const missing = drafts.find(({ row, needsPassword, password, worker }) => needsPassword &&
@@ -1295,9 +1315,9 @@
     }
   }
 
-  async function runPreflight() {
+  async function runPreflight(probeDevices = false) {
     return requestPreflight(() => api("/api/project-config/check", {
-      method: "POST", body: JSON.stringify(state.configData ? draftPayload() : {}),
+      method: "POST", body: JSON.stringify({ ...(state.configData ? draftPayload() : {}), probe_devices: probeDevices }),
     }));
   }
 
@@ -1335,6 +1355,16 @@
     }
   }
 
+  function runtimeSummary(item) {
+    const limits = item.limits;
+    if (item.skipped) return `${item.host} · 容器检查已关闭`;
+    const parts = [item.host, `共享内存 ${limits.shm_size}`, `文件句柄 ${limits.nofile_limit}`];
+    if (item.devices_deferred) parts.push("设备检查待分配卡后执行");
+    if (item.devices_tested) parts.push(`${item.devices_tested} 卡 BF16${item.devices_tested > 1 ? " 和 AllReduce" : ""} 通过`);
+    if (item.uid_mapped) parts.push("已补齐用户映射");
+    return parts.join(" · ");
+  }
+
   function renderPreflight(res, pill = $("#preflight-status-pill"), body = $("#preflight-body")) {
     if (pill.id === "preflight-status-pill") state.preflightPassed = res.ok === true;
     pill.className = `status-pill ${res.ok ? "pass" : "fail"}`;
@@ -1361,6 +1391,7 @@
     body.innerHTML = `
       ${issuesHtml}
       ${commandProbes}
+      ${(res.runtime_probes || []).map(item => `<div class="field"><label>容器环境</label><div>${esc(runtimeSummary(item))}</div></div>`).join("")}
       <div class="field"><label>Profile</label><div class="mono">${esc(res.profile ?? (res.ok ? "none" : "—"))}</div></div>
       <div class="field"><label>候选 (${cands.length})</label><div>${candsHtml || '<span class="muted-text">无</span>'}</div></div>
       <div class="field"><label>已发现题目 (${tasks.length})</label><div class="mono" style="font-size:12px;">${tasks.map((t) =>
@@ -2345,7 +2376,7 @@
 
     $("#btn-save-config").addEventListener("click", () => configAction(() => saveConfig({ preflight: false })));
     $("#btn-save-check").addEventListener("click", () => configAction(saveConfig));
-    $("#btn-run-check").addEventListener("click", () => configAction(runPreflight));
+    $("#btn-run-check").addEventListener("click", () => configAction(() => runPreflight(true)));
     $("#btn-save-run").addEventListener("click", () => configAction(startEvaluationRun));
     $("#btn-config-assistant").addEventListener("click", openConfigAssistant);
     $("#btn-close-config-assistant").addEventListener("click", () => $("#config-assistant-dialog").close());
@@ -2413,6 +2444,22 @@
       }
     });
 
+    $("#btn-test-profile").addEventListener("click", async event => {
+      const button = event.currentTarget;
+      const name = $("#profile-edit-target").value;
+      button.disabled = true;
+      showProfileMessage("正在检查已保存的 " + name + "…");
+      try {
+        const result = await api("/api/test-profile", { method: "PUT", body: JSON.stringify({name}) });
+        const details = [...result.issues.map(item => item.message),
+          ...result.runtime.map(runtimeSummary)].join(" ");
+        showProfileMessage(name + (result.ok ? " 预检通过 " : " 预检未通过 ") + details, !result.ok);
+      } catch (error) {
+        showProfileMessage(error.message, true);
+      } finally {
+        button.disabled = !$("#profile-edit-target").value;
+      }
+    });
     $("#btn-manage-profiles").addEventListener("click", openProfileEditor);
     $("#btn-close-profiles").addEventListener("click", () => $("#profile-dialog").close());
     $("#profile-api-key-form").addEventListener("submit", saveProfileKey);
@@ -2430,6 +2477,7 @@
       syncProfileModelPicker();
     });
     $("#profile-credentials").addEventListener("change", syncProfileRuntime);
+    $("#profile-runner-location").addEventListener("change", syncProfileRuntime);
     $("#profile-distributed-backend").addEventListener("change", syncProfileRuntime);
     $("#btn-add-ssh-worker").addEventListener("click", () => workerControl(addTrainingWorker(), "host").focus());
     $("#profile-harness").addEventListener("change", syncProfileModelPicker);

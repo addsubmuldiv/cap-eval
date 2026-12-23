@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 from ..sandbox.command_sandbox import IMAGE, apply_init_shell, checked_docker, probe_codex_command, probe_options
 from .config import (Plan, SCHEMA_VERSION, bounded_int, build_plan, command, command_files, command_name, entries,
@@ -23,8 +24,8 @@ from ..native_harness import CODEX_NAMESPACE_ERROR, codex_namespace_denied, code
 from ..accounting.metering import _gateway
 from ..sandbox.remote_docker import parse_remote_host
 from ..sandbox import resource_pool
-from ..storage import EvalError, path_digest, json_digest
-from ..accounting.usage import subscription_gateway, usage_settings
+from ..storage import EvalError, path_digest, json_digest, run_lock
+from ..accounting.usage import HOST_CODEX_SUBSCRIPTION, subscription_gateway, usage_settings
 
 
 COMPACT_FIELDS = LEGACY_COMPACT_FIELDS
@@ -47,6 +48,7 @@ class Check:
     static_targets: list[tuple[dict, object]] = field(default_factory=list)
     static_programs: dict[tuple[str, str], bool] = field(default_factory=dict)
     command_probes: list[dict] = field(default_factory=list)
+    runtime_probes: list[dict] = field(default_factory=list)
 
     def issue(self, key, message, *, severity="error"):
         self.issues.append({"field": key, "severity": severity, "message": str(message)})
@@ -58,7 +60,7 @@ class Check:
 
     def summary(self):
         return {key: getattr(self, key) for key in ("candidates", "tasks", "machines", "issues", "requested_model",
-                                                     "reviewer", "command_probes")}
+                                                     "reviewer", "command_probes", "runtime_probes")}
 
 
 def is_compact(config):
@@ -162,11 +164,12 @@ def harness_choices(requested, usage, label):
     """Explicit format and metering constrain auto selection, not just validation."""
     if not isinstance(requested, str) or requested not in ("auto", *HARNESSES):
         raise EvalError(f"{label}: use auto, codex, or claude-code.")
-    if usage.get("billing") == "subscription" and usage.get("metering") and not subscription_gateway(usage):
+    meter = usage.get("metering")
+    if usage.get("billing") == "subscription" and meter and meter != HOST_CODEX_SUBSCRIPTION and not subscription_gateway(usage):
         raise EvalError(f"{label}: choose subscription billing or API relay metering, not both.")
     candidates = tuple(HARNESSES) if requested == "auto" else (requested,)
     eligible = tuple(kind for kind in candidates if usage.get("format", kind) == kind
-                     and usage.get("metering", HARNESSES[kind][1]) == HARNESSES[kind][1])
+                     and (meter in (None, HARNESSES[kind][1]) or kind == "codex" and meter == HOST_CODEX_SUBSCRIPTION))
     if not eligible:
         raise EvalError(f"{label}: usage format and relay must match the selected harness (codex/openai-relay or claude-code/anthropic-relay).")
     return eligible
@@ -178,6 +181,8 @@ def select_credential_route(available, usage, *, trusted_subscription, frozen_ag
     An archived implicit choice is kept even if its credentials are now absent;
     preflight reports that failure instead of silently changing execution conditions.
     """
+    if usage.get("metering") == HOST_CODEX_SUBSCRIPTION:
+        return "codex", "host-subscription"
     if usage.get("billing") == "subscription" and not usage.get("metering"):
         agent = next((kind for kind in available if subscription_file(kind)), available[0])
         return agent, "subscription"
@@ -290,8 +295,10 @@ def resolve_distributed(config, tasks, sandbox, check, existing, *, dynamic, con
         try:
             if not config.get("multinode"):
                 raise EvalError("Select a Profile with multinode configured")
-            if dynamic or sys.platform != "linux" or not control or control.get("host", "local") != "local" or control.get("devices"):
-                raise EvalError("Multinode training needs a local Linux/WSL Docker controller; use machines: [local] and put the training hosts in multinode.workers")
+            remote = control and control.get("host", "local") != "local"
+            supported = config["multinode"].get("backend") == "ssh-docker" if remote else sys.platform == "linux"
+            if dynamic or not control or control.get("devices") or not supported:
+                raise EvalError("Multinode training requires one Linux Docker controller. For ssh-docker set machines to one SSH address.")
             if task.get("backend") == "benchflow" or task.get("adapter") or config.get("adapter"):
                 raise EvalError("distributed requires CapEval's Docker command runtime")
             frozen = previous.get(task["id"], {}).get("worker_image")
@@ -414,7 +421,7 @@ def resolve_pool(config, check, existing, connections, options, *, tasks=()):
     return {**options, "image": resolved}
 
 
-def resolve_static_runtime(config, tasks, check, existing):
+def resolve_static_runtime(config, tasks, check, existing, *, connections=None):
     """Explicit per-task image/host/device settings, using the same runtime fields.
 
     Static placement and automatic card allocation are mutually exclusive. Both
@@ -434,6 +441,11 @@ def resolve_static_runtime(config, tasks, check, existing):
                 raise EvalError("BenchFlow manages its own runtime; omit CapEval image/host/device settings.")
             overrides = task.pop("_runtime", {})
             options = {**shared, **overrides}
+            if "container" in options:
+                from ..sandbox import runtime_defaults as policy
+                options["container"] = policy.merge(policy.options(shared), policy.options(overrides))
+                for field in policy.LEGACY:
+                    options.pop(field, None)
             if isinstance(shared.get("env"), dict) and isinstance(overrides.get("env"), dict):
                 options["env"] = {**shared["env"], **overrides["env"]}
             if "network" in options:
@@ -452,9 +464,12 @@ def resolve_static_runtime(config, tasks, check, existing):
                         if not Path(mount["source"]).exists():
                             raise EvalError(f"Read-only mount source is not on the execution host: {mount['source']}")
             else:
-                # Static execution uses the same explicit SSH URL as run_docker_phase.
-                # Use the dynamic machines pool for SSH-config aliases or login sessions.
-                remote = parse_remote_host(host, remote_root=sandbox.get("remote_root"), relay_port=sandbox.get("relay_port"))
+                # A fixed controller can also be a worker with a saved login.
+                remote = (connections or {}).get(host)
+                if isinstance(remote, Exception):
+                    raise remote
+                if remote is None:
+                    remote = parse_remote_host(host, remote_root=sandbox.get("remote_root"), relay_port=sandbox.get("relay_port"))
                 resolved = remote.docker(["image", "inspect", "--format", "{{.Id}}", frozen or image])
                 if sandbox.get("mounts"):
                     remote.check_mounts(sandbox["mounts"])
@@ -502,9 +517,12 @@ def docker_program(sandbox, executable, *, remote=None):
     entry, *argv = apply_init_shell(["/bin/sh", "-c", 'command -v "$1"', "capeval", executable],
                                    sandbox.get("init_shell"))
     try:
-        probe = remote.docker if remote is not None else checked_docker
-        probe(["run", "--rm", "--pull=never", "--network", "none", "--read-only",
-               *probe_options(sandbox), "--entrypoint", entry, sandbox["image"], *argv])
+        if remote is not None:
+            host = resource_pool.Host(sandbox["host"], remote)
+            host.probe_container(sandbox["image"], probe_options(sandbox), entry, argv)
+        else:
+            checked_docker(["run", "--rm", "--pull=never", "--network", "none", "--read-only",
+                            *probe_options(sandbox), "--entrypoint", entry, sandbox["image"], *argv])
     except (OSError, EvalError, subprocess.SubprocessError):
         return False
     return True
@@ -527,7 +545,9 @@ def native_template(config, sandbox, check, existing, *, probe_harness=True):
         choices = (frozen,)
     # An excluded candidate still needs a manifest entry. Its frozen harness or
     # profile and usage select the route without requiring its CLI on this host.
-    available = ([kind for kind in choices if check_harness(kind, sandbox, check, all_targets=True)]
+    local_runner = config.get("runner_location") == "local"
+    available = ([kind for kind in choices if (shutil.which(kind) if local_runner else
+                                               check_harness(kind, sandbox, check, all_targets=True))]
                  if probe_harness else choices)
     if not available:
         check.issue("harness", f"Install {' or '.join(choices)} on the execution host or in the selected image.")
@@ -539,13 +559,13 @@ def native_template(config, sandbox, check, existing, *, probe_harness=True):
     prior_codex = [c.get("entry") for c in (existing or {}).get("candidates", []) if c.get("harness") == "codex"]
     frozen_mode = next((mode for entry in prior_codex if (mode := codex_sandbox_mode(entry))), None)
     # For managed Docker, the read-only image and the phase's mounts are the sandbox.
-    codex_mode = frozen_mode or ("danger-full-access" if sandbox else "workspace-write")
+    codex_mode = "workspace-write" if local_runner else frozen_mode or ("danger-full-access" if sandbox else "workspace-write")
     argv = ([binary, "-c", "sandbox_workspace_write.network_access=true", "exec", "--json", "--skip-git-repo-check",
              "--sandbox", codex_mode]
             if harness == "codex" else
             [binary, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
              "--setting-sources", "user", "--strict-mcp-config"])
-    if harness == "codex" and not sandbox:
+    if harness == "codex" and (local_runner or not sandbox):
         preference = "features.prefer_mxc=true"
         # Replay the archived launch arguments when resuming a compact run.
         prefer_mxc = sys.platform == "win32" if existing is None else any(preference in (entry or ()) for entry in prior_codex)
@@ -557,7 +577,9 @@ def native_template(config, sandbox, check, existing, *, probe_harness=True):
     if harness == "codex":
         argv.append("-")
     usage = {"format": harness}
-    if credential_mode == "subscription":
+    if credential_mode == "host-subscription":
+        usage.update(billing="subscription", metering=HOST_CODEX_SUBSCRIPTION)
+    elif credential_mode == "subscription":
         usage["billing"] = "subscription"
     else:
         usage["metering"] = meter
@@ -778,8 +800,7 @@ def resolve_candidates(config, base, template, check, *, specs, unified=False, s
             resolved = native_template(effective, sandbox, check, prior, probe_harness=probe_harness)
             if resolved:
                 harness = resolved["harness"]
-                if settings.get("format", harness) != harness or settings.get("metering", HARNESSES[harness][1]) != HARNESSES[harness][1]:
-                    raise EvalError("Native candidate usage format and relay must match its harness.")
+                harness_choices(harness, settings, "Native candidate")
                 resolved["usage"] = {**settings, **resolved["usage"]}
             native_cache[cache_key] = resolved
         return native_cache[cache_key]
@@ -926,6 +947,17 @@ def inspect_credentials(candidates, config, sandbox, check, only, *, credentials
         if not meter:
             continue
         active_metered = True
+        if meter == HOST_CODEX_SUBSCRIPTION:
+            remote_only = check.static_targets and all(remote for _, remote in check.static_targets)
+            if not sandbox or (sys.platform != "linux" and not remote_only):
+                check.issue("usage", "Use Linux Docker locally or select an SSH Docker controller for host Codex.")
+            if candidate.get("model", config.get("model", "auto")) == "auto":
+                check.issue("model", "Select an explicit model for host Codex subscription.")
+            if credentials and meter not in warned:
+                if not shutil.which("codex") or not subscription_file("codex"):
+                    check.issue("credentials", "Install Codex and sign in on the machine running CapEval.")
+                warned.add(meter)
+            continue
         if credentials and meter not in warned and not relay_ready(meter, route):
             _, names = {"openai-relay": ("openai", "OPENAI_API_KEY"),
                         "anthropic-relay": ("anthropic", "ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"),
@@ -1029,6 +1061,69 @@ def inspect_standard_runtime(check, only=()):
                 check.issue("credentials", f"Set the host API credentials for {candidate['id']} ({meter}).")
 
 
+def probe_leased_runtime(status, target, cards):
+    """Use the same fenced allocation as a trial, without starting a candidate."""
+    from ..sandbox import runtime_defaults as policy
+
+    pool = resource_pool.ResourcePool((status,))
+    # A later check on this machine can reclaim an interrupted probe's durable lease.
+    journal = Path.home() / ".cap-eval" / "probes" / json_digest([status.host.address, status.identity])
+    journal.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with run_lock(journal):
+        pool.bind(journal)
+        if pool.cleanup_errors:
+            raise EvalError("Could not release the previous device probe lease: " + str(pool.cleanup_errors))
+        lease = pool.acquire(cards, deadline=time.monotonic() + 30)
+        try:
+            if lease is None:
+                return None
+            selected = resource_pool.selected_sandbox(target, lease)
+            resource_pool.verify_visible(lease, selected)
+            _, receipt = policy.inspect_runtime(selected)
+            return {**receipt, "card_indices": [card.index for card in lease.cards]}
+        finally:
+            if lease is not None:
+                pool.release(lease, None)
+            if pool.cleanup_errors:
+                raise EvalError("Device probe cleanup pending. Retry the check: " + str(pool.cleanup_errors))
+
+
+def probe_runtime_limits(check, *, probe_devices=False):
+    """Run hardware checks only on an explicit check, never on configuration save."""
+    from ..sandbox import runtime_defaults as policy
+    seen = set()
+    for task in check.plan.manifest["tasks"]:
+        sandbox = task.get("sandbox", {})
+        if not sandbox or not ("container" in sandbox or task.get("cards") or sandbox.get("devices")):
+            continue
+        cards = task.get("cards", 0)
+        settings = policy.options(sandbox).get("preflight", {})
+        requested = settings.get("enabled", True) and (settings.get("accelerator") or settings.get("distributed"))
+        for status in check.hosts or [None]:
+            address = status.host.address if status else sandbox.get("host", "local")
+            remote = status.host.remote if status else next(
+                (r for target, r in check.static_targets if target.get("host") == address), None)
+            key = (address, repr(sandbox), cards)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                target = {**sandbox, "host": address, "_host": remote, "_training": bool(cards)}
+                receipt = None
+                if requested and probe_devices and cards and status and status.capacity() >= cards:
+                    receipt = probe_leased_runtime(status, target, cards)
+                if receipt is None:
+                    _, receipt = policy.inspect_runtime(target, include_devices=False)
+                    if requested:
+                        receipt = {**receipt, "devices_deferred": True}
+                        if probe_devices:
+                            check.issue("container", f"{address}: no eligible device lease for this check. "
+                                        "Device tests deferred until execution.", severity="warning")
+                check.runtime_probes.append({"host": address, "task": task["id"], **receipt})
+            except (OSError, EvalError, ValueError, subprocess.SubprocessError) as exc:
+                check.issue("container", f"{address}: {exc}")
+
+
 def probe_candidate_commands(check, sandbox, candidates, only, *, dynamic):
     commands = dict.fromkeys(
         (entry[0], codex_sandbox_mode(entry) or "read-only")
@@ -1108,7 +1203,7 @@ def check_candidate_subset(check, only):
     return True
 
 
-def preflight(config, base, *, existing=None, only=(), credentials=True, probe_standard=False, connections=None,
+def preflight(config, base, *, existing=None, only=(), credentials=True, probe_standard=False, probe_devices=False, connections=None,
               config_path=None, probe_report=False, profile_name=_UNRESOLVED_PROFILE, task_collection=None):
     check = Check()
     if profile_name is _UNRESOLVED_PROFILE:
@@ -1166,11 +1261,30 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
     tasks = scan_tasks(config, base, check, unified=unified, collection=task_collection)
     specs = candidate_specs(config, check, unified=unified)
     machines_value = config.get("machines", ["local"])
+    # A distributed group schedules its own workers. One explicit SSH machine
+    # is the fixed controller, not another pool of accelerators to reserve.
+    controller = (unified and tasks and all("distributed" in task for task in tasks)
+                  and isinstance(machines_value, list) and len(machines_value) == 1
+                  and str(machines_value[0]).startswith("ssh://") and "host" not in config
+                  and not any("host" in t.get("_runtime", {}) for t in tasks))
+    if controller:
+        config = {**config, "host": machines_value[0], "machines": ["local"]}
+        machines_value = ["local"]
+    local_runner = config.get("runner_location") == "local"
+    if local_runner and not controller:
+        check.issue("machines", "Local Runner needs distributed tasks and one SSH machine for independent verification.")
+        return check
     dynamic = any(task.get("cards") for task in tasks) or machines_value != ["local"]
+    if dynamic:
+        for task in tasks:
+            overrides = task.get("_runtime", {})
+            if overrides and overrides.keys() <= {"container", "shm_size", "pids_limit", "tmpfs_exec"}:
+                task["_limits_override"] = task.pop("_runtime")
     static = unified and (any(key in config for key in STATIC_OPTIONS) or any(t.get("_runtime") for t in tasks))
     image_refs = {}
     if static:
-        sandbox, image_refs = resolve_static_runtime(config, tasks, check, existing)
+        sandbox, image_refs = resolve_static_runtime(config, tasks, check, existing,
+                                                     connections=connections if controller else None)
     else:
         sandbox = resolve_runtime(config, check, existing, connections=connections or {}, dynamic=dynamic, tasks=tasks)
     resolve_distributed(config, tasks, sandbox, check, existing, dynamic=dynamic, connections=connections)
@@ -1213,7 +1327,7 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
     custom_programs = {program for c in candidates if "workflow_input" in c and (not only or c["id"] in only)
                        and (program := workflow_program(c["entry"]))}
     verifier_programs = {program for t in tasks if (program := workflow_program(t.get("verifier")))}
-    if sandbox and not dynamic:
+    if sandbox and not dynamic and not local_runner:
         for program in sorted(custom_programs - {"python3"}):
             if not available(program):
                 check.issue("image", f"Install {program} in the evaluation image for the Workflow command.")
@@ -1234,7 +1348,7 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
                     target["network"] = network
         else:
             sandbox["network"] = network
-        if (probe_standard or probe_report) and not any(issue["severity"] == "error" for issue in check.issues):
+        if not local_runner and (probe_standard or probe_report) and not any(issue["severity"] == "error" for issue in check.issues):
             probe_candidate_commands(check, sandbox, native_candidates, only, dynamic=dynamic)
     if dynamic and check.hosts:
         required = {HARNESSES[c["harness"]][0] for c in candidates if c.get("harness") and
@@ -1268,7 +1382,7 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
             entries(values, name)
         except EvalError as error:
             check.issue(name, error)
-    if unified and "reference" in config:
+    if unified and "reference" in config and allow_native:
         if not isinstance(config["reference"], str) or config["reference"] not in {c["id"] for c in candidates}:
             check.issue("reference", "Reference must be the ID of one of the configured candidates.")
     if any(issue["severity"] == "error" for issue in check.issues):
@@ -1288,9 +1402,20 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
     expanded.setdefault("pricing", "official")
     if sandbox and not static:
         expanded["sandbox"] = sandbox
+        for task in tasks:
+            if override := task.pop("_limits_override", None):
+                from ..sandbox import runtime_defaults as policy
+                try:
+                    updated = policy.merge(policy.options(sandbox), policy.options(override))
+                except EvalError as exc:
+                    check.issue("container", exc)
+                    return check
+                task["sandbox"] = {**{k: v for k, v in sandbox.items() if k not in policy.LEGACY}, "container": updated}
     compact = {"machines": sorted({target.get("host", "local") for target, _ in check.static_targets}) if static else config.get("machines", ["local"])}
     if profile_name:
         compact["profile"] = profile_name
+    if local_runner:
+        compact["runner_location"] = "local"
     if sandbox and not static:
         compact["image_ref"] = config["image"]
     if static:
@@ -1310,6 +1435,8 @@ def preflight(config, base, *, existing=None, only=(), credentials=True, probe_s
             compact["resource_wait_seconds"] = bounded_int(config.get("resource_wait_seconds", 300), "resource_wait_seconds")
         check.plan = build_plan(expanded, base, compact=compact, config_path=config_path)
         describe_task_verifiers(check)
+        if probe_standard:
+            probe_runtime_limits(check, probe_devices=probe_devices)
         if credentials and (probe_standard or probe_report):
             probe_report_agent(check, connections)
     except (OSError, EvalError, ValueError, UnicodeError) as error:

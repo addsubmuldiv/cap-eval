@@ -175,3 +175,89 @@ cap-eval run
 这些凭证保存在启动端用户的文件系统中。清理凭证前先停止使用该 Profile 的运行，再清除对应文件。API Key 需要作废时，到服务商的控制台撤销。项目的 `runs/` 目录独立保存清单、日志和结果。
 
 本机 CLI 复用登录的方式适合可信项目。需要隔离候选和私有验收材料时使用 Docker，模型 API 凭证由宿主机代理使用。
+
+### Windows 本地开发，SSH 容器执行训练和检查
+
+仅对可信的 Workflow 使用本地模式。候选代码以本机用户身份启动，不能把它当成隔离不可信代码的容器。Windows 需要 Python、Git、SSH 和已登录的 Codex CLI，无需 WSL 或 Docker。镜像均在远端，训练镜像需要 Python 3、Git 和训练依赖，无需 Codex、Node.js 或模型服务凭据。
+
+```yaml
+default_profile: windows-ssh
+profiles:
+  windows-ssh:
+    runtime: docker
+    runner_location: local
+    credential_mode: subscription
+    usage: {metering: codex-host-subscription}
+    harness: codex
+    model: gpt-6-sol
+    machines: ["ssh://train-a"]
+    image: evaluation:local
+    multinode:
+      backend: ssh-docker
+      worker_image: training:local
+      workers:
+        - {ssh: "ssh://train-a", train_address: 10.0.0.1}
+      mounts:
+        - {source: /data/models/demo, target: /model, readonly: true}
+```
+
+将机器、镜像和挂载替换为实际值。独立验收用 image 指定的干净容器。Runner 和 Codex CLI 在本地运行。首次命令前上传初始工作区，之后在首节点 /workspace 读写代码、执行 Gate。阶段报告写在本地供 Runner 校验，Gate 执行前同步本地改动，执行后回收仓库外的结构化报告。普通远端命令不触发代码回传。多机启动时按首节点内容更新其余节点，节点私有日志请写到 /output。任务结束后回收首节点文件变化与删除，再进行独立验收。权重保留在远端。同步冲突会中止本次执行，工作区不支持符号链接。
+
+Agent 用 `capeval-job env` 查看拓扑，用 `capeval-job exec -- COMMAND` 在首节点执行，用 `capeval-job run -- COMMAND` 在所有租用节点执行。用 `capeval-job logs` 查看最近输出，用 `capeval-job pull RELATIVE_PATH` 把首节点 /output 下的文件复制到远端 /workspace。多行编辑可以把 UTF-8 脚本通过管道交给 `capeval-job exec --stdin -- python3 -`。工具由 CapEval 绑定本次容器，不接受宿主机或容器名参数。
+
+### 容器模式下使用 Codex 订阅
+
+默认值为 `runner_location: container`。API 模式可在容器内运行 Codex CLI。以下说明适用于订阅模式。
+
+在运行 Docker 的 Linux 机器上启动 CapEval。先在该宿主安装 Codex CLI 并登录 ChatGPT，容器镜像内也要安装支持 `codex exec-server --listen stdio` 的 Codex CLI。选择明确的模型 ID。
+
+```yaml
+default_profile: container-codex-subscription
+profiles:
+  container-codex-subscription:
+    runtime: docker
+    credential_mode: subscription
+    harness: codex
+    model: gpt-6-luna
+    image: your-eval-runtime:local
+    usage:
+      metering: codex-host-subscription
+```
+
+宿主 Codex 持有登录凭证，工具调用由该试次容器内的 exec-server 执行。CapEval 在容器中提供 `codex exec` 和 `codex exec resume` 入口，Workflow 可以从 `PATH` 调用它。容器的模型入口仅接受该次试验的提示、固定模型和会话，验收脚本仍由单独的断网容器运行。用量来自宿主 Codex 的原生日志。也可以在 Windows 上启动 CapEval，通过 machines 指定 SSH Docker 宿主机。
+
+## Docker 容量、目录与预检
+
+训练任务按机器和试次分配资源。Web UI 的 Docker Profile 可以设置资源与容量、权限与缓存、环境预检。保存后点击「测试已保存的运行环境」，或运行 `cap-eval config check --profile qwen4-a2-auto`。单机四卡配置见 [Qwen4 示例](../examples/profiles/qwen4-a2.yaml)。使用示例前请核对镜像、模型与数据挂载。示例的订阅模式需要在已登录 Codex 的 Linux Docker 主机上运行。
+
+```yaml
+profiles:
+  training:
+    runtime: docker
+    image: my-training:latest
+    defaults: {cards: 4}
+    resources:
+      shm_size: auto
+      min_shm: 32g
+      memory_limit: auto
+      tmp_size: auto
+      min_free_disk: 20g
+      cache_size: auto
+      pids_limit: 8192
+      nofile_limit: 1048576
+    permissions:
+      writable_home: true
+      writable_cache: true
+      tmpfs_exec: true
+    cache: {backend: disk, root: auto, cleanup: true}
+    preflight: {enabled: true, filesystem: true, accelerator: true, distributed: true}
+```
+
+- 分配加速卡的容器自动启用资源默认值。普通 Docker 任务可以通过上述任一配置组启用。普通本地进程不使用这些选项。
+- 容量接受正整数形式的 Docker 大小字符串（如 `128g`、`512m`）或 `auto`。自动共享内存上限取 Docker 主机总内存与显式内存上限中较小值的 1/4，最多 128 GiB。临时目录同理，最多 64 GiB。无法取得主机总内存时，以显式内存上限或 4 GiB 为估算基础。自动内存上限不额外限制 Docker。上限不预留物理内存，并发任务仍会竞争内存。
+- `min_shm` 和 `min_free_disk` 是准入要求，默认无额外最低值。前者检查共享内存上限及容器内可用量，后者检查输出盘。对特定模型有已知要求时应显式填写。Qwen4 示例采用此前复验通过的 128 GiB 共享内存配置，并将最低输出盘空间设为 50 GiB。
+- 每个阶段有独立的 HOME 和缓存。默认 `/cache` 位于宿主机临时目录或运行目录下的独立磁盘目录。可通过 `cache.root` 更改容器路径。显式设置的缓存环境变量优先。磁盘模式的 `cache_size` 是最低可用容量，Docker bind mount 不提供单目录硬配额。使用 `backend: tmpfs` 时它是硬上限，自动取内存的 1/8，最多 32 GiB。`cleanup: false` 只允许配合 disk，保留独立目录，后续试次不会复用。只读模型挂载和验收区限制保持不变。
+- `writable_home` 和 `writable_cache` 关闭后停用相应的专用可写挂载。训练任务默认允许在临时目录运行编译产物。开启预检时，如果镜像缺少当前 UID，CapEval 会复制镜像内的 `/etc/passwd` 并补充当前用户，保留原 UID 和 GID。设备预检、开发和独立验收容器都只读挂载这份临时映射，宿主机和镜像不受影响。部分昇腾环境在缺少用户映射时能识别设备，但 HCCL 初始化会报 `ra init failed,return[19]`。
+- 文件系统探测检查写入、容量以及训练所需的临时文件执行权限。运行时在分配设备后再次探测。PyTorch 硬件检查需显式开启，`accelerator` 运行单卡 BF16 矩阵乘法，`distributed` 还在每台主机的多张卡上执行 AllReduce。跨主机网络连通性由多机后端另行检查。探测失败时不启动候选，运行记录标为 `infra_error`。成功试次的 `runtime-preflight.json` 记录实测容量，执行记录中的 `isolation.limits` 记录实际设置。
+- 对按卡数调度的任务，开启硬件检查后，`cap-eval check`、`cap-eval config check`、网页的「检查草稿」和「测试已保存的运行环境」会临时申请空闲卡，检查结束后释放。若暂时无法取得租约，结果会标明设备测试推迟到运行时。自动加载和保存配置不会占卡。正式执行仍会对实际分配的卡重新检查。预检失败时可查看试次目录的 `runtime-preflight.json` 和 `runner-error.log`，修复环境后用原输出目录续跑。
+- 可在 `eval.yaml` 或 `task.yaml` 的 `container` 下覆盖相同分组的单个字段。例如 `container: {resources: {shm_size: 160g}}`。优先级从高到低为任务、项目、Profile、内置默认值。原顶层 `shm_size`、`tmpfs_exec`、`pids_limit` 仍可用，同层优先采用分组字段。任务原有的 `resources` 列表仍表示互斥资源。多机 Worker 继承容器策略，独立配置的 Worker 共享内存优先。

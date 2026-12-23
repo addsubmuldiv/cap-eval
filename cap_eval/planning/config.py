@@ -5,13 +5,14 @@ import posixpath
 import re
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import yaml
 
 from ..accounting.pricing import load_prices, validate_prices
-from ..accounting.usage import subscription_gateway, usage_settings
+from ..accounting.usage import HOST_CODEX_SUBSCRIPTION, subscription_gateway, usage_settings
 from ..native_harness import skill_installation, skill_name
 from ..report_columns import overview_columns
 from ..storage import EvalError, copy_pinned, file_digest, json_digest, path_digest, read_json, write_json
@@ -297,7 +298,7 @@ def normalize_sandbox(sandbox, prefix: Path, *, require_image=True) -> dict:
     allowed_keys = {
         "image", "network", "host", "remote_root", "relay_port",
         "devices", "device_groups", "mounts", "env", "init_shell",
-        "shm_size", "pids_limit", "tmpfs_exec",
+        "shm_size", "pids_limit", "tmpfs_exec", "container",
     }
     if not isinstance(sandbox, dict):
         raise EvalError(f"{prefix} sandbox must be a mapping")
@@ -393,6 +394,10 @@ def normalize_sandbox(sandbox, prefix: Path, *, require_image=True) -> dict:
             normalized["env"] = cleaned_env
     if "init_shell" in sandbox:
         normalized["init_shell"] = nonempty(sandbox["init_shell"], f"{prefix} sandbox.init_shell")
+    if "container" in sandbox:
+        from ..sandbox.runtime_defaults import options, LEGACY
+        normalized["container"] = options(sandbox)
+        sandbox = {k: v for k, v in sandbox.items() if k not in LEGACY}
     if "shm_size" in sandbox:
         size = sandbox["shm_size"]
         if not isinstance(size, str) or not re.fullmatch(r"[1-9][0-9]*[bkmgBKMG]?", size):
@@ -406,8 +411,7 @@ def normalize_sandbox(sandbox, prefix: Path, *, require_image=True) -> dict:
     if "tmpfs_exec" in sandbox:
         if type(sandbox["tmpfs_exec"]) is not bool:
             raise EvalError(f"{prefix} sandbox.tmpfs_exec must be a boolean")
-        if sandbox["tmpfs_exec"]:
-            normalized["tmpfs_exec"] = True
+        normalized["tmpfs_exec"] = sandbox["tmpfs_exec"]
     return normalized
 
 
@@ -543,6 +547,10 @@ def validate_candidate_usage(usage, candidate_id, *, benchflow=False, subscripti
         return
     if benchflow:
         raise EvalError(f"{candidate_id}: BenchFlow uses native metering; omit usage.metering (CapEval API relay is not supported).")
+    if usage["metering"] == HOST_CODEX_SUBSCRIPTION:
+        if subscription or usage.get("billing") != "subscription" or usage.get("format", "codex") != "codex":
+            raise EvalError(f"{candidate_id}: host Codex execution requires Codex subscription billing.")
+        return
     if subscription or (usage.get("billing") == "subscription" and not subscription_gateway(usage)):
         raise EvalError(f"{candidate_id}: choose subscription billing or API relay metering, not both.")
 
@@ -773,4 +781,12 @@ def prepare_run(plan: Plan, run_dir: Path) -> None:
                 (staged / destination).mkdir(parents=True)
             else:
                 copy_pinned(source, staged / destination, digest)
-        staged.rename(inputs)
+        # A Windows indexer can briefly hold a just-written file open.
+        for attempt in range(6):
+            try:
+                staged.rename(inputs)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32) or inputs.exists() or attempt == 5:
+                    raise
+                time.sleep(0.02 * (2 ** attempt))

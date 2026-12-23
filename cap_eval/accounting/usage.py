@@ -17,7 +17,8 @@ CACHE_FIELDS = ("measured_input_tokens", "read_input_tokens")
 INPUT_COMPONENTS = ("uncached_input_tokens", "cache_read_input_tokens", "cache_write_input_tokens")
 TOKEN_COMPONENTS = (*INPUT_COMPONENTS, "output_tokens")
 AMOUNT_KINDS = ("client_estimate", "provider_reported", "reported_unspecified", "billed", "credits")
-RELAY_MODES = ("anthropic-relay", "openai-relay", "gemini-relay")
+HOST_CODEX_SUBSCRIPTION = "codex-host-subscription"
+RELAY_MODES = ("anthropic-relay", "openai-relay", "gemini-relay", HOST_CODEX_SUBSCRIPTION)
 
 
 def count(value) -> int | None:

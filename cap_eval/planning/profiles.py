@@ -8,11 +8,12 @@ import re
 
 import yaml
 
-from ..accounting.usage import subscription_gateway, usage_settings
+from ..accounting.usage import HOST_CODEX_SUBSCRIPTION, subscription_gateway, usage_settings
+from ..sandbox import runtime_defaults as runtime_policy
 from ..storage import EvalError, run_lock, write_text
 from .config import SAFE_ID, load_mapping
 
-PROFILE_FIELDS = {"harness", "model", "runtime", "credential_mode", "trusted_local_subscription", "machines", "image",
+PROFILE_FIELDS = {*runtime_policy.GROUPS, "harness", "model", "runtime", "runner_location", "credential_mode", "trusted_local_subscription", "machines", "image",
                   "mounts", "env", "init_shell", "shm_size", "pids_limit", "tmpfs_exec", "usage", "pricing", "defaults",
                   "resource_wait_seconds", "cache_policy", "reviewer", "report_agent", "multinode"}
 REVIEWER_FIELDS = {"agent", "model", "runtime", "usage", "credential_mode"}
@@ -63,12 +64,24 @@ def validate_profile(profile, name):
     runtime = p.get("runtime", "docker" if p.get("image") else "local")
     if runtime not in ("local", "docker"):
         raise EvalError(f"{name}.runtime must be local or docker")
+    if p.keys() & set(runtime_policy.GROUPS):
+        if runtime != "docker":
+            raise EvalError(f"{name}: container settings require Docker")
+        runtime_policy.options(p, profile=True)
     mode = mode_value(p.get("credential_mode", "auto"), f"{name}.credential_mode")
     if runtime == "docker" and (not isinstance(p.get("image"), str) or not p["image"].strip()):
         raise EvalError(f"{name}: Docker runtime requires image")
     if runtime == "local" and (p.get("image") or p.get("machines", ["local"]) != ["local"]):
         raise EvalError(f"{name}: local runtime cannot declare image or remote machines")
-    if runtime == "docker" and (mode == "subscription" or p.get("trusted_local_subscription")):
+    host_subscription = isinstance(p.get("usage"), dict) and p["usage"].get("metering") == HOST_CODEX_SUBSCRIPTION
+    if p.get("runner_location", "container") not in ("container", "local"):
+        raise EvalError(f"{name}.runner_location must be local or container")
+    if p.get("runner_location") == "local" and (
+            not host_subscription or p.get("multinode", {}).get("backend") != "ssh-docker"):
+        raise EvalError(f"{name}: local Runner requires host Codex subscription and SSH Docker workers")
+    if host_subscription and (runtime != "docker" or mode != "subscription"):
+        raise EvalError(f"{name}: {HOST_CODEX_SUBSCRIPTION} requires Docker and credential_mode: subscription")
+    if runtime == "docker" and (p.get("trusted_local_subscription") or mode == "subscription" and not host_subscription):
         raise EvalError(f"{name}: subscription reuse is only allowed in trusted local mode")
     if "trusted_local_subscription" in p and type(p["trusted_local_subscription"]) is not bool:
         raise EvalError(f"{name}.trusted_local_subscription must be boolean")
@@ -150,7 +163,7 @@ def selected_profile(data, selected):
 def apply_credential(target, mode):
     usage = dict(target.get("usage", {}))
     if mode == "subscription":
-        if usage.get("metering") or usage.get("billing") not in (None, "subscription"):
+        if usage.get("metering") not in (None, HOST_CODEX_SUBSCRIPTION) or usage.get("billing") not in (None, "subscription"):
             raise EvalError("Subscription profile conflicts with API metering/billing")
         usage["billing"] = "subscription"
     elif mode == "api":
@@ -209,7 +222,10 @@ def merge_config(project, override=None, *, path=None, task_collection=None, bas
     runtime = profile.pop("runtime", "docker" if profile.get("image") else "local")
     mode = profile.pop("credential_mode", "auto")
     reviewer = profile.pop("reviewer", {})
-    reviewer_mode = reviewer.pop("credential_mode", mode)
+    host_subscription = profile.get("usage", {}).get("metering") == HOST_CODEX_SUBSCRIPTION
+    reviewer_mode = reviewer.pop("credential_mode", "api" if host_subscription else mode)
+    if host_subscription:
+        apply_credential(profile, mode)
     # An explicitly supplied image is a project-level switch to Docker, including
     # for legacy projects. Do not carry local subscription settings into it.
     if unified and task_collection is None:
@@ -240,6 +256,13 @@ def merge_config(project, override=None, *, path=None, task_collection=None, bas
                 and not subscription_gateway(native_defaults["usage"])):
             native_defaults["usage"].pop("billing")
         apply_credential(native_defaults, mode)
+    if defaults.keys() & set(runtime_policy.GROUPS) or "container" in business:
+        policy = runtime_policy.merge(runtime_policy.options(defaults, profile=True), runtime_policy.options(business))
+        for key in (*runtime_policy.GROUPS, *runtime_policy.LEGACY):
+            defaults.pop(key, None)
+        for key in runtime_policy.LEGACY:
+            business.pop(key, None)
+        business["container"] = policy
     merged = {**defaults, **business}
     for field in ("defaults", "usage", "env"):
         if field in business and isinstance(business[field], dict) and isinstance(defaults.get(field), dict):

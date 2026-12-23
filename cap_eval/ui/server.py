@@ -61,7 +61,7 @@ ENV_KEY_NAMES = (
 OPENAI_KEY_MAX_LENGTH = 512
 PROFILE_FORM_FIELDS = {
     "harness", "model", "runtime", "credential_mode", "trusted_local_subscription", "image", "machines", "defaults", "report_agent",
-    "multinode", "resource_wait_seconds",
+    "multinode", "runner_location", "resource_wait_seconds", "resources", "permissions", "cache", "preflight",
 }
 TRIAL_LOG_STREAMS = (
     ("distributed.log", "分布式训练"),
@@ -527,7 +527,7 @@ def _archived_file(directory: Path, name: str) -> Path | None:
     return None
 
 
-def _run_preflight(config_path: Path, profile: str | None = None) -> dict:
+def _run_preflight(config_path: Path, profile: str | None = None, probe_devices=False) -> dict:
     from ..cli import machine_connections
 
     try:
@@ -537,6 +537,7 @@ def _run_preflight(config_path: Path, profile: str | None = None) -> dict:
                 config,
                 config_path.parent,
                 probe_standard=True,
+                probe_devices=probe_devices,
                 config_path=config_path,
                 connections=machine_connections(config, stack, interactive=False),
                 profile_name=name,
@@ -614,6 +615,8 @@ def _profile_draft(body: dict, name: str) -> dict:
     extras = _parse_config(extra_yaml) if extra_yaml.strip() else {}
     if overlap := extras.keys() & PROFILE_FORM_FIELDS:
         raise EvalError(f"请在表单中修改这些字段：{', '.join(sorted(overlap))}")
+    if common.get("runner_location") == "local" and "usage" not in extras:
+        extras["usage"] = {"metering": "codex-host-subscription"}
     profile = validate_profile({**common, **extras}, name)
     if "model" in profile:
         nonempty(profile["model"], f"{name}.model")
@@ -1057,6 +1060,14 @@ def make_handler(state: UIState):
                     })
                     return
 
+                if path == "/api/test-profile":
+                    from ..cli import profile_preflight, check_passed
+                    name = str(body.get("name", ""))
+                    validate_profile_name(name)
+                    result = profile_preflight(name, software_config_path(), interactive=False)
+                    self._send_json({"ok": check_passed(result), "issues": result.issues, "runtime": result.runtime_probes})
+                    return
+
                 if path == "/api/profiles":
                     if "default_profile" in body:
                         name = use_profile(str(body["default_profile"]))
@@ -1148,12 +1159,13 @@ def make_handler(state: UIState):
                     self._send_json(_task_editor_data(config, state.config_path.parent))
                     return
                 if path == "/api/project-config/check":
+                    probe_devices = body.get("probe_devices") is True
                     if "config" in body or "yaml" in body:
                         text, _ = _config_draft(body)
                         with _draft_file(state.config_path, text) as draft:
-                            result = _run_preflight(draft, body.get("profile"))
+                            result = _run_preflight(draft, body.get("profile"), probe_devices)
                     else:
-                        result = _run_preflight(state.config_path, body.get("profile"))
+                        result = _run_preflight(state.config_path, body.get("profile"), probe_devices)
                     self._send_json(result)
                     return
 

@@ -1,0 +1,63 @@
+default_profile: qwen4-a2-auto
+profiles:
+  qwen4-a2-auto:
+    runtime: docker
+    credential_mode: subscription
+    harness: codex
+    model: gpt-6-luna
+    image: local/capeval-qwen4-torchturbo:20261209
+    machines:
+    - local
+    usage:
+      metering: codex-host-subscription
+    defaults:
+      cards: 4
+      timeout_seconds: 11100
+      verifier_timeout_seconds: 5400
+    resource_wait_seconds: 1200
+    env:
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      NGRAM_EMBEDDING_CPU_OFFLOAD: '1'
+      HCCL_CONNECT_TIMEOUT: '300'
+      HCCL_EXEC_TIMEOUT: '600'
+      HCCL_SOCKET_IFNAME: lo
+      GLOO_SOCKET_IFNAME: lo
+    init_shell: source /usr/local/Ascend/ascend-toolkit/set_env.sh
+    mounts:
+    - source: /usr/local/Ascend/driver
+      target: /usr/local/Ascend/driver
+    - source: /usr/local/Ascend/firmware
+      target: /usr/local/Ascend/firmware
+    - source: /usr/local/bin/npu-smi
+      target: /usr/local/sbin/npu-smi
+    - source: /etc/ascend_install.info
+      target: /etc/ascend_install.info
+    - source: /srv/models/Qwen4-35B-A3B
+      target: /models/Qwen4-35B-A3B
+    - source: /srv/capeval/public
+      target: /bench-data
+    resources:
+      shm_size: auto
+      min_shm: 128g
+      memory_limit: auto
+      tmp_size: auto
+      cache_size: auto
+      min_free_disk: 50g
+      pids_limit: 8192
+      nofile_limit: 1048576
+    permissions:
+      tmpfs_exec: true
+      writable_cache: true
+      writable_home: true
+    cache:
+      backend: disk
+      root: auto
+      cleanup: true
+    preflight:
+      enabled: true
+      filesystem: true
+      accelerator: true
+      distributed: true

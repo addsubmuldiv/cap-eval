@@ -464,6 +464,58 @@
             <textarea id="profile-machines" class="text-area mono" rows="2" placeholder="local&#10;ssh://eval-host" aria-describedby="profile-machines-help"></textarea>
             <span id="profile-machines-help" class="muted-text">每行一台，留空使用本机。</span>
           </div>
+          <details class="profile-full"><summary>资源与容量 · 留空自动配置</summary>
+            <div class="profile-fields">
+              <div class="field"><label for="profile-resources-shm-size">共享内存上限</label>
+                <input id="profile-resources-shm-size" data-policy="resources.shm_size" type="text" class="text-input mono" placeholder="自动，最高 128g"></div>
+              <div class="field"><label for="profile-resources-min-shm">最低共享内存</label>
+                <input id="profile-resources-min-shm" data-policy="resources.min_shm" type="text" class="text-input mono" placeholder="例如 128g"></div>
+              <div class="field"><label for="profile-resources-memory-limit">内存上限</label>
+                <input id="profile-resources-memory-limit" data-policy="resources.memory_limit" type="text" class="text-input mono" placeholder="自动，不额外限制"></div>
+              <div class="field"><label for="profile-resources-tmp-size">临时目录上限</label>
+                <input id="profile-resources-tmp-size" data-policy="resources.tmp_size" type="text" class="text-input mono" placeholder="自动，最高 64g"></div>
+              <div class="field"><label for="profile-resources-cache-size">磁盘缓存最低可用空间或内存缓存上限</label>
+                <input id="profile-resources-cache-size" data-policy="resources.cache_size" type="text" class="text-input mono" placeholder="auto"></div>
+              <div class="field"><label for="profile-resources-min-free-disk">输出盘最低可用空间</label>
+                <input id="profile-resources-min-free-disk" data-policy="resources.min_free_disk" type="text" class="text-input mono" placeholder="例如 50g"></div>
+              <div class="field"><label for="profile-resources-pids-limit">进程数上限</label>
+                <input id="profile-resources-pids-limit" data-policy="resources.pids_limit" type="number" class="text-input mono" placeholder="8192"></div>
+              <div class="field"><label for="profile-resources-nofile-limit">文件句柄上限</label>
+                <input id="profile-resources-nofile-limit" data-policy="resources.nofile_limit" type="number" class="text-input mono" placeholder="1048576"></div>
+            </div>
+          </details>
+          <details class="profile-full"><summary>权限与缓存 · 留空自动配置</summary>
+            <div class="profile-fields">
+              <div class="field"><label for="profile-permissions-tmpfs-exec">允许临时目录执行程序</label>
+                <select id="profile-permissions-tmpfs-exec" data-policy="permissions.tmpfs_exec" class="select-input"><option value="">自动</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+              <div class="field"><label for="profile-permissions-writable-cache">独立可写缓存</label>
+                <select id="profile-permissions-writable-cache" data-policy="permissions.writable_cache" class="select-input"><option value="">自动</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+              <div class="field"><label for="profile-permissions-writable-home">独立可写 HOME</label>
+                <select id="profile-permissions-writable-home" data-policy="permissions.writable_home" class="select-input"><option value="">自动</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+              <div class="field"><label for="profile-cache-root">容器内缓存目录</label>
+                <input id="profile-cache-root" data-policy="cache.root" type="text" class="text-input mono" placeholder="/cache"></div>
+              <div class="field"><label for="profile-cache-backend">缓存位置</label>
+                <select id="profile-cache-backend" data-policy="cache.backend" class="select-input"><option value="">自动</option><option value="disk">磁盘</option><option value="tmpfs">内存</option></select></div>
+              <div class="field"><label for="profile-cache-cleanup">结束后清理缓存</label>
+                <select id="profile-cache-cleanup" data-policy="cache.cleanup" class="select-input"><option value="">自动</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+            </div>
+          </details>
+          <details class="profile-full"><summary>环境预检 · 留空自动配置</summary>
+            <div class="profile-fields">
+              <div class="field"><label for="profile-preflight-enabled">运行前检查</label>
+                <select id="profile-preflight-enabled" data-policy="preflight.enabled" class="select-input"><option value="">自动</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+              <div class="field"><label for="profile-preflight-filesystem">写入、容量与执行权限</label>
+                <select id="profile-preflight-filesystem" data-policy="preflight.filesystem" class="select-input"><option value="">自动</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+              <div class="field"><label for="profile-preflight-accelerator">BF16 矩阵乘法</label>
+                <select id="profile-preflight-accelerator" data-policy="preflight.accelerator" class="select-input"><option value="">自动</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+              <div class="field"><label for="profile-preflight-distributed">单机多卡 AllReduce</label>
+                <select id="profile-preflight-distributed" data-policy="preflight.distributed" class="select-input"><option value="">自动</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+            </div>
+          </details>
+          <div class="field profile-full">
+            <button id="btn-test-profile" type="button" class="btn btn-sm">测试已保存的运行环境</button>
+            <span class="muted-text">测试镜像和文件系统。硬件检查在运行分配到设备后执行。</span>
+          </div>
           <div class="field">
             <label for="profile-distributed-backend">多机训练后端</label>
             <select id="profile-distributed-backend" class="select-input">
@@ -472,6 +524,14 @@
               <option value="ssh-docker">SSH 多机 Docker</option>
             </select>
           </div>
+            <div class="field hidden" id="profile-runner-field">
+              <label for="profile-runner-location">Workflow 执行位置</label>
+              <select id="profile-runner-location" class="select-input">
+                <option value="container">控制容器</option>
+                <option value="local">本机 Runner 和 Codex（仅可信项目）</option>
+              </select>
+              <small>本机模式请指定一台 SSH 执行机用于独立验收，训练节点只需训练镜像。</small>
+            </div>
           <div class="field">
             <label for="profile-resource-wait">等资源超时（秒）</label>
             <input id="profile-resource-wait" class="text-input mono" type="number" min="1" step="1" placeholder="300">

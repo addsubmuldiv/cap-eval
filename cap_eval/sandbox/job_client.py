@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """Command installed as capeval-job in a trial's control container."""
 
 import json

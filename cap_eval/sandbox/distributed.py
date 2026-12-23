@@ -1,6 +1,7 @@
 """Two or more logical training nodes on one Docker daemon."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+from . import runtime_defaults as policy
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -49,8 +50,9 @@ def compile_group(pool, request, wait_seconds, image_id, *, frozen_image=None, c
     if not isinstance(request, dict) or request.keys() != {"nodes", "devices_per_node", "accelerator"}:
         raise EvalError("distributed requires nodes, devices_per_node, and accelerator")
     nodes = request["nodes"]
-    if type(nodes) is not int or nodes < 2:
-        raise EvalError("distributed.nodes must be an integer of at least 2")
+    minimum = 1 if pool["backend"] == "ssh-docker" else 2
+    if type(nodes) is not int or nodes < minimum:
+        raise EvalError(f"distributed.nodes must be an integer of at least {minimum}")
     if nodes > len(pool["workers"]):
         raise EvalError(f"Requested {nodes} nodes but the Profile offers {len(pool['workers'])}")
     if pool["backend"] == "ssh-docker":
@@ -149,28 +151,37 @@ class Group:
 
     @contextmanager
     def worker_job(self, snapshot, argv, job, deadline):
+        stack = ExitStack()
         try:
             workers = []
+            sandbox = policy.prepare({"container": getattr(self, "runtime_policy", {})}, training=True)
             for index, node in enumerate(self.nodes):
-                env = worker_env(self.topology(), index, job)
+                env = {**policy.cache_env(sandbox), **worker_env(self.topology(), index, job),
+                       "HOME": "/home/capeval", "TMPDIR": "/tmp"}
                 env.update(CUDA_VISIBLE_DEVICES="", ASCEND_RT_VISIBLE_DEVICES="")
                 from .command_sandbox import bind
                 uid, gid = snapshot.stat().st_uid, snapshot.stat().st_gid
                 output = snapshot.parent / f"output-{index}"
                 output.mkdir()
-                args = ["create", "--pull=never", *self.labels("worker"), *worker_flags(uid, gid),
+                args = ["create", "--pull=never", *self.labels("worker"), *worker_flags(uid, gid, sandbox=sandbox),
+                        *policy.cache_mount(stack, sandbox, uid, gid),
                         "--network", self.network, "--network-alias", f"node-{index}",
                         *bind(snapshot, "/workspace"), *bind(output, "/output", writable=True), *env_flags(env), "--entrypoint", argv[0],
                         self.spec["worker_image"], *argv[1:]]
                 workers.append(Worker(node, docker(args)))
             yield workers
         finally:
-            remove_containers(self.token, "worker")
+            try:
+                remove_containers(self.token, "worker")
+            finally:
+                stack.close()
 
 
-def worker_flags(uid, gid, *, pids=512):
-    return ["--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", f"--pids-limit={pids}",
-            "--tmpfs", "/tmp:rw,nosuid,nodev", "--user", f"{uid}:{gid}", "--workdir", "/workspace"]
+def worker_flags(uid, gid, *, sandbox):
+    from .command_sandbox import container_limit_flags
+    return ["--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            *container_limit_flags(sandbox), *policy.home_flags(sandbox, uid, gid),
+            "--user", f"{uid}:{gid}", "--workdir", "/workspace"]
 
 
 def env_flags(env):
@@ -239,6 +250,7 @@ class TrainingPhase:
         self.busy = threading.Lock()
         self.log_lock = threading.Lock()
         self.infrastructure_error = None
+        self.remote_workspace = None
 
     def run(self, argv, emit):
         if not self.busy.acquire(blocking=False):
@@ -270,7 +282,11 @@ class TrainingPhase:
         # Copy only the candidate workspace; the private verifier files and broker never enter the snapshot.
         with tempfile.TemporaryDirectory(prefix="capeval-training-") as directory:
             snapshot = Path(directory) / "workspace"
-            shutil.copytree(self.context.workspace, snapshot, symlinks=True)
+            if self.remote_workspace:
+                remote, path = self.remote_workspace
+                remote.download_dir(path, snapshot)
+            else:
+                shutil.copytree(self.context.workspace, snapshot, symlinks=True)
             try:
                 with group.worker_job(snapshot, argv, job, self.deadline) as workers:
                     for worker in workers:
@@ -312,42 +328,56 @@ class TrainingPhase:
 
 
 @contextmanager
-def training_broker(group, context, phase, timeout):
+def training_broker(group, context, phase, timeout, *, remote=None, remote_dir=None):
     """Expose a scoped local socket; neither the workspace nor the candidate mounts Docker."""
     phase_job = TrainingPhase(group, context, phase, timeout)
+
+    def handle(payload, write):
+        def emit(value):
+            try:
+                write(json.dumps(value).encode() + b"\n")
+            except OSError:
+                pass  # The archive keeps receiving logs after a client detaches.
+
+        try:
+            if len(payload) > MAX_REQUEST:
+                raise ValueError("Training request exceeds the size limit")
+            request = json.loads(payload)
+            if request == {"op": "env"}:
+                emit({"topology": group.topology(), "exit": 0})
+                return
+            argv = request.get("argv") if isinstance(request, dict) and request.get("op") == "run" else None
+            if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or "\0" in x for x in argv):
+                raise ValueError("Training request requires a command argument list")
+            emit({"exit": phase_job.run(argv, emit)})
+        except (TypeError, ValueError) as error:
+            emit({"line": str(error), "exit": 2})
+        except (OSError, EvalError, subprocess.SubprocessError) as error:
+            phase_job.infrastructure_error = str(error)
+            emit({"line": str(error), "exit": 125})
+
+    if remote:
+        from .ssh_broker import remote_broker
+
+        phase_job.remote_workspace = remote, f"{remote_dir}/workspace"
+        with remote_broker(remote, f"{remote_dir}/job.sock", MAX_REQUEST, handle) as endpoint:
+            try:
+                yield endpoint, phase_job
+            finally:
+                phase_job.cancelled.set()
+        if phase_job.infrastructure_error:
+            raise TrainingBrokerError(phase_job.infrastructure_error)
+        return
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             self.connection.settimeout(2)
-
-            def emit(value):
-                try:
-                    self.wfile.write(json.dumps(value).encode() + b"\n")
-                except OSError:
-                    pass  # The archive keeps receiving logs after a client detaches.
-
             try:
-                try:
-                    payload = self.rfile.readline(MAX_REQUEST + 1)
-                except (TimeoutError, ConnectionError):
-                    return  # This connection has not submitted a training job.
-                if not payload:
-                    return
-                if len(payload) > MAX_REQUEST:
-                    raise ValueError("Training request exceeds the size limit")
-                request = json.loads(payload)
-                if request == {"op": "env"}:
-                    emit({"topology": group.topology(), "exit": 0})
-                    return
-                argv = request.get("argv") if isinstance(request, dict) and request.get("op") == "run" else None
-                if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or "\0" in x for x in argv):
-                    raise ValueError("Training request requires a command argument list")
-                emit({"exit": phase_job.run(argv, emit)})
-            except (TypeError, ValueError) as error:
-                emit({"line": str(error), "exit": 2})
-            except (OSError, EvalError, subprocess.SubprocessError) as error:
-                phase_job.infrastructure_error = str(error)
-                emit({"line": str(error), "exit": 125})
+                payload = self.rfile.readline(MAX_REQUEST + 1)
+            except (TimeoutError, ConnectionError):
+                return
+            if payload:
+                handle(payload, self.wfile.write)
 
     with tempfile.TemporaryDirectory(prefix="capeval-job-") as directory:
         endpoint = Path(directory) / "job.sock"

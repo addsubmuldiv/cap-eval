@@ -159,10 +159,13 @@ def check_command_inputs(files: list[dict], config_dir: Path) -> None:
 def run_command(
     argv: list[str], files: list[dict], context: ExecutionContext, phase: str, timeout: int,
     *, meter: dict | None = None, pass_env=(), capture=None, overhead=0, adapter=None, review_skills=(), temporary_home=False,
+    training_group=None,
 ) -> dict:
     started = time.monotonic()
     usage, verdict = phase_paths(context, phase)
     expanded = expand_command(argv, context, usage, verdict)
+    if training_group and expanded[0] in ("python3", "python"):
+        expanded[0] = sys.executable
     if phase in ("candidate", "reviewer") and (context.candidate or {}).get("prompt_stdin"):
         if executable := shutil.which(expanded[0]):
             expanded[0] = str(Path(executable).resolve())
@@ -186,7 +189,8 @@ def run_command(
         ):
             options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
             candidate = getattr(context, "candidate", None) or {}
-            subscription = phase in ("candidate", "reviewer") and candidate.get("credential_mode") == "subscription"
+            subscription = training_group is not None or (
+                phase in ("candidate", "reviewer") and candidate.get("credential_mode") == "subscription")
             home = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="capeval-auth-"))) if subscription or temporary_home else None
             env = child_env(
                 context, usage, verdict, timeout, phase, pass_env,
@@ -199,12 +203,22 @@ def run_command(
                 env.update({name: expand_command([value], context, usage, verdict)[0]
                             for name, value in candidate.get("workflow_input", {}).get("env", {}).items()})
             if subscription:
-                harness = candidate["harness"]
+                harness = "codex" if training_group else candidate["harness"]
                 auth = subscription_file(harness)
                 if auth is None:
                     raise EvalError(f"{harness} subscription credentials are unavailable.")
                 _, home_env, _, filename = AUTH_FILES[harness]
                 shutil.copyfile(auth, Path(env[home_env]) / filename)
+            if training_group:
+                from ..sandbox.local_runner import local_tools
+                env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+                tools = resources.enter_context(local_tools(context, training_group, timeout, env))
+                outcome["isolation"] = {"engine": "local-process", "training": "ssh-docker", "home": "per-phase"}
+                if candidate.get("prompt_stdin"):
+                    env.pop("MINDSPEED_EXECUTOR_TOKEN", None)
+                    env.pop("MINDSPEED_GATE_EXECUTOR", None)
+                    with context.prompt.open("a", encoding="utf-8") as stream:
+                        stream.write("\n" + env["MINDSPEED_AGENT_CONTEXT"] + "\n")
             if phase == "candidate" and context.artifact and not adapter:
                 target = skill_installation(context.candidate or {}, context.artifact, Path(env["HOME"]), local=True)
                 if target is not None:
@@ -255,6 +269,8 @@ def run_command(
                 stop_tree(process, job)
                 process.wait()
             outcome["returncode"] = process.returncode
+            if training_group and tools.error:
+                outcome["phase_infra_error"] = tools.error
             if (phase == "candidate" and candidate.get("prompt_stdin") and candidate.get("harness") == "codex"
                     and not protocol):
                 try:
@@ -269,6 +285,8 @@ def run_command(
                     pass
     except (OSError, EvalError, subprocess.SubprocessError, ValueError) as exc:
         if outcome["returncode"] is not None or outcome["status"] == "timeout":
+            if training_group:
+                outcome["delivery_error"] = f"Remote workspace recovery or cleanup failed: {exc}"
             outcome.setdefault("cleanup_error", str(exc))
         else:
             outcome.update(status="start_error", reason=str(exc))
@@ -370,6 +388,11 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
         if sandbox:
             from ..sandbox.command_sandbox import run_docker_phase
             check_command_inputs(controls, context.config_dir)
+            if phase == "candidate" and manifest.get("quickstart", {}).get("runner_location") == "local":
+                group = sandbox.get("_distributed")
+                if not group or group.spec["backend"] != "ssh-docker":
+                    raise EvalError("Local Runner requires an active SSH training lease")
+                return run_command(argv, files, context, phase, timeout, training_group=group)
             extra = {"cache_key": context.cache_key} if context.cache_key and meter is not None else {}
             phase_sandbox = sandbox
             if manifest.get("quickstart"):
@@ -398,7 +421,8 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     if execution.get("candidate_started") is False and not capture.get("requests"):
         usage = unstarted_usage()
     elif capture:
-        usage = {**route_usage(validate_usage(capture), settings), "provenance": "host_relay"}
+        usage = {**route_usage(validate_usage(capture), settings),
+                 "provenance": "native_cli" if capture.get("source") == "native_cli" else "host_relay"}
         if partial:
             usage = incomplete_usage(usage)
         try:
@@ -463,7 +487,10 @@ def command_trial(manifest: dict, task: dict, candidate: dict, context: Executio
     if phase_error or ((sandbox or {}).get("_distributed") and verifier_execution["status"] == "start_error"):
         return {**result, "verdict": "infra_error", "reason": phase_error or verifier_execution.get("reason"),
                 "verifier_execution": verifier_execution}
-    if sandbox and execution.get("isolation") and verifier_execution.get("isolation"):
+    if execution.get("isolation", {}).get("training") == "ssh-docker":
+        isolation = {**execution["isolation"], "verifier": "separate-container",
+                     "verifier_image": sandbox["image"]}
+    elif sandbox and execution.get("isolation") and verifier_execution.get("isolation"):
         isolation = {"engine": "docker", "image": sandbox["image"], "network": execution["isolation"]["network"],
                      "verifier": "separate-container", "home": "per-phase"}
         for key in ("internet", "web_search", "host_mode", "remote_host_sha256", "devices", "mounts", "init_shell"):
@@ -557,14 +584,26 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
     directory.mkdir(parents=True)
     started_at = now()
     dispatching = False
+    preflighting = False
     try:
         if allocation_error is not None:
             raise allocation_error
+        preflighting = True
         if lease is not None:
             from ..sandbox.resource_pool import selected_sandbox, verify_visible
             sandbox = selected_sandbox(task["sandbox"], lease)
             verify_visible(lease, sandbox)
             task = {**task, "sandbox": sandbox}
+        if task.get("sandbox"):
+            from ..sandbox import runtime_defaults as policy
+            sandbox = task["sandbox"]
+            if policy.enabled(sandbox):
+                sandbox, receipt = policy.inspect_runtime(sandbox, scratch=directory)
+                write_json(directory / "runtime-preflight.json", receipt)
+                task = {**task, "sandbox": sandbox}
+            if distributed is not None:
+                distributed.runtime_policy = policy.options(sandbox)
+        preflighting = False
         if distributed is not None:
             node_type = "simulated" if task["distributed"]["backend"] == "local-docker" else "SSH training"
             task = {**task, "sandbox": {**task["sandbox"], "_distributed": distributed}}
@@ -592,6 +631,9 @@ def run_attempt(run_dir: Path, plan: Plan, slot: Slot, number: int, task: dict, 
         }
         if not dispatching:
             result["execution"] = {"status": "start_error", "candidate_started": False}
+            if preflighting:
+                result["execution"]["failure_phase"] = "preflight"
+                write_json(directory / "runtime-preflight.json", {"ok": False, "error": str(exc)})
     record = {
         **result,
         **record_identity(plan.manifest, slot, number),
@@ -644,6 +686,10 @@ def run_trials(run_dir: Path, plan: Plan, *, retry_infra: bool = False, only=(),
             allowance = max(allowance, 1)
         verdict = attempts[-1].verdict if attempts else "missing"
         task = tasks[slot.task_id]
+        if task.get("distributed") and (address := task.get("sandbox", {}).get("host")):
+            controller = (worker_connections or {}).get(address)
+            if controller is not None and not isinstance(controller, Exception):
+                task = {**task, "sandbox": {**task["sandbox"], "_host": controller}}
         for offset in range(allowance):
             if progress and number + offset > 1:
                 progress("retry", slot=slot)

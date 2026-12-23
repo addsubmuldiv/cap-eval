@@ -186,6 +186,19 @@ def machine_connections(config, stack, *, include_report_agent=True, interactive
     author = config.get("report_agent")
     if include_report_agent and isinstance(author, dict) and author.get("host"):
         addresses.append(author["host"])
+    workers = config.get("multinode", {}).get("workers", ())
+    for worker in workers:
+        if isinstance(worker, dict) and "ssh_credential_ref" not in worker and os.name == "nt":
+            from .sandbox.worker_ssh import SavedWorkerSSH
+            connections[worker["ssh"]] = stack.enter_context(SavedWorkerSSH(worker))
+            continue
+        if isinstance(worker, dict) and "ssh_credential_ref" in worker:
+            from .sandbox.worker_ssh import SavedWorkerSSH
+            key = (worker["ssh"], worker["ssh_credential_ref"])
+            if key not in connections:
+                connections[key] = stack.enter_context(SavedWorkerSSH(worker))
+            if machines == [worker["ssh"]]:
+                connections[worker["ssh"]] = connections[key]
     for address in addresses:
         if not isinstance(address, str) or address == "local" or address in connections:
             continue
@@ -194,12 +207,6 @@ def machine_connections(config, stack, *, include_report_agent=True, interactive
             connections[address] = stack.enter_context(host.session(interactive=interactive))
         except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
             connections[address] = error
-    workers = config.get("multinode", {}).get("workers", ())
-    for worker in workers:
-        if isinstance(worker, dict) and "ssh_credential_ref" in worker:
-            from .sandbox.worker_ssh import SavedWorkerSSH
-            key = (worker["ssh"], worker["ssh_credential_ref"])
-            connections[key] = stack.enter_context(SavedWorkerSSH(worker))
     return connections
 
 
@@ -229,7 +236,7 @@ def check_command(args):
         path = evaluation_config_path(args.config)
         config, name, collection = resolve_project_config(load_evaluation_config(path), path.parent, args.profile)
         with ExitStack() as stack:
-            result = preflight(config, path.parent, only=set(args.only), probe_standard=True, config_path=path,
+            result = preflight(config, path.parent, only=set(args.only), probe_standard=True, probe_devices=True, config_path=path,
                                connections=machine_connections(config, stack), profile_name=name, task_collection=collection)
     except (EvalError, OSError, ValueError, subprocess.SubprocessError) as error:
         result = Check()
@@ -297,6 +304,15 @@ def display_check(result, *, json_output=False, only=()):
         for row in result.machines:
             counts = f"{row['free']}/{row['capacity']}" if "capacity" in row else "—"
             print(f"{row['host']} | {row['status']} | {counts} | {row.get('image', '—')}")
+        for probe in result.runtime_probes:
+            limits = probe["limits"]
+            status = "disabled" if probe.get("skipped") else "ready"
+            if probe.get("devices_deferred"):
+                status = "device tests deferred"
+            elif count := probe.get("devices_tested"):
+                status = f"{count} device(s) tested" + (", AllReduce passed" if count > 1 else "")
+            print(f"Container {probe['host']} ({status}): shm={limits['shm_size']} "
+                  f"cache={limits['cache_backend']} pids={limits['pids_limit']} nofile={limits['nofile_limit']}")
         print("Check passed: " + scale_text(scale) if ok else "Check failed: fix the errors above before running.")
     return 0 if ok else 1
 
@@ -485,6 +501,8 @@ def run_from_config(args: argparse.Namespace) -> tuple[Path, int]:
         print("Plan: " + scale_text(plan_scale(plan.manifest, args.only)) + f"; output: {run_dir}", file=sys.stderr)
         if not args.prepare_only:
             runtimes = sorted({"Docker" if task.get("sandbox") else "host process" for task in plan.manifest["tasks"]})
+            if plan.manifest.get("quickstart", {}).get("runner_location") == "local":
+                runtimes = ["local Runner + SSH Docker"]
             billing = [f"{row['id']} ({mode})" for row in plan.manifest["candidates"]
                        if not args.only or row["id"] in args.only
                        if (mode := candidate_billing(row, plan.manifest.get("model"))[1]) != "-"]
@@ -722,6 +740,12 @@ def software_config_command(args):
         print(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), end="")
         return 0
     name, _ = selected_profile(data, args.profile)
+    return display_check(profile_preflight(name, path), json_output=args.json)
+
+
+def profile_preflight(name, path, *, interactive=None):
+    data, _ = load_software(path)
+    _, selected = selected_profile(data, name)
     # A synthetic plan probes both candidate and reviewer infrastructure, never invokes a model.
     with tempfile.TemporaryDirectory(prefix="cap-eval-profile-") as directory:
         base = Path(directory)
@@ -729,12 +753,17 @@ def software_config_command(args):
         task.mkdir(parents=True)
         (task / "prompt.md").write_text("Profile check only; do not execute.", encoding="utf-8")
         (base / "acceptance.md").write_text("Profile check only.", encoding="utf-8")
+        verifier = {"kind": "agent", "rubric": "acceptance.md"}
+        if selected.get("usage", {}).get("metering") == "codex-host-subscription":
+            (base / "verify.py").write_text("pass", encoding="utf-8")
+            verifier = {"kind": "script", "path": "./verify.py"}
         config, name, collection = resolve_project_config({"candidates": [{"kind": "agent"}], "tasks": {"directory": "tasks"},
-                                                          "verifier": {"kind": "agent", "rubric": "acceptance.md"}}, base, name, path=path)
+                                                          "verifier": verifier}, base, name, path=path)
         with ExitStack() as stack:
-            result = preflight(config, base, probe_standard=True, connections=machine_connections(config, stack),
+            result = preflight(config, base, probe_standard=True, probe_devices=True,
+                               connections=machine_connections(config, stack, interactive=interactive),
                                profile_name=name, task_collection=collection)
-        return display_check(result, json_output=args.json)
+        return result
 
 
 def main(argv: list[str] | None = None) -> int:

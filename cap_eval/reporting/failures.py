@@ -4,6 +4,7 @@ from html import escape
 import re
 
 PHASES = {
+    "preflight": "运行环境预检失败，候选未启动",
     "delivery": "最终交付失败",
     "read_delivery": "读取交付物失败",
     "verification": "独立验收未通过",
@@ -27,7 +28,9 @@ def failure(record):
     source = "judgment" if judgment else verification.get("verdict_source")
     note = None
 
-    if not judgment and candidate.get("failure_phase") == "read_delivery":
+    if not judgment and candidate.get("failure_phase") == "preflight":
+        phase, source = "preflight", "runner"
+    elif not judgment and candidate.get("failure_phase") == "read_delivery":
         phase, source = "read_delivery", "runner"
     elif not judgment and not verification and (candidate.get("failure_phase") == "delivery"
                                                or candidate.get("status") == "start_error"

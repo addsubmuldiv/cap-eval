@@ -810,3 +810,20 @@ def test_report_retry_returns_before_generation_and_reuses_inflight_job(tmp_path
                 break
             time.sleep(.02)
         assert _req(endpoint + "/report-status")[1]["state"] == "done" and len(calls) == 1
+
+
+def test_profile_runtime_check_uses_saved_settings_without_ssh_prompts(tmp_path, monkeypatch):
+    from cap_eval import cli
+    from cap_eval.planning.quickstart import Check
+
+    def fake_preflight(name, path, *, interactive):
+        assert name == "ascend" and interactive is False
+        result = Check()
+        result.issue("container", "cache directory is read-only")
+        return result
+
+    monkeypatch.setattr(cli, "profile_preflight", fake_preflight)
+    with _ui_server(tmp_path) as base:
+        code, result = _req(base + "/api/test-profile", method="PUT", payload={"name": "ascend"})
+        assert code == 200 and not result["ok"]
+        assert result["issues"][0]["field"] == "container"

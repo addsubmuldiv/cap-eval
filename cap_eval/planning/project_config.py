@@ -14,7 +14,7 @@ from ..storage import EvalError
 from .config import load_mapping, nonempty
 
 
-CONTAINER_OPTIONS = ("shm_size", "pids_limit", "tmpfs_exec", "init_shell", "env")
+CONTAINER_OPTIONS = ("container", "shm_size", "pids_limit", "tmpfs_exec", "init_shell", "env")
 STATIC_OPTIONS = ("host", "remote_root", "relay_port", "devices", "device_groups", "network")
 RUNTIME_FIELDS = {"image", "mounts", *CONTAINER_OPTIONS, *STATIC_OPTIONS}
 BUDGETS = {"cards": 0, "timeout_seconds": 600, "verifier_timeout_seconds": 60}
@@ -28,7 +28,7 @@ PROJECT_FIELDS = COMMON_FIELDS | {"candidates", "reference", "environment", "pas
                                   "adapter_overhead_seconds", *STATIC_OPTIONS}
 TASK_FIELDS = set(BUDGETS) | {"prompt", "workspace", "verifier", "metrics", "report_columns", "resources", "environment", "distributed",
                                "pinned_files", "verifier_inputs", "adapter", "backend", "benchflow_target", *RUNTIME_FIELDS}
-INTERNAL_PROFILE_FIELDS = {"_reviewer_defaults", "_native_usage", "multinode"}
+INTERNAL_PROFILE_FIELDS = {"_reviewer_defaults", "_native_usage", "multinode", "runner_location"}
 
 
 def is_unified(config):
